@@ -50,8 +50,10 @@ CarBridge 是一个开源的 Android 无线车机互联项目，可将 Android �
 ---
 
 ## 发布签名与真伪校验
-- **固定签名说明**：若未在 GitHub Actions Secrets 中配置固定签名密钥（`ANDROID_SIGNING_KEY_BASE64` 与 `ANDROID_SIGNING_PASSWORD`），CI 会生成临时调试签名，不同构建之间无法直接覆盖安装。建议在仓库配置固定发布密钥后，在此公布官方签名证书 `SHA-256` 指纹，便于用户核验安装包真伪与来源一致性。
-- **本地核验安装包签名**：下载 Release APK 后，可通过 Android SDK 的 `apksigner` 核对签名指纹：
+- **官方固定签名指纹（SHA-256）**：
+  - `EB:1C:05:10:14:D5:36:42:4C:6C:4A:7A:CF:01:93:5F:9F:E0:0F:2B:1A:16:CB:6F:80:B2:BD:FF:55:3D:62:12`
+  - 本仓库已配置固定发布签名密钥，后续官方 Release 版本均使用同一签名证书发布，支持直接覆盖升级。
+- **本地核验安装包签名**：下载 Release APK 后，可通过 Android SDK 的 `apksigner` 核对签名指纹是否与上方一致：
   ```bash
   apksigner verify --print-certs carbridge-probe-<version>.apk
   ```
