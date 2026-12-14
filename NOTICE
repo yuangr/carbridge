@@ -2,7 +2,7 @@ CarBridge
 Copyright 2026 CarBridge Contributors
 
 This product is an independent open-source interoperability research project
-licensed under the Apache License, Version 2.0.
+licensed under the GNU General Public License, Version 3.0 (GPL-3.0).
 
 Third-Party & Protocol Acknowledgments:
 - Shizuku Binder IPC wire-protocol compatibility (moe.shizuku.privileged.api),

@@ -57,4 +57,4 @@ CarBridge 是一个开源的 Android 无线车机互联项目，可将 Android �
 ## 免责声明与许可证
 - 本项目为独立开源互操作研究项目，与 Apple Inc.、BMW AG 或高德软件无任何隶属或授权关系。
 - 仓库内**不包含**任何专有硬件密钥、闭源固件、私有证书或受版权保护的第三方资产。
-- 源码采用 [Apache License 2.0](LICENSE) 开源，第三方协议参考与致谢见 [NOTICE](NOTICE)。
+- 源码采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源，第三方协议参考与致谢见 [NOTICE](NOTICE)。
