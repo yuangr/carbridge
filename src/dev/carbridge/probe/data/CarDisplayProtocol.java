@@ -1,0 +1,60 @@
+package dev.carbridge.probe.data;
+
+import android.os.IBinder;
+
+/**
+ * Shared Binder protocol constants between {@link CarDisplayDaemon} (running at UID 2000 via
+ * Shizuku/ADB) and in-app {@link CarDisplayController}.
+ */
+public final class CarDisplayProtocol {
+
+    public static final String DESCRIPTOR = "dev.carbridge.probe.ICarDisplayDaemon";
+    public static final String AUTHORITY = "dev.carbridge.probe.shizuku";
+    public static final String METHOD_REGISTER_DISPLAY_DAEMON = "registerDisplayDaemon";
+    public static final String EXTRA_DAEMON_BINDER = "daemon";
+    public static final String EXTRA_APP_TOKEN = "app_token";
+    public static final String EXTRA_REG_TOKEN = "reg_token";
+    public static final int PROTOCOL_VERSION_V3 = 3;
+    public static final int PROTOCOL_VERSION_V4 = 4;
+    public static final int PROTOCOL_VERSION_V5 = 5;
+    public static final int PROTOCOL_VERSION_V6 = 6;
+    public static final int PROTOCOL_VERSION_V7 = 7;
+    public static final int PROTOCOL_VERSION_SELF_UPGRADE = 8;
+    public static final int PROTOCOL_VERSION_TELEPHONY_IPC = 9;
+    public static final int PROTOCOL_VERSION = 9;
+
+    public static final int WAKE_MODE_FAILED = 0;
+    public static final int WAKE_MODE_INDEPENDENT_GROUP = 1;
+    public static final int WAKE_MODE_SHARED_GROUP0 = 2;
+
+    public static final int TX_PING = IBinder.FIRST_CALL_TRANSACTION;
+    public static final int TX_CREATE_VIRTUAL_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 1;
+    public static final int TX_SET_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 2;
+    public static final int TX_RESIZE_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 3;
+    public static final int TX_RELEASE_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 4;
+    public static final int TX_INJECT_MOTION = IBinder.FIRST_CALL_TRANSACTION + 5;
+    public static final int TX_INJECT_KEY = IBinder.FIRST_CALL_TRANSACTION + 6;
+    public static final int TX_LAUNCH_ACTIVITY = IBinder.FIRST_CALL_TRANSACTION + 7;
+    public static final int TX_SHUTDOWN = IBinder.FIRST_CALL_TRANSACTION + 8;
+    public static final int TX_START_AUDIO_CAPTURE = IBinder.FIRST_CALL_TRANSACTION + 9;
+    public static final int TX_STOP_AUDIO_CAPTURE = IBinder.FIRST_CALL_TRANSACTION + 10;
+    public static final int TX_SET_PHYSICAL_SCREEN_POWER = IBinder.FIRST_CALL_TRANSACTION + 11;
+    public static final int TX_WAKE_UP_DEVICE = IBinder.FIRST_CALL_TRANSACTION + 12;
+    public static final int TX_CREATE_SECONDARY_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 13;
+    public static final int TX_SET_FONT_SCALE = IBinder.FIRST_CALL_TRANSACTION + 14;
+    public static final int TX_GRANT_WRITE_SECURE_SETTINGS = IBinder.FIRST_CALL_TRANSACTION + 15;
+    public static final int TX_SET_HEADLESS_WAKE_LOCK = IBinder.FIRST_CALL_TRANSACTION + 16;
+    public static final int TX_GET_LAST_SLEEP_REASON = IBinder.FIRST_CALL_TRANSACTION + 17;
+    public static final int TX_WAKE_UP_VIRTUAL_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 18;
+    public static final int TX_START_NAV_AUDIO_CAPTURE = IBinder.FIRST_CALL_TRANSACTION + 19;
+    public static final int TX_STOP_NAV_AUDIO_CAPTURE = IBinder.FIRST_CALL_TRANSACTION + 20;
+    public static final int TX_PROBE_PSTN_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 21;
+    public static final int TX_INJECT_KEY_META = IBinder.FIRST_CALL_TRANSACTION + 22;
+    public static final int TX_LAUNCH_CAR_MODE_APP = IBinder.FIRST_CALL_TRANSACTION + 23;
+    public static final int TX_GRANT_MOCK_LOCATION = IBinder.FIRST_CALL_TRANSACTION + 24;
+    public static final int TX_SELF_UPGRADE = IBinder.FIRST_CALL_TRANSACTION + 25;
+    public static final int TX_START_PSTN_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 26;
+    public static final int TX_STOP_PSTN_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 27;
+
+    private CarDisplayProtocol() {}
+}

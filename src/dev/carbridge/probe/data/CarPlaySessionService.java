@@ -1,0 +1,614 @@
+package dev.carbridge.probe.data;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
+import android.hardware.display.DisplayManager;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.view.Display;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import dev.carbridge.probe.MainActivity;
+import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
+import dev.carbridge.probe.domain.HeadlessScreenState;
+
+/**
+ * Foreground keepalive service for CarPlay Bluetooth/Wi-Fi sessions and the independent
+ * {@code VirtualDisplay}. Holds {@link PowerManager#PARTIAL_WAKE_LOCK} and a low-latency
+ * {@link WifiManager.WifiLock} so video/audio streaming keeps running smoothly when the phone screen
+ * turns off.
+ */
+public final class CarPlaySessionService extends Service {
+
+    public static final String ACTION_START = "dev.carbridge.probe.SESSION_START";
+    public static final String ACTION_UPDATE = "dev.carbridge.probe.SESSION_UPDATE";
+    public static final String ACTION_STOP = "dev.carbridge.probe.SESSION_STOP";
+    public static final String ACTION_STOP_SESSION = "dev.carbridge.probe.SESSION_STOP_FROM_NOTIF";
+    public static final String ACTION_TOGGLE_PHONE_SCREEN = "dev.carbridge.probe.TOGGLE_PHONE_SCREEN";
+    public static final String EXTRA_STATUS_TEXT = "status_text";
+    public static final String EXTRA_KEEP_DISPLAY_AWAKE = "keep_display_awake";
+
+    private static final String CHANNEL_ID = "carbridge_session";
+    private static final int NOTIFICATION_ID = 4202;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final HeadlessScreenState screenState = new HeadlessScreenState();
+    private final ExecutorService screenPowerExec = Executors.newSingleThreadExecutor();
+    private PowerManager.WakeLock wakeLock;
+    private PowerManager.WakeLock displayWakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private volatile boolean keepDisplayAwake = false;
+    private volatile String lastStatusText = "车机投屏运行中 · 支持息屏保持";
+    private boolean screenOffReceiverRegistered = false;
+    private DisplayManager.DisplayListener displayListener;
+    private boolean displayListenerRegistered = false;
+    private volatile long lastDisplayGuardMs = 0L;
+    private volatile boolean independentPowerGroupMode = false;
+    private static volatile boolean sPhysicalScreenOff = false;
+    private static volatile CarPlaySessionService activeInstance;
+
+    public static boolean isPhysicalScreenOff() {
+        return sPhysicalScreenOff;
+    }
+
+    private final BroadcastReceiver screenOffReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            String act = intent.getAction();
+            if (Intent.ACTION_USER_PRESENT.equals(act)) {
+                CarDisplayController.onUserUnlockedForFrameRecovery();
+                if (CarDisplayController.isVirtualDisplaySessionMounted()
+                        && !CarDisplayController.isVirtualDisplayActive()) {
+                    CarDisplayController.triggerRecoveryIfNeeded();
+                } else if (!CarDisplayController.isDaemonConnected()
+                        && BuiltinAdbEngine.isPaired(context)) {
+                    BuiltinAdbEngine.maybeAutoActivateInBackground(context, false);
+                }
+                return;
+            }
+            if (Intent.ACTION_SCREEN_ON.equals(act)) {
+                CarDisplayController.onUserUnlockedForFrameRecovery();
+                if (independentPowerGroupMode) {
+                    independentPowerGroupMode = false;
+                    sPhysicalScreenOff = false;
+                    screenState.onNativePhysicalScreenWake(SystemClock.elapsedRealtime());
+                    syncDisplayWakeLock();
+                    CarDisplayController.notifyExternalStateChanged();
+                    try {
+                        screenPowerExec.execute(() -> {
+                            CarDisplayController.setHeadlessWakeLock(false);
+                            CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
+                                "action=NATIVE_WAKE_ON mode=independent_group");
+                        });
+                    } catch (Throwable ignored) {}
+                    refreshNotificationOnMain("车机独立虚拟屏推流中 · 支持熄屏保持");
+                    return;
+                }
+                if (sPhysicalScreenOff && screenState.isPhysicalScreenOff()
+                        && CarDisplayController.isVirtualDisplayActive()
+                        && CarDisplayController.isDaemonConnected()) {
+                    maybeReassertPhysicalScreenOff(null);
+                }
+                return;
+            }
+            if (!Intent.ACTION_SCREEN_OFF.equals(act)) return;
+            CarDisplayController.onScreenLockedForFrameRecovery();
+            if (CarDisplayController.isVirtualDisplaySessionMounted()
+                    && !CarDisplayController.isVirtualDisplayActive()) {
+                CarDisplayController.triggerRecoveryIfNeeded();
+                return;
+            }
+            final long eventNowMs = SystemClock.elapsedRealtime();
+            try {
+                screenPowerExec.execute(() -> {
+                    boolean vdActive = CarDisplayController.isVirtualDisplayActive();
+                    int sleepReason = screenState.isPhysicalScreenOff()
+                        ? CarDisplayController.getLastSleepReason()
+                        : HeadlessScreenState.SLEEP_REASON_UNKNOWN;
+                    HeadlessScreenState.Action action = screenState.onSystemScreenOff(
+                        vdActive, eventNowMs, sleepReason);
+                    if (action == HeadlessScreenState.Action.NONE) return;
+                    executeHeadlessAction(action, false, sleepReason);
+                });
+            } catch (Throwable ignored) {}
+        }
+    };
+
+    public static void start(Context ctx, String statusText) {
+        if (ctx == null) return;
+        try {
+            Intent intent = new Intent(ctx, CarPlaySessionService.class);
+            intent.setAction(ACTION_START);
+            if (statusText != null && !statusText.isEmpty()) {
+                intent.putExtra(EXTRA_STATUS_TEXT, statusText);
+            }
+            ctx.startForegroundService(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void updateStatus(Context ctx, String statusText) {
+        if (ctx == null) return;
+        try {
+            Intent intent = new Intent(ctx, CarPlaySessionService.class);
+            intent.setAction(ACTION_UPDATE);
+            if (statusText != null && !statusText.isEmpty()) {
+                intent.putExtra(EXTRA_STATUS_TEXT, statusText);
+            }
+            ctx.startService(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void updateStatus(Context ctx, String statusText, boolean keepDisplayAwake) {
+        if (ctx == null) return;
+        try {
+            Intent intent = new Intent(ctx, CarPlaySessionService.class);
+            intent.setAction(ACTION_UPDATE);
+            intent.putExtra(EXTRA_KEEP_DISPLAY_AWAKE, keepDisplayAwake);
+            if (statusText != null && !statusText.isEmpty()) {
+                intent.putExtra(EXTRA_STATUS_TEXT, statusText);
+            }
+            ctx.startService(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void togglePhoneScreenOff(Context ctx) {
+        CarPlaySessionService svc = activeInstance;
+        if (svc != null) {
+            svc.mainHandler.post(svc::handleManualToggleOnMain);
+            return;
+        }
+        if (ctx == null) return;
+        try {
+            Intent intent = new Intent(ctx, CarPlaySessionService.class);
+            intent.setAction(ACTION_TOGGLE_PHONE_SCREEN);
+            ctx.startService(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void stop(Context ctx) {
+        if (ctx == null) return;
+        try {
+            Intent intent = new Intent(ctx, CarPlaySessionService.class);
+            intent.setAction(ACTION_STOP);
+            ctx.stopService(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : ACTION_START;
+        if (ACTION_STOP.equals(action)) {
+            if (activeInstance == this) activeInstance = null;
+            restoreScreenIfNeededAndUnregister();
+            releaseLocks();
+            stopForegroundSafely();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_STOP_SESSION.equals(action)) {
+            if (activeInstance == this) activeInstance = null;
+            restoreScreenIfNeededAndUnregister();
+            CarDisplayController.requestStopSession();
+            releaseLocks();
+            stopForegroundSafely();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_TOGGLE_PHONE_SCREEN.equals(action)) {
+            handleManualToggleOnMain();
+            return START_NOT_STICKY;
+        }
+
+        activeInstance = this;
+        registerScreenOffReceiverIfNeeded();
+        AmapAutoNavTracker.register(getApplicationContext());
+        AmapLinkNavTracker.register(getApplicationContext());
+        registerDisplayGuardIfNeeded();
+        if (ACTION_START.equals(action)) {
+            keepDisplayAwake = intent != null && intent.getBooleanExtra(EXTRA_KEEP_DISPLAY_AWAKE, false);
+        } else if (intent != null && intent.hasExtra(EXTRA_KEEP_DISPLAY_AWAKE)) {
+            keepDisplayAwake = intent.getBooleanExtra(EXTRA_KEEP_DISPLAY_AWAKE, false);
+        }
+
+        String statusText = intent != null ? intent.getStringExtra(EXTRA_STATUS_TEXT) : null;
+        if (statusText == null || statusText.trim().isEmpty()) {
+            statusText = "车机投屏运行中 · 支持息屏保持";
+        }
+        lastStatusText = statusText;
+        Notification notification = buildNotification(statusText);
+        try {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        } catch (Throwable t) {
+            try {
+                startForeground(NOTIFICATION_ID, notification);
+            } catch (Throwable ignored) {}
+        }
+        acquireLocks();
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        if (activeInstance == this) activeInstance = null;
+        restoreScreenIfNeededAndUnregister();
+        releaseLocks();
+        stopForegroundSafely();
+        screenPowerExec.shutdown();
+        super.onDestroy();
+    }
+
+    private void handleManualToggleOnMain() {
+        HeadlessScreenState.Action toggleAction = screenState.onManualToggle(
+            CarDisplayController.isVirtualDisplayActive(), SystemClock.elapsedRealtime());
+        if (toggleAction != HeadlessScreenState.Action.NONE) {
+            try {
+                screenPowerExec.execute(() -> executeHeadlessAction(
+                    toggleAction, true, HeadlessScreenState.SLEEP_REASON_UNKNOWN));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private Notification buildNotification(String contentText) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "车机投屏与息屏保活", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("保持 CarPlay 蓝牙与车载 Wi-Fi 在息屏后稳定运行");
+            nm.createNotificationChannel(ch);
+        }
+
+        Intent openApp = new Intent(this, MainActivity.class);
+        openApp.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(
+            this, 0, openApp, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Intent stopSession = new Intent(this, CarPlaySessionService.class);
+        stopSession.setAction(ACTION_STOP_SESSION);
+        PendingIntent stopPi = PendingIntent.getService(
+            this, 1, stopSession, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Intent toggleScreen = new Intent(this, CarPlaySessionService.class);
+        toggleScreen.setAction(ACTION_TOGGLE_PHONE_SCREEN);
+        PendingIntent togglePi = PendingIntent.getService(
+            this, 2, toggleScreen, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        String toggleLabel = screenState.isPhysicalScreenOff() ? "点亮手机屏" : "熄灭手机屏";
+
+        int smallIconRes = getResources().getIdentifier("ic_stat_carbridge", "drawable", getPackageName());
+        return new Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("CarBridge")
+            .setContentText(contentText)
+            .setSmallIcon(smallIconRes != 0 ? smallIconRes : android.R.drawable.stat_sys_data_bluetooth)
+            .setOngoing(true)
+            .setContentIntent(openPi)
+            .addAction(new Notification.Action.Builder(null, "停止投屏", stopPi).build())
+            .addAction(new Notification.Action.Builder(null, toggleLabel, togglePi).build())
+            .build();
+    }
+
+    private void registerScreenOffReceiverIfNeeded() {
+        if (screenOffReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenOffReceiver, filter);
+            }
+            screenOffReceiverRegistered = true;
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterScreenOffReceiver() {
+        if (!screenOffReceiverRegistered) return;
+        screenOffReceiverRegistered = false;
+        try {
+            unregisterReceiver(screenOffReceiver);
+        } catch (Throwable ignored) {}
+    }
+
+    private void registerDisplayGuardIfNeeded() {
+        if (displayListenerRegistered) return;
+        try {
+            DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            if (dm == null) return;
+            if (displayListener == null) {
+                displayListener = new DisplayManager.DisplayListener() {
+                    @Override public void onDisplayAdded(int displayId) {}
+                    @Override public void onDisplayRemoved(int displayId) {}
+                    @Override
+                    public void onDisplayChanged(int displayId) {
+                        if (displayId != Display.DEFAULT_DISPLAY) return;
+                        maybeReassertPhysicalScreenOff(dm);
+                    }
+                };
+            }
+            dm.registerDisplayListener(displayListener, mainHandler);
+            displayListenerRegistered = true;
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterDisplayGuard() {
+        if (!displayListenerRegistered) return;
+        displayListenerRegistered = false;
+        try {
+            DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            if (dm != null && displayListener != null) {
+                dm.unregisterDisplayListener(displayListener);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void maybeReassertPhysicalScreenOff(DisplayManager dm) {
+        if (independentPowerGroupMode) return;
+        if (!sPhysicalScreenOff || !screenState.isPhysicalScreenOff()) return;
+        if (!CarDisplayController.isVirtualDisplayActive() || !CarDisplayController.isDaemonConnected()) return;
+        if (dm != null) {
+            try {
+                Display d = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                if (d != null && d.getState() == Display.STATE_OFF) {
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        long nowMs = SystemClock.elapsedRealtime();
+        if (nowMs - lastDisplayGuardMs < DaemonRecoveryPolicy.DISPLAY_GUARD_COOLDOWN_MS) {
+            return;
+        }
+        lastDisplayGuardMs = nowMs;
+        try {
+            screenPowerExec.execute(() -> {
+                if (!sPhysicalScreenOff || !screenState.isPhysicalScreenOff()) return;
+                if (!CarDisplayController.isVirtualDisplayActive() || !CarDisplayController.isDaemonConnected()) return;
+                CarDisplayController.setPhysicalScreenOff(true);
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void restoreScreenIfNeededAndUnregister() {
+        unregisterScreenOffReceiver();
+        AmapAutoNavTracker.unregister(getApplicationContext());
+        AmapLinkNavTracker.unregister(getApplicationContext());
+        unregisterDisplayGuard();
+        keepDisplayAwake = false;
+        independentPowerGroupMode = false;
+        sPhysicalScreenOff = false;
+        CarDisplayController.restoreCarPlayVolume(null);
+        CarDisplayController.notifyExternalStateChanged();
+        boolean wasOff = screenState.onSessionStopped();
+        try {
+            screenPowerExec.execute(() -> {
+                CarDisplayController.setHeadlessWakeLock(false);
+                if (wasOff) {
+                    CarDisplayController.setPhysicalScreenOff(false);
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void executeHeadlessAction(HeadlessScreenState.Action action, boolean manual, int sleepReason) {
+        if (action == HeadlessScreenState.Action.ENTER_HEADLESS_OFF
+                || action == HeadlessScreenState.Action.REASSERT_HEADLESS_OFF) {
+            if (!CarDisplayController.isDaemonConnected()) {
+                screenState.onSessionStopped();
+                independentPowerGroupMode = false;
+                sPhysicalScreenOff = false;
+                syncDisplayWakeLock();
+                CarDisplayController.triggerRecoveryIfNeeded();
+                return;
+            }
+            sPhysicalScreenOff = true;
+            syncDisplayWakeLock();
+            lastDisplayGuardMs = SystemClock.elapsedRealtime();
+            boolean ok = false;
+            String modeLabel = "manual_hwc_off";
+            if (!manual) {
+                int wakeMode = CarDisplayController.wakeUpVirtualDisplay();
+                if (wakeMode == CarDisplayProtocol.WAKE_MODE_INDEPENDENT_GROUP) {
+                    independentPowerGroupMode = true;
+                    ok = true;
+                    modeLabel = "independent_power_group";
+                } else {
+                    independentPowerGroupMode = false;
+                    ok = (wakeMode == CarDisplayProtocol.WAKE_MODE_SHARED_GROUP0);
+                    modeLabel = "shared_group0_uid2000_wl";
+                    try {
+                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_PRE_ASSERT_DELAY_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (!screenState.isPhysicalScreenOff()) {
+                        return;
+                    }
+                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
+                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
+                    try {
+                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_FIRST_DELAY_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (!screenState.isPhysicalScreenOff()) {
+                        return;
+                    }
+                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
+                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
+                    try {
+                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_SECOND_DELAY_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (!screenState.isPhysicalScreenOff()) {
+                        return;
+                    }
+                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
+                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
+                }
+            } else {
+                independentPowerGroupMode = false;
+                CarDisplayController.setHeadlessWakeLock(true);
+                ok = CarDisplayController.setPhysicalScreenOff(true);
+                try {
+                    Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_PRE_ASSERT_DELAY_MS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (!screenState.isPhysicalScreenOff()) {
+                    return;
+                }
+                lastDisplayGuardMs = SystemClock.elapsedRealtime();
+                ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
+            }
+            if (!ok && !CarDisplayController.isDaemonConnected()) {
+                screenState.onSessionStopped();
+                independentPowerGroupMode = false;
+                sPhysicalScreenOff = false;
+                syncDisplayWakeLock();
+                CarDisplayController.triggerRecoveryIfNeeded();
+                return;
+            }
+            CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
+                "action=" + action.name() + " manual=" + manual
+                    + " mode=" + modeLabel + " sleepReason=" + sleepReason
+                    + " proto=" + CarDisplayController.getDaemonProtocolVersion());
+            CarDisplayController.notifyExternalStateChanged();
+            refreshNotificationOnMain(manual
+                ? "手机已熄屏 · 车机虚拟屏保持运行（再按电源键或点下方恢复）"
+                : "手机已熄屏 · 车机虚拟屏保持运行（再按电源键恢复手机屏）");
+        } else if (action == HeadlessScreenState.Action.RESTORE_PHYSICAL_ON) {
+            independentPowerGroupMode = false;
+            sPhysicalScreenOff = false;
+            syncDisplayWakeLock();
+            CarDisplayController.notifyExternalStateChanged();
+            CarDisplayController.setHeadlessWakeLock(false);
+            CarDisplayController.setPhysicalScreenOff(false);
+            if (!manual) {
+                CarDisplayController.wakeUpDevice();
+            }
+            CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
+                "action=RESTORE_PHYSICAL_ON manual=" + manual + " sleepReason=" + sleepReason);
+            refreshNotificationOnMain("车机独立虚拟屏推流中 · 支持熄屏保持");
+        }
+    }
+
+    private void refreshNotificationOnMain(final String statusText) {
+        mainHandler.post(() -> {
+            lastStatusText = statusText;
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.notify(NOTIFICATION_ID, buildNotification(statusText));
+                }
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CarBridge:CarPlaySession");
+                    wakeLock.setReferenceCounted(false);
+                }
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
+        } catch (Throwable ignored) {}
+
+        syncDisplayWakeLock();
+
+        try {
+            if (wifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    try {
+                        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "CarBridge:CarPlayWifi");
+                    } catch (Throwable ignoredMode) {
+                        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "CarBridge:CarPlayWifi");
+                    }
+                    if (wifiLock != null) {
+                        wifiLock.setReferenceCounted(false);
+                    }
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private synchronized void syncDisplayWakeLock() {
+        try {
+            boolean needAwake = keepDisplayAwake || sPhysicalScreenOff;
+            if (needAwake) {
+                if (displayWakeLock == null) {
+                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) {
+                        displayWakeLock = pm.newWakeLock(
+                            PowerManager.SCREEN_DIM_WAKE_LOCK, "CarBridge:CarDisplayAwake");
+                        displayWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (displayWakeLock != null && !displayWakeLock.isHeld()) {
+                    displayWakeLock.acquire();
+                }
+            } else if (displayWakeLock != null) {
+                try {
+                    if (displayWakeLock.isHeld()) displayWakeLock.release();
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseLocks() {
+        if (wakeLock != null) {
+            try {
+                if (wakeLock.isHeld()) wakeLock.release();
+            } catch (Throwable ignored) {}
+            wakeLock = null;
+        }
+        if (displayWakeLock != null) {
+            try {
+                if (displayWakeLock.isHeld()) displayWakeLock.release();
+            } catch (Throwable ignored) {}
+            displayWakeLock = null;
+        }
+        if (wifiLock != null) {
+            try {
+                if (wifiLock.isHeld()) wifiLock.release();
+            } catch (Throwable ignored) {}
+            wifiLock = null;
+        }
+    }
+
+    private void stopForegroundSafely() {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignored) {}
+    }
+}

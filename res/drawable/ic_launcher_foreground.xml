@@ -1,0 +1,75 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle ambient halo behind the CarPlay play/navigation triangle -->
+    <path
+        android:pathData="M53,27 A23,23 0 1,1 52.9,27 Z"
+        android:fillColor="#240A84FF" />
+
+    <!-- Rounded Apple CarPlay play/navigation arrowhead -->
+    <path android:pathData="M42.8,33.0 L65.4,45.2 C68.1,46.7 68.1,50.5 65.4,52.0 L42.8,64.2 C40.0,65.7 36.6,63.7 36.6,60.5 L36.6,36.7 C36.6,33.5 40.0,31.5 42.8,33.0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="37"
+                android:startY="32"
+                android:endX="68"
+                android:endY="64">
+                <item android:offset="0.0" android:color="#FF0A84FF" />
+                <item android:offset="0.55" android:color="#FF29C7FF" />
+                <item android:offset="1.0" android:color="#FF8CEBFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp bevel specular highlight -->
+    <path
+        android:pathData="M41.5,35.8 L56.0,43.7 L40.0,49.0 L40.0,37.8 C40.0,36.2 40.8,35.4 41.5,35.8 Z"
+        android:fillColor="#33FFFFFF" />
+
+    <!-- Concentric wireless broadcast arcs at upper-right -->
+    <path
+        android:pathData="M63.5,32.5 A11.5,11.5 0 0,1 73.5,42.5"
+        android:fillColor="#00000000"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:strokeColor="#FFE6F6FF" />
+
+    <path
+        android:pathData="M66.2,26.8 A18.2,18.2 0 0,1 79.8,40.4"
+        android:fillColor="#00000000"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:strokeColor="#B364D2FF" />
+
+    <!-- Soft bridge under-glow -->
+    <path
+        android:pathData="M30,73.5 Q54,66.5 78,73.5"
+        android:fillColor="#00000000"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:strokeColor="#2E0A84FF" />
+
+    <!-- Minimalist wireless bridge horizon arc -->
+    <path
+        android:pathData="M30,73.5 Q54,66.5 78,73.5"
+        android:fillColor="#00000000"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="30"
+                android:startY="72"
+                android:endX="78"
+                android:endY="72">
+                <item android:offset="0.0" android:color="#FF0A84FF" />
+                <item android:offset="0.50" android:color="#FF32D2FF" />
+                <item android:offset="1.0" android:color="#FF7CEBFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

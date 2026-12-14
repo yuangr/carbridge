@@ -1,0 +1,18 @@
+CarBridge
+Copyright 2026 CarBridge Contributors
+
+This product is an independent open-source interoperability research project
+licensed under the Apache License, Version 2.0.
+
+Third-Party & Protocol Acknowledgments:
+- Shizuku Binder IPC wire-protocol compatibility (moe.shizuku.privileged.api),
+  referenced under its open-source interface conventions.
+- Public RFC & protocol specifications (RTSP RFC 2326, mDNS RFC 6762,
+  ChaCha20-Poly1305 RFC 8439, HKDF RFC 5869, Opus RFC 7845, NMEA 0183).
+
+Trademark & Non-Affiliation Notice:
+- Apple, CarPlay, AirPlay, and Siri are trademarks of Apple Inc.
+- BMW and iDrive are trademarks of Bayerische Motoren Werke AG.
+- Android is a trademark of Google LLC.
+- This project is not affiliated with, endorsed by, or sponsored by any of the
+  above entities and contains no proprietary MFi keys, firmware, or assets.

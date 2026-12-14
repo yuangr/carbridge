@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">CarBridge</string>
+    <string name="accessibility_service_description">将宝马 CarPlay 车机触屏与旋钮操作同步为手机点击、滑动与返回手势。</string>
+</resources>

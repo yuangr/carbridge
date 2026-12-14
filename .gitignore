@@ -1,0 +1,15 @@
+.DS_Store
+.local-signing/
+build/
+out/
+*.apk
+*.ap_
+*.dex
+*.class
+*.p12
+*.jks
+*.keystore
+*.log
+*.zip
+__pycache__/
+*.pyc
