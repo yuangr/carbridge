@@ -1,3 +1,6 @@
+// Copyright (C) 2026 yuangr / CarBridge Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.carbridge.probe.domain;
 
 /** Known Android error numbers only. Never includes an exception's free-text message. */

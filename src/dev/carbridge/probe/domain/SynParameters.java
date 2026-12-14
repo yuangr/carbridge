@@ -1,3 +1,6 @@
+// Copyright (C) 2026 yuangr / CarBridge Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.carbridge.probe.domain;
 
 /** Only synchronization parameters survive parsing; no raw or control-session payload is retained. */

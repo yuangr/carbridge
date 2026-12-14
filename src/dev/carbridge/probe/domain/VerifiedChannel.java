@@ -1,3 +1,6 @@
+// Copyright (C) 2026 yuangr / CarBridge Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.carbridge.probe.domain;
 
 /** One vehicle's observed SDP parameter; never a channel range or universal CarPlay port. */

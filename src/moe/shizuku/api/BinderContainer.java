@@ -1,3 +1,6 @@
+// Copyright (C) 2026 yuangr / CarBridge Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package moe.shizuku.api;
 
 import android.os.IBinder;
