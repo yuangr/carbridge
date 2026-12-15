@@ -91,7 +91,7 @@ jobs:
         run: |
           test -f "releases/$RELEASE_TAG.md"
           gh release create "$RELEASE_TAG" \
-            "release-assets/carbridge-probe-$APP_VERSION.apk" \
+            "release-assets/carbridge-$APP_VERSION.apk" \
             "release-assets/build-info.json" \
             "release-assets/SHA256SUMS.txt" \
             --verify-tag --latest --title "CarBridge $APP_VERSION" \

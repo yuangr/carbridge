@@ -75,7 +75,7 @@ if(-not $SigningKeystore -and -not(Test-Path -LiteralPath $taskKey)){
     New-Item -ItemType Directory -Force -Path $taskKeyDir|Out-Null
     Run-Native "$JavaPath\bin\keytool.exe" @('-genkeypair','-keystore',$taskKey,'-storetype','PKCS12','-storepass','android','-keypass','android','-alias','probe','-keyalg','RSA','-keysize','2048','-validity','3650','-dname','CN=CarBridge Local Research,OU=Research,O=Local')
 }
-$taskApk=Join-Path $taskOutput "carbridge-probe-$taskVersion.apk"
+$taskApk=Join-Path $taskOutput "carbridge-$taskVersion.apk"
 $taskPass=if($env:CARBRIDGE_SIGNING_PASSWORD){'env:CARBRIDGE_SIGNING_PASSWORD'}else{'pass:android'}
 Run-Native $taskJava @('-jar',"$taskTools\lib\apksigner.jar",'sign','--ks',$taskKey,'--ks-key-alias','probe','--ks-pass',$taskPass,'--key-pass',$taskPass,'--out',$taskApk,"$taskBuild\aligned.apk")
 $taskVerify=@(& $taskJava -jar "$taskTools\lib\apksigner.jar" verify --verbose --print-certs $taskApk)
@@ -90,7 +90,7 @@ if(-not $ExpectedSignerSha256 -and (Test-Path -LiteralPath "$taskProject\signing
 if($ExpectedSignerSha256 -and $taskCertDigest -ne $ExpectedSignerSha256){throw 'APK signing certificate differs from the expected update identity'}
 $taskMeta=[ordered]@{version=$taskVersion;version_code=$taskVersionCodeInt;package='dev.carbridge.probe';sha256=(Get-FileHash -LiteralPath $taskApk -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $taskApk).Length;build_tools=$BuildToolsVersion;target_sdk=36;test_command='ProbeTests';built_utc=[DateTime]::UtcNow.ToString('o')}
 $taskMeta|ConvertTo-Json|Set-Content -Encoding utf8 (Join-Path $taskOutput 'build-info.json')
-"$($taskMeta.sha256.ToLowerInvariant())  carbridge-probe-$taskVersion.apk" | Set-Content -Encoding ascii (Join-Path $taskOutput 'SHA256SUMS.txt')
+"$($taskMeta.sha256.ToLowerInvariant())  carbridge-$taskVersion.apk" | Set-Content -Encoding ascii (Join-Path $taskOutput 'SHA256SUMS.txt')
 Write-Output "Built and signature-verified: $taskApk"
 }finally{
     if(Test-Path -LiteralPath $taskBuild){Remove-Item -LiteralPath $taskBuild -Recurse -Force -ErrorAction SilentlyContinue}
