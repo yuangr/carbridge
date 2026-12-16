@@ -2,6 +2,10 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.7.1 · 2026-12-16（修复宝马仪表盘副屏地图 `showUI` 后因 `forceKeyFrame` 误路由触发 `stopUI` 的问题）
+- **修复仪表盘副屏地图不显示 / 闪退**：`EventChannelListener` 按 `params.uuid` 区分主屏与副屏 `forceKeyFrame`，命中副屏 UUID 时精准路由至 `type=111` 仪表盘副屏流并立即重注 SPS/PPS 与 IDR 关键帧；收到延迟 `showUI` 时立即刷新副屏关键帧；支持 `stopUI` 关闭后再次收到 `showUI` 自动重建副屏推流。
+- **测试验证**：`tests/ProbeTests.java` 新增 `runRound169Tests()`，全量通过 **`4005`** 条纯 Java 断言。
+
 ## 0.7.0 · 2026-12-16（应用内直接下载安装更新、高德红绿灯倒计时与歌词同步、车机档案 JSON 在线热更新）
 - **应用内直接下载并拉起系统安装更新**：新增纯 Android SDK 只读 `UpdateApkProvider` 与 `REQUEST_INSTALL_PACKAGES` 权限，更新弹窗支持直接下载 APK（实时进度条、取消与 APK 文件头校验）并自动拉起系统安装器完成覆盖升级，同时保留浏览器下载兜底。
 - **高德红绿灯倒计时与实时歌词同步**：新增纯 Java `AmapTrafficLightHelper` 与 `MusicLyricsHelper`，在车机右侧媒体卡顶栏实时展示高德红/绿/黄灯倒计时胶囊，并在进度条上方显示 LRC / 通知栏实时同步歌词（不影响仪表盘曲名显示）。

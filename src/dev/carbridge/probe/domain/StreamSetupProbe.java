@@ -2080,6 +2080,20 @@ public final class StreamSetupProbe {
         return cseq;
     }
 
+    static void notifyClusterShowUi(RtspRunState st) {
+        if (st == null) return;
+        ClusterSafeAreaListener listener = clusterSafeAreaListener;
+        if (listener == null) return;
+        ClusterMapLayout.ShowUiOptions opts = st.altShowUiOptions != null
+            ? st.altShowUiOptions : ClusterMapLayout.ShowUiOptions.DEFAULT;
+        try {
+            listener.onClusterConfig(
+                st.altSafeAreaX, st.altSafeAreaY,
+                st.altSafeAreaWidth, st.altSafeAreaHeight,
+                opts.showEta);
+        } catch (Throwable ignored) {}
+    }
+
     private static int attemptSetupAltScreenClusterMap(
             InputStream in,
             OutputStream out,
@@ -2094,6 +2108,9 @@ public final class StreamSetupProbe {
                 || !RtspRunState.clusterMapAltScreenEnabled || !st.altScreenFeatureNegotiated
                 || st.altDisplayUuid == null || st.altDisplayUuid.trim().isEmpty()) {
             return cseq;
+        }
+        if (st.altScreenReopenRequested.compareAndSet(true, false) && !st.altScreenActive.get()) {
+            st.altScreenSetupAttempted.set(false);
         }
         if (!st.altScreenSetupAttempted.compareAndSet(false, true)) {
             return cseq;
@@ -2237,6 +2254,20 @@ public final class StreamSetupProbe {
                                     && !st.controlClosed.get()
                                     && (canceled == null || !canceled.getAsBoolean())
                                     && !fSock.isClosed()) {
+                                if (st.altScreenKeyFrameRequested.compareAndSet(true, false)) {
+                                    if (fSrc != null) {
+                                        try { fSrc.requestKeyFrame(); } catch (Throwable ignored) {}
+                                    }
+                                    H264VideoStreamer.injectCodecConfigFromSource(
+                                        null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                    int idrSent = H264VideoStreamer.injectKeyFrameFromSource(
+                                        null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                    if (idrSent <= 0) {
+                                        try { Thread.sleep(35L); } catch (InterruptedException ignored) { break; }
+                                        H264VideoStreamer.injectKeyFrameFromSource(
+                                            null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                    }
+                                }
                                 int sent = H264VideoStreamer.injectQueuedFrameFromSource(
                                     null, fSock, tAddr, port, altW, altH, altSelector, null, fCipher);
                                 if (sent <= 0) {

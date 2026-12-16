@@ -225,6 +225,23 @@ public final class EventChannelListener {
         }
         maybeDispatchNightMode(eventDict, log);
         if ("forceKeyFrame".equals(typeObj)) {
+            String reqUuid = extractEventUuid(eventDict);
+            if (reqUuid != null && st.altDisplayUuid != null
+                    && !st.altDisplayUuid.isEmpty()
+                    && reqUuid.equalsIgnoreCase(st.altDisplayUuid)) {
+                st.altScreenKeyFrameRequested.set(true);
+                VideoFrameSource altSrc = st.altVideoSource;
+                if (altSrc != null) {
+                    try { altSrc.requestKeyFrame(); } catch (Throwable ignored) {}
+                }
+                if (!st.altScreenActive.get()) {
+                    st.altScreenReopenRequested.set(true);
+                }
+                log.event("RTSP_ALT_SCREEN_FORCE_KEYFRAME_RECEIVED",
+                    "收到仪表盘副屏 forceKeyFrame (uuid=" + reqUuid
+                        + " active=" + st.altScreenActive.get() + ")；立即刷新副屏 SPS/PPS 与 IDR 关键帧");
+                return;
+            }
             if (st.deferStreamSetupUntilEvent
                     && !st.screenGrantRequested.get()
                     && !st.videoPortConfirmed.get()
@@ -349,9 +366,20 @@ public final class EventChannelListener {
                 st.altShowUiOptions = ClusterMapLayout.parseShowUiOptions(urlStr);
             }
             st.altScreenShowUiReceived.set(true);
+            st.altScreenStopRequested.set(false);
+            st.altScreenKeyFrameRequested.set(true);
+            VideoFrameSource altSrc = st.altVideoSource;
+            if (altSrc != null) {
+                try { altSrc.requestKeyFrame(); } catch (Throwable ignored) {}
+            }
+            if (!st.altScreenActive.get()) {
+                st.altScreenReopenRequested.set(true);
+            }
+            StreamSetupProbe.notifyClusterShowUi(st);
             log.event("RTSP_ALT_SCREEN_SHOW_UI",
                 "收到车机 showUI：仪表盘副屏地图窗口已就绪 showCompass="
-                    + st.altShowUiOptions.showCompass + " showEta=" + st.altShowUiOptions.showEta);
+                    + st.altShowUiOptions.showCompass + " showEta=" + st.altShowUiOptions.showEta
+                    + " active=" + st.altScreenActive.get());
         } else if ("stopUI".equals(typeObj)) {
             st.altScreenStopRequested.set(true);
             st.altScreenActive.set(false);
@@ -376,6 +404,22 @@ public final class EventChannelListener {
                 log.event("RTSP_IAP2_MSG_IGNORED", "reason=no_data");
             }
         }
+    }
+
+    private static String extractEventUuid(Map<String, Object> eventDict) {
+        if (eventDict == null) return null;
+        Object paramsObj = eventDict.get("params");
+        if (paramsObj instanceof Map) {
+            Object u = ((Map<?, ?>) paramsObj).get("uuid");
+            if (u instanceof String && !((String) u).trim().isEmpty()) {
+                return ((String) u).trim();
+            }
+        }
+        Object top = eventDict.get("uuid");
+        if (top instanceof String && !((String) top).trim().isEmpty()) {
+            return ((String) top).trim();
+        }
+        return null;
     }
 
     private static void maybeDispatchNightMode(Map<String, Object> eventDict, ProbeSession.Log log) {

@@ -4708,6 +4708,7 @@ public final class ProbeTests {
         runRound166Tests();
         runRound167Tests();
         runRound168Tests();
+        runRound169Tests();
     }
 
     private static String bytesToHex(byte[] data) {
@@ -16705,6 +16706,56 @@ public final class ProbeTests {
         } finally {
             HeadunitProfileRegistry.resetToBuiltInProfiles();
         }
+    }
+
+    private static void runRound169Tests() {
+        // 1. forceKeyFrame with cluster altDisplayUuid routes strictly to altScreen (not main screen)
+        RtspRunState st = new RtspRunState();
+        st.altDisplayUuid = "dd44b566-fa53-4893-b573-b6344b262958";
+        st.altScreenActive.set(true);
+        st.videoPortConfirmed.set(true);
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + "|" + detail);
+
+        Map<String, Object> altFk = new LinkedHashMap<>();
+        altFk.put("type", "forceKeyFrame");
+        altFk.put("params", Collections.singletonMap("uuid", "dd44b566-fa53-4893-b573-b6344b262958"));
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", altFk, "127.0.0.1", st, log);
+        ok(st.altScreenKeyFrameRequested.get()
+                && !st.altScreenReopenRequested.get()
+                && logs.stream().anyMatch(l -> l.startsWith("RTSP_ALT_SCREEN_FORCE_KEYFRAME_RECEIVED|"))
+                && logs.stream().noneMatch(l -> l.startsWith("RTSP_FORCE_KEYFRAME_RECEIVED|")),
+            "R169: forceKeyFrame(altDisplayUuid) routes to altScreen and does not misroute to main screen");
+
+        // 2. stopUI followed by late showUI re-arms both IDR keyframe and altScreen reopen
+        Map<String, Object> stopEvt = new LinkedHashMap<>();
+        stopEvt.put("type", "stopUI");
+        stopEvt.put("params", Collections.singletonMap("uuid", "dd44b566-fa53-4893-b573-b6344b262958"));
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEvt, "127.0.0.1", st, log);
+        ok(st.altScreenStopRequested.get() && !st.altScreenActive.get(),
+            "R169: stopUI marks altScreen stopped");
+
+        st.altScreenKeyFrameRequested.set(false);
+        Map<String, Object> showEvt = new LinkedHashMap<>();
+        showEvt.put("type", "showUI");
+        Map<String, Object> showParams = new LinkedHashMap<>();
+        showParams.put("uuid", "dd44b566-fa53-4893-b573-b6344b262958");
+        showParams.put("url", "maps:/car/instrumentcluster/map?showCompass=1&showEta=1");
+        showEvt.put("params", showParams);
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEvt, "127.0.0.1", st, log);
+        ok(!st.altScreenStopRequested.get()
+                && st.altScreenKeyFrameRequested.get()
+                && st.altScreenReopenRequested.get(),
+            "R169: showUI after stopUI clears stop flag, requests IDR keyframe, and schedules altScreen reopen");
+
+        // 3. Main-screen forceKeyFrame (different UUID) still routes to main screen
+        logs.clear();
+        Map<String, Object> mainFk = new LinkedHashMap<>();
+        mainFk.put("type", "forceKeyFrame");
+        mainFk.put("params", Collections.singletonMap("uuid", "13997179-6b5c-4b0c-b182-4de0b4b3ff43"));
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", mainFk, "127.0.0.1", st, log);
+        ok(logs.stream().anyMatch(l -> l.startsWith("RTSP_FORCE_KEYFRAME_RECEIVED|")),
+            "R169: Main-screen forceKeyFrame continues routing to main video stream");
     }
 
     private static byte[] buildLocInfoControl(String nmea) {

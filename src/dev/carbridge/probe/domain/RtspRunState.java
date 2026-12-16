@@ -74,7 +74,7 @@ public final class RtspRunState {
      * SETUP response or Transport header). A 200 OK with an empty body does not count: rounds 42 and
      * 43 both got 200 OK plus an empty dictionary.
      */
-    final java.util.concurrent.atomic.AtomicBoolean videoPortConfirmed =
+    public final java.util.concurrent.atomic.AtomicBoolean videoPortConfirmed =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /** Number of grant windows observed in this session. */
@@ -219,7 +219,7 @@ public final class RtspRunState {
     /** Experimental secondary cluster map ({@code type=111 / altScreen}) state. */
     public static volatile boolean clusterMapAltScreenEnabled = false;
     volatile boolean altScreenFeatureNegotiated = false;
-    volatile String altDisplayUuid;
+    public volatile String altDisplayUuid;
     volatile int altDisplayWidth = 0;
     volatile int altDisplayHeight = 0;
     volatile int altDisplayFps = 30;
@@ -235,6 +235,10 @@ public final class RtspRunState {
     public final java.util.concurrent.atomic.AtomicBoolean altScreenActive =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenStopRequested =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenKeyFrameRequested =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenReopenRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicInteger activeAltVideoPort =
         new java.util.concurrent.atomic.AtomicInteger(0);
