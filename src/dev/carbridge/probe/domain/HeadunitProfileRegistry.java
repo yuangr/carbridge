@@ -20,6 +20,8 @@ public final class HeadunitProfileRegistry {
     public static final String PROFILE_AUTO = "auto";
     public static final String PROFILE_BMW_MGU = "bmw_mgu";
     public static final String PROFILE_GENERIC = "generic_carplay";
+    public static final String REMOTE_PROFILES_URL =
+        "https://raw.githubusercontent.com/yuangr/carbridge/main/profiles/headunits.json";
 
     public static final class HeadunitProfile {
         public final String id;
@@ -220,6 +222,7 @@ public final class HeadunitProfileRegistry {
         + "]";
 
     private static volatile List<HeadunitProfile> cachedProfiles;
+    private static volatile boolean usingRemoteProfiles = false;
 
     private HeadunitProfileRegistry() {}
 
@@ -230,6 +233,57 @@ public final class HeadunitProfileRegistry {
             cachedProfiles = cur;
         }
         return cur;
+    }
+
+    public static boolean isUsingRemoteProfiles() {
+        return usingRemoteProfiles;
+    }
+
+    public static void resetToBuiltInProfiles() {
+        cachedProfiles = Collections.unmodifiableList(parseProfilesJson(BUILTIN_PROFILES_JSON));
+        usingRemoteProfiles = false;
+    }
+
+    /**
+     * Parses and merges a remote {@code profiles/headunits.json} catalog over built-in profiles.
+     * Existing IDs are updated in place (while keeping {@code bmw_mgu} baseline safety intact),
+     * and brand-new community profiles are inserted ahead of {@code generic_carplay}.
+     * Returns the merged profile count, or {@code 0} if {@code remoteJson} is invalid/empty.
+     */
+    public static int applyRemoteProfilesJson(String remoteJson) {
+        List<HeadunitProfile> remote = parseProfilesJson(remoteJson);
+        if (remote.isEmpty()) {
+            return 0;
+        }
+        List<HeadunitProfile> builtIn = parseProfilesJson(BUILTIN_PROFILES_JSON);
+        java.util.LinkedHashMap<String, HeadunitProfile> merged = new java.util.LinkedHashMap<>();
+        for (HeadunitProfile p : builtIn) {
+            merged.put(p.id.toLowerCase(Locale.ROOT), p);
+        }
+        HeadunitProfile genericTail = merged.remove(PROFILE_GENERIC);
+        for (HeadunitProfile rp : remote) {
+            if (rp == null || rp.id == null || rp.id.trim().isEmpty()) continue;
+            String key = rp.id.toLowerCase(Locale.ROOT);
+            if (PROFILE_GENERIC.equals(key)) {
+                genericTail = rp;
+                continue;
+            }
+            if (PROFILE_BMW_MGU.equals(key)) {
+                // Protect verified BMW baseline flags from accidental remote downgrade
+                HeadunitProfile base = merged.get(PROFILE_BMW_MGU);
+                if (base != null && !rp.usesBmwVerifiedChannel4) {
+                    continue;
+                }
+            }
+            merged.put(key, rp);
+        }
+        if (genericTail != null) {
+            merged.put(PROFILE_GENERIC, genericTail);
+        }
+        List<HeadunitProfile> finalList = Collections.unmodifiableList(new ArrayList<>(merged.values()));
+        cachedProfiles = finalList;
+        usingRemoteProfiles = true;
+        return finalList.size();
     }
 
     public static HeadunitProfile byId(String profileId) {

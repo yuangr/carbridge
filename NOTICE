@@ -5,6 +5,10 @@ This product is an independent open-source interoperability research project
 licensed under the GNU General Public License, Version 3.0 (GPL-3.0).
 
 Third-Party & Protocol Acknowledgments:
+- HyperCar (https://github.com/fw867/hypercar, GPL-3.0) for design inspiration
+  on the headunit profile catalog approach, Amap CarLink traffic-light & synced
+  lyrics ideas, and in-app update UX. CarBridge implements these features
+  independently in pure Java / Android SDK.
 - Shizuku Binder IPC wire-protocol compatibility (moe.shizuku.privileged.api),
   referenced under its open-source interface conventions.
 - Public RFC & protocol specifications (RTSP RFC 2326, mDNS RFC 6762,

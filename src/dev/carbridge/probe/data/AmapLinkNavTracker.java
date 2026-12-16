@@ -18,12 +18,15 @@ import android.os.SystemClock;
 
 import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import dev.carbridge.probe.domain.AmapLinkProtocol;
+import dev.carbridge.probe.domain.AmapTrafficLightHelper;
 import dev.carbridge.probe.domain.Iap2RouteGuidanceHelper;
 
 /**
@@ -63,6 +66,9 @@ public final class AmapLinkNavTracker {
 
     private static volatile Iap2RouteGuidanceHelper.RouteGuidanceSnapshot latestSnapshot =
         Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle();
+    private static volatile List<AmapTrafficLightHelper.LinkEndpoint> latestLinkEndpoints =
+        Collections.emptyList();
+    private static volatile AmapTrafficLightHelper.TrafficSignal latestTrafficSignal = null;
 
     private static Context boundAppContext;
     private static ServiceConnection activeConn;
@@ -134,6 +140,8 @@ public final class AmapLinkNavTracker {
             cancelPendingRetryLocked();
             CHUNK_ASSEMBLER.reset();
             latestSnapshot = Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle();
+            latestLinkEndpoints = Collections.emptyList();
+            latestTrafficSignal = null;
 
             ServiceConnection conn = new ServiceConnection() {
                 @Override
@@ -213,6 +221,8 @@ public final class AmapLinkNavTracker {
             callbackCount = 0;
             CHUNK_ASSEMBLER.reset();
             latestSnapshot = Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle();
+            latestLinkEndpoints = Collections.emptyList();
+            latestTrafficSignal = null;
         }
         if (svcToUnreg != null && wasRegistered) {
             WORKER.execute(() -> unregisterCallbackWithService(svcToUnreg));
@@ -230,6 +240,25 @@ public final class AmapLinkNavTracker {
     public static Iap2RouteGuidanceHelper.RouteGuidanceSnapshot queryCurrentSnapshot() {
         return Iap2RouteGuidanceHelper.resolveFreshSnapshot(
             latestSnapshot, SystemClock.elapsedRealtime());
+    }
+
+    /** Returns the latest fresh Amap traffic-light countdown signal, or {@code null} if expired/absent. */
+    public static AmapTrafficLightHelper.TrafficSignal queryFreshTrafficSignal() {
+        AmapTrafficLightHelper.TrafficSignal sig = latestTrafficSignal;
+        if (sig != null && sig.isFresh(SystemClock.elapsedRealtime())) {
+            return sig;
+        }
+        return null;
+    }
+
+    /** Fallback update from Amap navigation notification text when it contains countdown info. */
+    public static void onAmapNotificationText(String text) {
+        if (text == null || text.isEmpty()) return;
+        AmapTrafficLightHelper.TrafficSignal sig =
+            AmapTrafficLightHelper.parseNotificationText(text, SystemClock.elapsedRealtime());
+        if (sig != null) {
+            latestTrafficSignal = sig;
+        }
     }
 
     /** Returns sanitized diagnostic state summary (no authToken or road names). */
@@ -430,6 +459,7 @@ public final class AmapLinkNavTracker {
         Iap2RouteGuidanceHelper.RouteGuidanceSnapshot next =
             Iap2RouteGuidanceHelper.parseAmapLinkBiz113Payload(decoded, prev, nowElapsed, nowEpochSec);
         latestSnapshot = next;
+        updateTrafficLightFromBiz113(decoded, next, nowElapsed);
         boolean prevActive = prev != null && prev.isActiveRoute();
         boolean nextActive = next != null && next.isActiveRoute();
         if (!prevActive && nextActive) {
@@ -437,6 +467,33 @@ public final class AmapLinkNavTracker {
         }
         int bizType = AmapLinkProtocol.extractJsonInt(decoded, "bizType", -1);
         logCallbackOutcome(sourceKind, raw.length(), true, bizType == AmapLinkProtocol.BIZ_TYPE_NAVIGATION, next);
+    }
+
+    private static void updateTrafficLightFromBiz113(
+            String decodedJson,
+            Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap,
+            long nowElapsed) {
+        List<AmapLinkProtocol.NavItem> items = AmapLinkProtocol.extractNavItems(decodedJson);
+        if (items.isEmpty()) return;
+        int segRemain = snap != null ? snap.segRemainDisM : -1;
+        int maneuver = snap != null ? snap.maneuverType : 0;
+        for (AmapLinkProtocol.NavItem item : items) {
+            if (item.type == AmapTrafficLightHelper.ITEM_TYPE_LINK_ENDPOINTS) {
+                int segLen = AmapLinkProtocol.extractJsonInt(item.dataJson, "length",
+                    AmapLinkProtocol.extractJsonInt(item.dataJson, "segLength", segRemain));
+                List<AmapTrafficLightHelper.LinkEndpoint> ends =
+                    AmapTrafficLightHelper.parseLinkEndpoints(item.dataJson, segLen);
+                if (!ends.isEmpty()) {
+                    latestLinkEndpoints = ends;
+                }
+            } else if (item.type == AmapTrafficLightHelper.ITEM_TYPE_TRAFFIC_LIGHT) {
+                AmapTrafficLightHelper.TrafficSignal sig = AmapTrafficLightHelper.parseType12TrafficLight(
+                    item.dataJson, latestLinkEndpoints, segRemain, maneuver, nowElapsed);
+                if (sig != null) {
+                    latestTrafficSignal = sig;
+                }
+            }
+        }
     }
 
     private static void logCallbackOutcome(

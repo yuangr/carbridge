@@ -1812,7 +1812,44 @@ public final class CarDisplayGlCompositor {
         hdrP.setTypeface(TF_SEMIBOLD);
         hdrP.setTextSize(25f);
         String hdrLabel = (hasSession && !snap.appLabel.isEmpty()) ? snap.appLabel : "CarPlay 媒体与控制";
-        c.drawText(ellipsize(hdrLabel, 14), w * 0.086f, h * 0.086f, hdrP);
+        dev.carbridge.probe.domain.AmapTrafficLightHelper.TrafficSignal trafficSig =
+            AmapLinkNavTracker.queryFreshTrafficSignal();
+        String trafficText = trafficSig != null
+            ? trafficSig.formatLabel(android.os.SystemClock.elapsedRealtime())
+            : "";
+        c.drawText(ellipsize(hdrLabel, trafficText.isEmpty() ? 14 : 8), w * 0.086f, h * 0.086f, hdrP);
+
+        if (!trafficText.isEmpty()) {
+            int sigCol;
+            int sigBg;
+            if (trafficSig.color == dev.carbridge.probe.domain.AmapTrafficLightHelper.COLOR_RED) {
+                sigCol = night ? Color.rgb(255, 105, 97) : Color.rgb(220, 38, 38);
+                sigBg = night ? Color.argb(65, 239, 68, 68) : Color.argb(34, 220, 38, 38);
+            } else if (trafficSig.color == dev.carbridge.probe.domain.AmapTrafficLightHelper.COLOR_GREEN) {
+                sigCol = night ? Color.rgb(74, 222, 128) : Color.rgb(22, 163, 74);
+                sigBg = night ? Color.argb(65, 34, 197, 94) : Color.argb(34, 22, 163, 74);
+            } else {
+                sigCol = night ? Color.rgb(250, 204, 21) : Color.rgb(202, 138, 4);
+                sigBg = night ? Color.argb(65, 234, 179, 8) : Color.argb(34, 202, 138, 4);
+            }
+            Paint sigTextP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sigTextP.setColor(sigCol);
+            sigTextP.setTypeface(TF_BOLD);
+            sigTextP.setFontFeatureSettings("tnum");
+            sigTextP.setTextSize(22f);
+            float tw = sigTextP.measureText(trafficText);
+            float pillRight = w * 0.785f;
+            float pillLeft = Math.max(w * 0.36f, pillRight - tw - 42f);
+            float pillTop = h * 0.044f;
+            float pillBot = h * 0.104f;
+            Paint sigBgP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sigBgP.setColor(sigBg);
+            c.drawRoundRect(new RectF(pillLeft, pillTop, pillRight, pillBot), 99f, 99f, sigBgP);
+            Paint sigDotP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sigDotP.setColor(sigCol);
+            c.drawCircle(pillLeft + 17f, (pillTop + pillBot) * 0.5f, 6.5f, sigDotP);
+            c.drawText(trafficText, pillLeft + 30f, (pillTop + pillBot) * 0.5f + 7.5f, sigTextP);
+        }
 
         Paint clkSmallP = new Paint(Paint.ANTI_ALIAS_FLAG);
         clkSmallP.setColor(cPrimaryText);
@@ -1823,9 +1860,10 @@ public final class CarDisplayGlCompositor {
         c.drawText(minute, w * 0.948f, h * 0.088f, clkSmallP);
 
         if (hasSession) {
-            float artSize = Math.min(186f, h * 0.25f);
+            boolean hasLyric = isPlaying && snap.lyricLine != null && !snap.lyricLine.isEmpty();
+            float artSize = Math.min(hasLyric ? 172f : 186f, h * (hasLyric ? 0.232f : 0.25f));
             float artLeft = w * 0.05f;
-            float artTop = h * 0.14f;
+            float artTop = h * (hasLyric ? 0.128f : 0.14f);
             RectF artDst = new RectF(artLeft, artTop, artLeft + artSize, artTop + artSize);
             // Soft elevated shadow under album cover
             Paint artShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1862,6 +1900,14 @@ public final class CarDisplayGlCompositor {
             artistP.setTextSize(27f);
             String sub = snap.artist.isEmpty() ? (snap.album.isEmpty() ? "CarPlay 音频" : snap.album) : snap.artist;
             c.drawText(ellipsizeToWidth(sub, artistP, textMaxW), textLeft, artTop + artSize * 0.77f, artistP);
+
+            if (hasLyric) {
+                Paint lyricP = new Paint(Paint.ANTI_ALIAS_FLAG);
+                lyricP.setColor(cAccent);
+                lyricP.setTypeface(TF_SEMIBOLD);
+                lyricP.setTextSize(23f);
+                c.drawText(ellipsizeToWidth(snap.lyricLine, lyricP, w * 0.90f), w * 0.05f, h * 0.415f, lyricP);
+            }
 
             // Sleek Apple-style progress bar + tabular times
             float barLeft = w * 0.05f;

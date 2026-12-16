@@ -17,8 +17,10 @@ import android.provider.Settings;
 import android.view.KeyEvent;
 
 import dev.carbridge.probe.domain.MediaControlPolicy;
+import dev.carbridge.probe.domain.MusicLyricsHelper;
 
 import java.util.List;
+import java.util.NavigableMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -45,6 +47,7 @@ public final class CarMediaSessionTracker {
         public final boolean isPlaying;
         public final long durationMs;
         public final long positionMs;
+        public final String lyricLine;
 
         public NowPlayingSnapshot(
                 boolean hasAccess,
@@ -59,7 +62,7 @@ public final class CarMediaSessionTracker {
                 long durationMs,
                 long positionMs) {
             this(hasAccess, hasSession, packageName, appLabel, title, artist, album,
-                buildTrackKey(packageName, title, artist, album), albumArt, isPlaying, durationMs, positionMs);
+                buildTrackKey(packageName, title, artist, album), albumArt, isPlaying, durationMs, positionMs, "");
         }
 
         public NowPlayingSnapshot(
@@ -75,6 +78,24 @@ public final class CarMediaSessionTracker {
                 boolean isPlaying,
                 long durationMs,
                 long positionMs) {
+            this(hasAccess, hasSession, packageName, appLabel, title, artist, album,
+                trackKey, albumArt, isPlaying, durationMs, positionMs, "");
+        }
+
+        public NowPlayingSnapshot(
+                boolean hasAccess,
+                boolean hasSession,
+                String packageName,
+                String appLabel,
+                String title,
+                String artist,
+                String album,
+                String trackKey,
+                Bitmap albumArt,
+                boolean isPlaying,
+                long durationMs,
+                long positionMs,
+                String lyricLine) {
             this.hasAccess = hasAccess;
             this.hasSession = hasSession;
             this.packageName = packageName != null ? packageName : "";
@@ -87,6 +108,7 @@ public final class CarMediaSessionTracker {
             this.isPlaying = isPlaying;
             this.durationMs = Math.max(0L, durationMs);
             this.positionMs = Math.max(0L, positionMs);
+            this.lyricLine = lyricLine != null ? lyricLine : "";
         }
     }
 
@@ -98,6 +120,84 @@ public final class CarMediaSessionTracker {
     private static final Object IAP2_ART_CACHE_LOCK = new Object();
     private static String cachedIap2ArtTrackKey = "";
     private static byte[] cachedIap2ArtJpeg = null;
+
+    private static final long NOTIF_LYRIC_TTL_MS = 12_000L;
+    private static final Object LYRIC_LOCK = new Object();
+    private static String cachedLrcTrackKey = "";
+    private static NavigableMap<Long, String> cachedTimedLrc = null;
+    private static String liveNotifLyricPkg = "";
+    private static String liveNotifLyricText = "";
+    private static long liveNotifLyricElapsedMs = 0L;
+    private static String notifTimedLrcPkg = "";
+    private static NavigableMap<Long, String> notifTimedLrc = null;
+
+    /** Called by {@link CarMediaNotificationListener} when a player posts a lyric update. */
+    public static void updateNotificationLyric(String packageName, String rawText, boolean isTimedLrc) {
+        if (packageName == null || packageName.isEmpty() || rawText == null || rawText.isEmpty()) return;
+        synchronized (LYRIC_LOCK) {
+            if (isTimedLrc) {
+                NavigableMap<Long, String> parsed = MusicLyricsHelper.parseLrc(rawText);
+                if (!parsed.isEmpty()) {
+                    notifTimedLrcPkg = packageName;
+                    notifTimedLrc = parsed;
+                }
+            } else {
+                liveNotifLyricPkg = packageName;
+                liveNotifLyricText = rawText;
+                liveNotifLyricElapsedMs = SystemClock.elapsedRealtime();
+            }
+        }
+    }
+
+    private static String resolveActiveLyricLine(
+            String pkg, String trackKey, String title, String artist,
+            MediaMetadata meta, boolean playing, long posMs) {
+        if (!playing || pkg == null || pkg.isEmpty()) return "";
+        // 1. Check MediaMetadata timed LRC fields
+        if (meta != null && trackKey != null && !trackKey.isEmpty()) {
+            NavigableMap<Long, String> map = null;
+            synchronized (LYRIC_LOCK) {
+                if (trackKey.equals(cachedLrcTrackKey)) {
+                    map = cachedTimedLrc;
+                }
+            }
+            if (map == null) {
+                String rawLrc = null;
+                for (String key : MusicLyricsHelper.METADATA_LYRIC_KEYS) {
+                    String candidate = safeMetaStr(meta, key);
+                    if (MusicLyricsHelper.looksLikeTimedLrc(candidate)) {
+                        rawLrc = candidate;
+                        break;
+                    }
+                }
+                if (rawLrc != null) {
+                    map = MusicLyricsHelper.parseLrc(rawLrc);
+                    synchronized (LYRIC_LOCK) {
+                        cachedLrcTrackKey = trackKey;
+                        cachedTimedLrc = map;
+                    }
+                }
+            }
+            if (map != null && !map.isEmpty()) {
+                String line = MusicLyricsHelper.resolveLyricAtPosition(map, posMs);
+                if (!line.isEmpty()) return line;
+            }
+        }
+        // 2. Check timed LRC or single-line live lyric from NotificationListenerService
+        long now = SystemClock.elapsedRealtime();
+        synchronized (LYRIC_LOCK) {
+            if (pkg.equals(notifTimedLrcPkg) && notifTimedLrc != null && !notifTimedLrc.isEmpty()) {
+                String line = MusicLyricsHelper.resolveLyricAtPosition(notifTimedLrc, posMs);
+                if (!line.isEmpty()) return line;
+            }
+            if (pkg.equals(liveNotifLyricPkg) && !liveNotifLyricText.isEmpty()
+                    && (now - liveNotifLyricElapsedMs) >= 0L
+                    && (now - liveNotifLyricElapsedMs) <= NOTIF_LYRIC_TTL_MS) {
+                return MusicLyricsHelper.sanitizeSingleLineLyric(liveNotifLyricText, title, artist);
+            }
+        }
+        return "";
+    }
 
     private static String buildTrackKey(String pkg, String title, String artist, String album) {
         String p = pkg != null ? pkg : "";
@@ -341,10 +441,13 @@ public final class CarMediaSessionTracker {
             }
         }
         boolean hasContent = !title.isEmpty() || art != null;
+        String lyricLine = hasContent
+            ? resolveActiveLyricLine(pkg, trackKey, title, artist, meta, playing, pos)
+            : "";
         return new NowPlayingSnapshot(
             true, hasContent, pkg, appLabel,
             title.isEmpty() ? appLabel : title,
-            artist, album, trackKey, art, playing, duration, pos);
+            artist, album, trackKey, art, playing, duration, pos, lyricLine);
     }
 
     private static Bitmap scaleAlbumArtIfNeeded(Bitmap src, int maxDimPx) {

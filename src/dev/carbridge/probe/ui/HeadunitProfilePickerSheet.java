@@ -15,6 +15,7 @@ import android.widget.Toast;
 import java.util.List;
 
 import dev.carbridge.probe.data.CarBridgeEngine;
+import dev.carbridge.probe.data.RemoteProfileUpdater;
 import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 
 /**
@@ -155,11 +156,36 @@ public final class HeadunitProfilePickerSheet {
         lcLp.bottomMargin = UiTheme.dp(host, 12);
         body.addView(listCard, lcLp);
 
-        Button closeBtn = theme.tonalButton(host, "关闭");
+        Button syncBtn = theme.tonalButton(host,
+            HeadunitProfileRegistry.isUsingRemoteProfiles()
+                ? ("在线更新车机档案（已同步 " + profiles.size() + " 套）")
+                : ("在线更新车机档案（当前内置 " + profiles.size() + " 套）"));
+        syncBtn.setOnClickListener(v -> {
+            syncBtn.setEnabled(false);
+            syncBtn.setText("正在拉取最新车机档案...");
+            RemoteProfileUpdater.fetchAndApplyAsync(host, res -> {
+                if (host.isFinishing() || host.isDestroyed()) return;
+                Toast.makeText(host, res.message, Toast.LENGTH_SHORT).show();
+                if (res.ok) {
+                    if (holder[0] != null) holder[0].dismiss();
+                    if (onChanged != null) onChanged.run();
+                    show(host, theme, engine, onChanged);
+                } else {
+                    syncBtn.setEnabled(true);
+                    syncBtn.setText("在线更新车机档案");
+                }
+            });
+        });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 44));
+        sbLp.bottomMargin = UiTheme.dp(host, 8);
+        body.addView(syncBtn, sbLp);
+
+        Button closeBtn = theme.capsuleButton(
+            host, "关闭", Color.TRANSPARENT, Color.TRANSPARENT, theme.textSecondary, 42);
         closeBtn.setOnClickListener(v -> {
             if (holder[0] != null) holder[0].dismiss();
         });
-        body.addView(closeBtn, new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 46)));
+        body.addView(closeBtn, new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 42)));
 
         holder[0] = BottomSheetDialogHelper.showCustom(host, theme, body);
     }

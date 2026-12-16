@@ -393,7 +393,7 @@ public final class AmapLinkProtocol {
         return null;
     }
 
-    private static List<String> splitTopLevelJsonObjects(String arrayJson, int maxItems) {
+    public static List<String> splitTopLevelJsonObjects(String arrayJson, int maxItems) {
         List<String> out = new ArrayList<>();
         int n = arrayJson.length();
         int i = skipWs(arrayJson, 0);

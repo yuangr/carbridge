@@ -8,9 +8,13 @@ import android.os.Handler;
 import android.os.Looper;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.HttpsURLConnection;
 
@@ -18,8 +22,8 @@ import dev.carbridge.probe.Version;
 import dev.carbridge.probe.domain.UpdateCheckerPolicy;
 
 /**
- * Lightweight background GitHub Releases checker using pure Android/JDK {@link HttpsURLConnection}.
- * Fails silently when offline or connected to an internet-less car Wi-Fi during automatic checks.
+ * Lightweight background GitHub Releases checker &amp; in-app APK downloader using pure JDK/Android
+ * {@link HttpsURLConnection}. Fails silently when offline during automatic startup checks.
  */
 public final class GitHubReleaseUpdater {
 
@@ -46,9 +50,18 @@ public final class GitHubReleaseUpdater {
         void onResult(CheckResult result);
     }
 
+    public interface DownloadCallback {
+        void onProgress(long downloadedBytes, long totalBytes);
+        void onCompleted(File apkFile);
+        void onFailed(String message);
+    }
+
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 5000;
+    private static final int DOWNLOAD_READ_TIMEOUT_MS = 15000;
     private static final int MAX_RESPONSE_BYTES = 256 * 1024;
+    private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
+    private static final int MAX_REDIRECTS = 6;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     private static volatile boolean autoCheckAttemptedThisProcess = false;
@@ -56,7 +69,7 @@ public final class GitHubReleaseUpdater {
     private GitHubReleaseUpdater() {}
 
     /**
-     * Checks GitHub Releases once per app process on cold start (respecting cooldown & dismissed version),
+     * Checks GitHub Releases once per app process on cold start (respecting cooldown &amp; dismissed version),
      * or immediately when {@code manual == true}.
      */
     public static void checkAsync(Context ctx, boolean manual, Callback callback) {
@@ -81,6 +94,150 @@ public final class GitHubReleaseUpdater {
         }, "CarBridge-UpdateCheck");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    /**
+     * Downloads a release APK over HTTPS to {@link UpdateApkProvider#resolveUpdateApkFile(Context)}
+     * with live progress reporting and cancellation support.
+     */
+    public static AtomicBoolean downloadApkAsync(
+            Context ctx, String apkUrl, DownloadCallback callback) {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        if (ctx == null || callback == null || apkUrl == null || !apkUrl.startsWith("https://")) {
+            if (callback != null) {
+                MAIN.post(() -> callback.onFailed("无效的更新包地址"));
+            }
+            return cancelled;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        Thread worker = new Thread(() -> downloadApkSync(appCtx, apkUrl, cancelled, callback),
+            "CarBridge-ApkDownload");
+        worker.setDaemon(true);
+        worker.start();
+        return cancelled;
+    }
+
+    private static void downloadApkSync(
+            Context appCtx, String startUrl, AtomicBoolean cancelled, DownloadCallback callback) {
+        HttpsURLConnection conn = null;
+        File finalFile = UpdateApkProvider.resolveUpdateApkFile(appCtx);
+        File parentDir = finalFile.getParentFile();
+        if (parentDir != null && !parentDir.exists()) {
+            parentDir.mkdirs();
+        }
+        File tempFile = new File(parentDir, UpdateApkProvider.APK_FILE_NAME + ".part");
+        try {
+            conn = openHttpsWithRedirects(startUrl);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                MAIN.post(() -> callback.onFailed("下载失败（HTTP " + code + "）"));
+                return;
+            }
+            long total = conn.getContentLengthLong();
+            if (total > MAX_APK_BYTES) {
+                MAIN.post(() -> callback.onFailed("安装包体积异常，已中止下载"));
+                return;
+            }
+            long downloaded = 0L;
+            long lastNotifyMs = 0L;
+            byte[] first4 = new byte[4];
+            int first4Count = 0;
+
+            try (InputStream in = conn.getInputStream();
+                 FileOutputStream out = new FileOutputStream(tempFile, false)) {
+                byte[] buf = new byte[16 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    if (cancelled.get()) {
+                        tempFile.delete();
+                        return;
+                    }
+                    if (first4Count < 4) {
+                        int take = Math.min(4 - first4Count, n);
+                        System.arraycopy(buf, 0, first4, first4Count, take);
+                        first4Count += take;
+                    }
+                    downloaded += n;
+                    if (downloaded > MAX_APK_BYTES) {
+                        tempFile.delete();
+                        MAIN.post(() -> callback.onFailed("安装包超过安全大小上限"));
+                        return;
+                    }
+                    out.write(buf, 0, n);
+                    long now = System.currentTimeMillis();
+                    if (now - lastNotifyMs >= 100L || (total > 0 && downloaded >= total)) {
+                        lastNotifyMs = now;
+                        final long dSnap = downloaded;
+                        final long tSnap = total;
+                        MAIN.post(() -> callback.onProgress(dSnap, tSnap));
+                    }
+                }
+                out.flush();
+            }
+
+            if (cancelled.get()) {
+                tempFile.delete();
+                return;
+            }
+            // Verify ZIP/APK local file header magic (PK\x03\x04)
+            if (first4Count < 4 || first4[0] != 0x50 || first4[1] != 0x4B
+                    || first4[2] != 0x03 || first4[3] != 0x04 || downloaded < 16_384L) {
+                tempFile.delete();
+                MAIN.post(() -> callback.onFailed("下载内容不是有效的 APK 安装包，请改用浏览器下载"));
+                return;
+            }
+            if (finalFile.exists()) {
+                finalFile.delete();
+            }
+            if (!tempFile.renameTo(finalFile)) {
+                tempFile.delete();
+                MAIN.post(() -> callback.onFailed("保存安装包失败，请检查存储空间"));
+                return;
+            }
+            MAIN.post(() -> callback.onCompleted(finalFile));
+        } catch (Throwable t) {
+            tempFile.delete();
+            if (!cancelled.get()) {
+                MAIN.post(() -> callback.onFailed("下载中断，请检查网络后重试或改用浏览器下载"));
+            }
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static HttpsURLConnection openHttpsWithRedirects(String startUrl) throws Exception {
+        String current = startUrl;
+        for (int hops = 0; hops < MAX_REDIRECTS; hops++) {
+            if (current == null || !current.startsWith("https://")) {
+                throw new SecurityException("Only HTTPS downloads are permitted");
+            }
+            URL url = new URL(current);
+            HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(DOWNLOAD_READ_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "CarBridge/" + Version.NAME);
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.trim().isEmpty()) {
+                    throw new IllegalStateException("Empty redirect location");
+                }
+                current = loc.trim();
+                continue;
+            }
+            return conn;
+        }
+        throw new IllegalStateException("Too many redirects");
     }
 
     private static CheckResult performCheckSync(Context appCtx, boolean manual) {
@@ -112,7 +269,6 @@ public final class GitHubReleaseUpdater {
                 return new CheckResult(Status.UPDATE_AVAILABLE, info, "发现新版本 v" + info.version);
             }
             if (UpdateCheckerPolicy.isNewerVersion(info.version, Version.NAME)) {
-                // Newer exists, but user previously chose "稍后" during auto-check
                 return new CheckResult(Status.SKIPPED_COOLDOWN, info, "已有新版本 v" + info.version);
             }
             return new CheckResult(Status.UP_TO_DATE, info, "当前已是最新版本 (v" + Version.NAME + ")");

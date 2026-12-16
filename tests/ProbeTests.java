@@ -4707,6 +4707,7 @@ public final class ProbeTests {
         runRound165Tests();
         runRound166Tests();
         runRound167Tests();
+        runRound168Tests();
     }
 
     private static String bytesToHex(byte[] data) {
@@ -16629,6 +16630,81 @@ public final class ProbeTests {
                 && dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldPromptUpdate("0.6.2", "0.6.0", "0.6.1", false)
                 && dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldPromptUpdate("0.6.1", "0.6.0", "0.6.1", true),
             "R167: Dismissed version suppresses auto-popup until newer version arrives or user checks manually");
+    }
+
+    private static void runRound168Tests() {
+        // 1. AmapTrafficLightHelper: type=2 link endpoints + type=12 traffic light matching & countdown
+        String type2Json = "{\"linkInfo\":["
+            + "{\"length\":80,\"lon\":[121.47000,121.47100],\"lat\":[31.23000,31.23000]},"
+            + "{\"length\":60,\"lon\":[121.47100,121.47200],\"lat\":[31.23000,31.23000]}"
+            + "]}";
+        List<dev.carbridge.probe.domain.AmapTrafficLightHelper.LinkEndpoint> ends =
+            dev.carbridge.probe.domain.AmapTrafficLightHelper.parseLinkEndpoints(type2Json, 140L);
+        ok(ends.size() == 2 && ends.get(0).metersToTurn == 60L && ends.get(1).metersToTurn == 0L,
+            "R168: parseLinkEndpoints extracts segment link endpoints with accurate metersToTurn");
+
+        String type12Json = "{\"commonInfos\":[{"
+            + "\"pos\":{\"lon\":121.47100,\"lat\":31.23000},"
+            + "\"statusInfos\":[{\"mainAction\":8,\"showType\":2,\"status\":2,\"remainTime\":24}]"
+            + "}]}";
+        dev.carbridge.probe.domain.AmapTrafficLightHelper.TrafficSignal sig =
+            dev.carbridge.probe.domain.AmapTrafficLightHelper.parseType12TrafficLight(
+                type12Json, ends, 110, 1, 10_000L);
+        ok(sig != null && sig.color == dev.carbridge.probe.domain.AmapTrafficLightHelper.COLOR_RED
+                && sig.straightThrough && "直行红灯 24s".equals(sig.formatLabel(10_000L))
+                && "直行红灯 22s".equals(sig.formatLabel(12_000L))
+                && !sig.isFresh(15_000L),
+            "R168: type=12 straight-through red light matches link endpoint, counts down, and expires after TTL");
+
+        dev.carbridge.probe.domain.AmapTrafficLightHelper.TrafficSignal notifSig =
+            dev.carbridge.probe.domain.AmapTrafficLightHelper.parseNotificationText("前方绿灯剩余 15秒", 20_000L);
+        ok(notifSig != null
+                && notifSig.color == dev.carbridge.probe.domain.AmapTrafficLightHelper.COLOR_GREEN
+                && !notifSig.straightThrough
+                && "绿灯 15s".equals(notifSig.formatLabel(20_000L)),
+            "R168: Amap notification fallback parses green traffic-light countdown text");
+
+        // 2. MusicLyricsHelper: LRC parsing, offset, multi-tag, and notification sanitizer
+        String lrc = "[ti:Test Song]\n[offset:500]\n[00:05.00][00:20.00]第一句歌词\n[00:12.25]第二句歌词\n";
+        java.util.NavigableMap<Long, String> parsedLrc =
+            dev.carbridge.probe.domain.MusicLyricsHelper.parseLrc(lrc);
+        ok(parsedLrc.size() == 3
+                && "第一句歌词".equals(dev.carbridge.probe.domain.MusicLyricsHelper.resolveLyricAtPosition(parsedLrc, 6_000L))
+                && "第二句歌词".equals(dev.carbridge.probe.domain.MusicLyricsHelper.resolveLyricAtPosition(parsedLrc, 13_000L))
+                && "第一句歌词".equals(dev.carbridge.probe.domain.MusicLyricsHelper.resolveLyricAtPosition(parsedLrc, 21_000L)),
+            "R168: parseLrc supports multi-tag timestamps, offset header, and position lookup");
+        ok(dev.carbridge.probe.domain.MusicLyricsHelper.isLyricExtraKey("ucar.media.metadata.LYRICS_WHOLE") == false
+                && dev.carbridge.probe.domain.MusicLyricsHelper.isLyricExtraKey("android.media.metadata.LYRIC")
+                && dev.carbridge.probe.domain.MusicLyricsHelper.isLyricExtraKey("com.example.currentlyric"),
+            "R168: isLyricExtraKey recognizes standard lyric notification extra keys");
+        ok("".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("晴天", "晴天", "周杰伦"))
+                && "".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("正在播放", "晴天", "周杰伦"))
+                && "故事的小黄花".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("[00:12.34] 故事的小黄花", "晴天", "周杰伦")),
+            "R168: sanitizeSingleLineLyric strips tags and filters title duplicates/status text");
+
+        // 3. HeadunitProfileRegistry: remote JSON hot-update merge & BMW baseline protection
+        try {
+            int baseCount = HeadunitProfileRegistry.loadBuiltInProfiles().size();
+            String remoteJson = "["
+                + "{\"id\":\"bmw_mgu\",\"usesBmwVerifiedChannel4\":false,\"recommendedFps\":15},"
+                + "{\"id\":\"volvo_sensus\",\"brandName\":\"沃尔沃\",\"displayName\":\"沃尔沃 Sensus / AAOS\",\"modelSubtitle\":\"社区新增远程档案\",\"btNames\":[\"Volvo\",\"MY VOLVO\"],\"recommendedFps\":60,\"fallbackPorts\":[7000,7100]}"
+                + "]";
+            int mergedCount = HeadunitProfileRegistry.applyRemoteProfilesJson(remoteJson);
+            ok(mergedCount == baseCount + 1 && HeadunitProfileRegistry.isUsingRemoteProfiles(),
+                "R168: applyRemoteProfilesJson merges new remote profile without dropping built-ins");
+            HeadunitProfileRegistry.HeadunitProfile volvo = HeadunitProfileRegistry.byId("volvo_sensus");
+            HeadunitProfileRegistry.HeadunitProfile bmw = HeadunitProfileRegistry.byId(HeadunitProfileRegistry.PROFILE_BMW_MGU);
+            List<HeadunitProfileRegistry.HeadunitProfile> all = HeadunitProfileRegistry.loadBuiltInProfiles();
+            ok(volvo != null && "沃尔沃".equals(volvo.brandName)
+                    && HeadunitProfileRegistry.PROFILE_GENERIC.equals(all.get(all.size() - 1).id),
+                "R168: New remote profile is selectable and generic_carplay stays last");
+            ok(bmw != null && bmw.usesBmwVerifiedChannel4 && bmw.verified,
+                "R168: Remote JSON cannot accidentally downgrade verified BMW MGU baseline");
+            ok(HeadunitProfileRegistry.applyRemoteProfilesJson("not-json") == 0,
+                "R168: Invalid remote JSON returns 0 without corrupting active catalog");
+        } finally {
+            HeadunitProfileRegistry.resetToBuiltInProfiles();
+        }
     }
 
     private static byte[] buildLocInfoControl(String nmea) {

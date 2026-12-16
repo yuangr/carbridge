@@ -61,6 +61,7 @@ public final class AppPreferences {
     private static final String PREF_DISPLAY_SCALE_MODE = "carplay_display_scale_mode_v1";
     private static final String PREF_UPDATE_DISMISSED_VERSION = "update_dismissed_version_v1";
     private static final String PREF_UPDATE_LAST_CHECK_MS = "update_last_check_ms_v1";
+    private static final String PREF_REMOTE_HEADUNIT_PROFILES_JSON = "remote_headunit_profiles_json_v1";
 
     private AppPreferences() {}
 
@@ -502,6 +503,24 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static String loadRemoteHeadunitProfilesJson(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            String raw = prefs(ctx).getString(PREF_REMOTE_HEADUNIT_PROFILES_JSON, "");
+            return raw != null ? raw.trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static void saveRemoteHeadunitProfilesJson(Context ctx, String json) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putString(
+                PREF_REMOTE_HEADUNIT_PROFILES_JSON, json != null ? json.trim() : "").apply();
+        } catch (Exception ignored) {}
+    }
+
     public static boolean isDeveloperModeEnabled(Context ctx) {
         if (ctx == null) return false;
         try {
@@ -724,6 +743,7 @@ public final class AppPreferences {
 
     public static void syncRuntimeOptions(Context ctx) {
         if (ctx == null) return;
+        RemoteProfileUpdater.loadCachedProfiles(ctx);
         ScreenCaptureService.setMirrorOptions(loadMirrorScaleMode(ctx), loadForceLandscape(ctx));
         StreamSetupProbe.setSkipDisableBluetooth(loadPreserveBtAudio(ctx));
         StreamSetupProbe.setCarPlayWifiAudioEnabled(loadCarPlayWifiAudio(ctx));

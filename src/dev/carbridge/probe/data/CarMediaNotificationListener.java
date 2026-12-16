@@ -10,6 +10,7 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
 import dev.carbridge.probe.domain.MediaControlPolicy;
+import dev.carbridge.probe.domain.MusicLyricsHelper;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -115,8 +116,57 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (activeInstance == null) activeInstance = this;
+        maybeExtractNotificationLyric(sbn);
+        maybeExtractAmapTrafficLight(sbn);
         CarMediaSessionTracker.notifyChanged();
         maybeSampleAmapNavigationNotification(sbn);
+    }
+
+    private static void maybeExtractNotificationLyric(StatusBarNotification sbn) {
+        if (sbn == null) return;
+        String pkg = sbn.getPackageName();
+        if (!MusicLyricsHelper.supportsNotificationLyrics(pkg)) return;
+        Notification n = sbn.getNotification();
+        if (n == null) return;
+        Bundle extras = n.extras;
+        if (extras != null) {
+            for (String key : extras.keySet()) {
+                if (MusicLyricsHelper.isLyricExtraKey(key)) {
+                    CharSequence cs = extras.getCharSequence(key);
+                    if (cs != null && cs.length() > 0) {
+                        String raw = cs.toString().trim();
+                        if (!raw.isEmpty()) {
+                            CarMediaSessionTracker.updateNotificationLyric(
+                                pkg, raw, MusicLyricsHelper.looksLikeTimedLrc(raw));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        boolean lyricFlag = (n.flags & (0x01000000 | 0x02000000)) != 0;
+        boolean ongoing = sbn.isOngoing() || (n.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0;
+        if ((lyricFlag || ongoing) && n.tickerText != null && n.tickerText.length() > 0) {
+            String ticker = n.tickerText.toString().trim();
+            if (!ticker.isEmpty()) {
+                CarMediaSessionTracker.updateNotificationLyric(pkg, ticker, false);
+            }
+        }
+    }
+
+    private static void maybeExtractAmapTrafficLight(StatusBarNotification sbn) {
+        if (sbn == null) return;
+        String pkg = sbn.getPackageName();
+        if (!PKG_AMAP.equals(pkg) && !PKG_AMAP_AUTO.equals(pkg)) return;
+        Notification n = sbn.getNotification();
+        if (n == null || n.extras == null) return;
+        String title = extractCharSeq(n.extras, Notification.EXTRA_TITLE);
+        String text = extractCharSeq(n.extras, Notification.EXTRA_TEXT);
+        String big = extractCharSeq(n.extras, Notification.EXTRA_BIG_TEXT);
+        String combined = title + " " + text + " " + big;
+        if (combined.contains("灯")) {
+            AmapLinkNavTracker.onAmapNotificationText(combined);
+        }
     }
 
     @Override
