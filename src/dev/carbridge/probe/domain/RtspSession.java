@@ -315,6 +315,10 @@ public final class RtspSession {
             if (navUdp != null) {
                 try { navUdp.close(); } catch (Exception ignored) {}
             }
+            java.net.DatagramSocket navCtrlUdp = st.activeNavAudioControlUdp.getAndSet(null);
+            if (navCtrlUdp != null) {
+                try { navCtrlUdp.close(); } catch (Exception ignored) {}
+            }
             if (st.navAudioSource != null) {
                 try { st.navAudioSource.release(); } catch (Exception ignored) {}
                 st.navAudioSource = null;

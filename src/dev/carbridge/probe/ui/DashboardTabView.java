@@ -4,22 +4,23 @@
 package dev.carbridge.probe.ui;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.NotificationManager;
 import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -28,23 +29,29 @@ import android.widget.Toast;
 
 import java.util.List;
 
-import dev.carbridge.probe.Version;
 import dev.carbridge.probe.data.AppPreferences;
 import dev.carbridge.probe.data.BuiltinAdbEngine;
 import dev.carbridge.probe.data.CarBridgeEngine;
 import dev.carbridge.probe.data.CarDisplayController;
+import dev.carbridge.probe.data.CarDisplayProtocol;
 import dev.carbridge.probe.data.CarMediaSessionTracker;
 import dev.carbridge.probe.data.CarPlayAccessibilityService;
 import dev.carbridge.probe.data.CarPlaySessionService;
 import dev.carbridge.probe.data.ShizukuClient;
 import dev.carbridge.probe.data.WifiEndpointManager;
+import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.OnboardingEvaluator;
 
 /**
- * Tab 1 (车联): hypercar-inspired Hero status card with live duration timer, 2+1 channel strip,
- * smart auto-collapsing 6-step setup checklist, and vehicle/apps summary.
+ * Tab 1 (主页): Simplified Material 3 tonal home screen with progressive-disclosure setup card,
+ * focused connection Hero card, 2-column quick tiles, and plain-language 2nd-level Mode &amp;
+ * Preparation subpages.
  */
 public final class DashboardTabView extends ScrollView {
+
+    public static final int PAGE_MAIN = 0;
+    public static final int PAGE_MODE = 1;
+    public static final int PAGE_ENV = 2;
 
     public interface HostActions {
         void onRequestConnectWithCapture(Runnable connectAction);
@@ -53,22 +60,7 @@ public final class DashboardTabView extends ScrollView {
         void onNavigateToAppsTab();
         void onOpenDeveloperLab();
         void onExportDiagnosticLog();
-    }
-
-    private static final class HealthTile {
-        final LinearLayout root;
-        final ImageView iconView;
-        final View statusDot;
-        final TextView titleView;
-        final TextView subView;
-
-        HealthTile(LinearLayout root, ImageView iconView, View statusDot, TextView titleView, TextView subView) {
-            this.root = root;
-            this.iconView = iconView;
-            this.statusDot = statusDot;
-            this.titleView = titleView;
-            this.subView = subView;
-        }
+        void onSubPageStateChanged();
     }
 
     private final Activity host;
@@ -76,43 +68,41 @@ public final class DashboardTabView extends ScrollView {
     private final UiTheme theme;
     private final HostActions hostActions;
 
-    private final LinearLayout devChip;
-    private final LinearLayout exportChip;
+    private int currentPage = PAGE_MAIN;
+
+    private final LinearLayout mainPage;
+    private final LinearLayout modePage;
+    private final LinearLayout envPage;
+
+    // Hero card views
     private final LinearLayout heroCard;
-    private final TextView heroBadge;
-    private final TextView heroMetaChip;
+    private final View heroStatusDot;
+    private final TextView heroStatusText;
     private final TextView heroTimerBadge;
+    private final TextView heroCarChip;
     private final TextView heroTitle;
     private final TextView heroDetail;
     private final Button primaryBtn;
     private final Button finishEarlyBtn;
     private final Button screenOffBtn;
 
-    private final TextView videoChipSub;
-    private final TextView audioChipSub;
-    private final LinearLayout engineChipBox;
-    private final View engineChipDot;
-    private final TextView engineChipSub;
+    // Progressive-disclosure readiness area
+    private final LinearLayout setupPendingCard;
+    private final TextView setupProgressBadge;
+    private final View setupProgressFill;
+    private final TextView setupNextTitle;
+    private final TextView setupNextSub;
+    private final LinearLayout setupReadyStrip;
+    private final TextView setupReadyText;
 
-    private final LinearLayout checklistHeader;
-    private final TextView checklistTitle;
-    private final TextView checklistBadge;
-    private final ImageView checklistChevron;
-    private final LinearLayout checklistBody;
-    private boolean checklistUserToggled = false;
-    private boolean checklistExpanded = true;
+    // Bottom 2-column M3 quick tiles
+    private final UiTheme.QuickTile vehicleTile;
+    private final UiTheme.QuickTile modeTile;
 
-    private final HealthTile tileNotif;
-    private final HealthTile tileBattery;
-    private final HealthTile tileAccessibility;
-    private final HealthTile tileMediaAccess;
-    private final HealthTile tileEngine;
-    private final HealthTile tileBt;
-
-    private final UiTheme.NavRow vehicleRow;
-    private final UiTheme.NavRow appsSummaryRow;
-    private final TextView guideSubLabel;
-    private String currentTipText = "";
+    // Subpages
+    private final LinearLayout modePageBody;
+    private final TextView envPageModeChip;
+    private final LinearLayout envPageBody;
 
     private boolean attachedToWindow = false;
     private boolean timerTickScheduled = false;
@@ -124,7 +114,7 @@ public final class DashboardTabView extends ScrollView {
             if (!attachedToWindow || engine == null) return;
             long sec = engine.getStreamingElapsedSec();
             if (sec >= 0L) {
-                heroTimerBadge.setText(formatDurationMmSs(sec));
+                heroTimerBadge.setText("· " + formatDurationMmSs(sec));
                 heroTimerBadge.setVisibility(View.VISIBLE);
                 timerTickScheduled = true;
                 timerHandler.postDelayed(this, 1000L);
@@ -143,288 +133,310 @@ public final class DashboardTabView extends ScrollView {
         setFillViewport(true);
         setVerticalScrollBarEnabled(false);
 
-        LinearLayout root = new LinearLayout(host);
-        root.setOrientation(LinearLayout.VERTICAL);
+        FrameLayout stack = new FrameLayout(host);
         int pad = UiTheme.dp(host, 16);
-        root.setPadding(pad, UiTheme.dp(host, 12), pad, UiTheme.dp(host, 20));
 
-        // Top Header
-        LinearLayout header = new LinearLayout(host);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(UiTheme.dp(host, 2), 0, UiTheme.dp(host, 2), UiTheme.dp(host, 14));
+        // ==================== PAGE 0: MAIN HOME ====================
+        mainPage = new LinearLayout(host);
+        mainPage.setOrientation(LinearLayout.VERTICAL);
+        mainPage.setPadding(pad, UiTheme.dp(host, 14), pad, UiTheme.dp(host, 24));
 
-        try {
-            Drawable appIcon = host.getApplicationInfo().loadIcon(host.getPackageManager());
-            if (appIcon != null) {
-                ImageView iconView = new ImageView(host);
-                iconView.setImageDrawable(appIcon);
-                iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
-                    UiTheme.dp(host, 40), UiTheme.dp(host, 40));
-                iconLp.rightMargin = UiTheme.dp(host, 12);
-                header.addView(iconView, iconLp);
-            }
-        } catch (Throwable ignored) {}
+        // 1. Clean Top Header (CarBridge + single 使用指南 tonal pill)
+        LinearLayout topBar = new LinearLayout(host);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(UiTheme.dp(host, 2), 0, UiTheme.dp(host, 2), UiTheme.dp(host, 16));
 
-        LinearLayout titleGroup = new LinearLayout(host);
-        titleGroup.setOrientation(LinearLayout.VERTICAL);
-        titleGroup.addView(theme.label(host, "CarBridge", 23, theme.textPrimary, true));
-        titleGroup.addView(theme.label(host, "无线 CarPlay 桥接 · v" + Version.NAME, 12, theme.textSecondary, false));
-        header.addView(titleGroup, new LinearLayout.LayoutParams(0, -2, 1f));
+        topBar.addView(theme.label(host, "CarBridge", 24, theme.textPrimary, 700),
+            new LinearLayout.LayoutParams(0, -2, 1f));
 
-        devChip = new LinearLayout(host);
-        devChip.setOrientation(LinearLayout.HORIZONTAL);
-        devChip.setGravity(Gravity.CENTER_VERTICAL);
-        devChip.setBackground(theme.rippleBg(host, theme.elevated, Color.TRANSPARENT, 0, 99));
-        devChip.setPadding(UiTheme.dp(host, 10), UiTheme.dp(host, 6), UiTheme.dp(host, 12), UiTheme.dp(host, 6));
-        ImageView devIcon = new ImageView(host);
-        devIcon.setImageDrawable(CarBridgeIcons.create(host, CarBridgeIcons.Kind.WRENCH, 14, theme.primary));
-        LinearLayout.LayoutParams diLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 14), UiTheme.dp(host, 14));
-        diLp.rightMargin = UiTheme.dp(host, 5);
-        devChip.addView(devIcon, diLp);
-        devChip.addView(theme.label(host, "诊断", 12, theme.primary, true));
-        devChip.setOnClickListener(v -> {
-            if (hostActions != null) hostActions.onOpenDeveloperLab();
-        });
-        LinearLayout.LayoutParams devLp = new LinearLayout.LayoutParams(-2, -2);
-        devLp.rightMargin = UiTheme.dp(host, 6);
-        header.addView(devChip, devLp);
+        LinearLayout guidePill = new LinearLayout(host);
+        guidePill.setOrientation(LinearLayout.HORIZONTAL);
+        guidePill.setGravity(Gravity.CENTER_VERTICAL);
+        guidePill.setBackground(theme.rippleBg(
+            host, theme.secondaryContainer, Color.TRANSPARENT, 0, 99));
+        guidePill.setPadding(UiTheme.dp(host, 14), UiTheme.dp(host, 8), UiTheme.dp(host, 14), UiTheme.dp(host, 8));
+        ImageView guideIcon = new ImageView(host);
+        guideIcon.setImageDrawable(CarBridgeIcons.create(
+            host, CarBridgeIcons.Kind.BOOK, 15, theme.onSecondaryContainer));
+        LinearLayout.LayoutParams giLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 15), UiTheme.dp(host, 15));
+        giLp.rightMargin = UiTheme.dp(host, 6);
+        guidePill.addView(guideIcon, giLp);
+        guidePill.addView(theme.label(host, "使用指南", 13, theme.onSecondaryContainer, 600));
+        guidePill.setOnClickListener(v -> openVisualGuide(0));
+        topBar.addView(guidePill);
+        mainPage.addView(topBar);
 
-        exportChip = new LinearLayout(host);
-        exportChip.setOrientation(LinearLayout.HORIZONTAL);
-        exportChip.setGravity(Gravity.CENTER_VERTICAL);
-        exportChip.setBackground(theme.rippleBg(host, theme.heroBg, theme.border, 1, 99));
-        exportChip.setPadding(UiTheme.dp(host, 10), UiTheme.dp(host, 6), UiTheme.dp(host, 12), UiTheme.dp(host, 6));
-        exportChip.addView(theme.label(host, "导出日志", 12, theme.primary, true));
-        exportChip.setOnClickListener(v -> {
-            if (hostActions != null) hostActions.onExportDiagnosticLog();
-        });
-        header.addView(exportChip);
-        root.addView(header);
-
-        // Hero Status Card (CarPlay Minimalist Day & Night dual-state gradient card)
+        // 2. Focused Material 3 Hero Card (borderless tonal surface)
         heroCard = new LinearLayout(host);
         heroCard.setOrientation(LinearLayout.VERTICAL);
-        heroCard.setBackground(theme.gradientRoundedBg(host, theme.heroBg, theme.heroBgEnd, theme.heroStroke, 1, 24));
-        int heroPad = UiTheme.dp(host, 20);
-        heroCard.setPadding(heroPad, heroPad, heroPad, heroPad);
+        heroCard.setBackground(theme.roundedBg(host, theme.heroBg, Color.TRANSPARENT, 0, 24));
+        int hp = UiTheme.dp(host, 20);
+        heroCard.setPadding(hp, hp, hp, hp);
 
-        LinearLayout badgeRow = new LinearLayout(host);
-        badgeRow.setOrientation(LinearLayout.HORIZONTAL);
-        badgeRow.setGravity(Gravity.CENTER_VERTICAL);
-        heroBadge = theme.badge(host, "● 待连接", theme.elevated, theme.onHero);
-        badgeRow.addView(heroBadge, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout heroTopRow = new LinearLayout(host);
+        heroTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        heroTopRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        heroMetaChip = theme.badge(host, "", theme.elevated, theme.textSecondary);
-        heroMetaChip.setVisibility(View.GONE);
-        LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(-2, -2);
-        metaLp.leftMargin = UiTheme.dp(host, 8);
-        badgeRow.addView(heroMetaChip, metaLp);
+        LinearLayout statusPill = new LinearLayout(host);
+        statusPill.setOrientation(LinearLayout.HORIZONTAL);
+        statusPill.setGravity(Gravity.CENTER_VERTICAL);
+        statusPill.setBackground(theme.roundedBg(host, theme.card, Color.TRANSPARENT, 0, 99));
+        statusPill.setPadding(UiTheme.dp(host, 10), UiTheme.dp(host, 5), UiTheme.dp(host, 12), UiTheme.dp(host, 5));
 
-        badgeRow.addView(new View(host), new LinearLayout.LayoutParams(0, 1, 1f));
+        heroStatusDot = new View(host);
+        heroStatusDot.setBackground(theme.roundedBg(host, theme.primary, Color.TRANSPARENT, 0, 99));
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 7), UiTheme.dp(host, 7));
+        dLp.rightMargin = UiTheme.dp(host, 6);
+        statusPill.addView(heroStatusDot, dLp);
 
-        heroTimerBadge = theme.badge(host, "00:00", theme.elevated, theme.success);
+        heroStatusText = theme.label(host, "待连接", 12, theme.textPrimary, 600);
+        statusPill.addView(heroStatusText);
+
+        heroTimerBadge = theme.label(host, "", 12, theme.success, 700);
+        UiTheme.applyTabularNums(heroTimerBadge);
+        heroTimerBadge.setPadding(UiTheme.dp(host, 4), 0, 0, 0);
         heroTimerBadge.setVisibility(View.GONE);
-        badgeRow.addView(heroTimerBadge, new LinearLayout.LayoutParams(-2, -2));
-        heroCard.addView(badgeRow);
+        statusPill.addView(heroTimerBadge);
+        heroTopRow.addView(statusPill);
 
-        heroTitle = theme.label(host, "准备就绪", 22, theme.onHero, true);
-        heroTitle.setPadding(0, UiTheme.dp(host, 12), 0, UiTheme.dp(host, 4));
+        heroTopRow.addView(new View(host), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        heroCarChip = theme.label(host, "选择车机 ›", 12, theme.onPrimaryContainer, 600);
+        heroCarChip.setSingleLine(true);
+        heroCarChip.setEllipsize(TextUtils.TruncateAt.END);
+        heroCarChip.setBackground(theme.rippleBg(host, Color.TRANSPARENT, Color.TRANSPARENT, 0, 99));
+        heroCarChip.setPadding(UiTheme.dp(host, 8), UiTheme.dp(host, 4), UiTheme.dp(host, 4), UiTheme.dp(host, 4));
+        heroCarChip.setOnClickListener(v -> openMyVehicleSheet());
+        heroTopRow.addView(heroCarChip);
+        heroCard.addView(heroTopRow);
+
+        heroTitle = theme.label(host, "准备就绪，上车即连", 23, theme.onHero, 700);
+        heroTitle.setPadding(0, UiTheme.dp(host, 16), 0, UiTheme.dp(host, 6));
         heroCard.addView(heroTitle);
 
-        heroDetail = theme.label(host, "", 13, theme.textSecondary, false);
+        heroDetail = theme.label(host, "上车启动后点击下方按钮，手机将自动连接车机屏幕。", 13, theme.textSecondary, 400);
+        heroDetail.setLineSpacing(UiTheme.dp(host, 3), 1f);
         heroDetail.setPadding(0, 0, 0, UiTheme.dp(host, 18));
         heroCard.addView(heroDetail);
 
-        primaryBtn = theme.capsuleButton(host, "一键连接 CarPlay", theme.primary, Color.TRANSPARENT, theme.onPrimary, 54);
+        primaryBtn = theme.primaryButton(host, "开始连接车机");
         primaryBtn.setCompoundDrawablePadding(UiTheme.dp(host, 8));
-        primaryBtn.setGravity(Gravity.CENTER);
         primaryBtn.setOnClickListener(v -> onPrimaryActionClick());
-        heroCard.addView(primaryBtn, new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 54)));
+        heroCard.addView(primaryBtn, new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 52)));
 
-        finishEarlyBtn = theme.capsuleButton(host, "已连车机 Wi-Fi，立即进入画面", theme.elevated, theme.border, theme.textPrimary, 48);
-        finishEarlyBtn.setCompoundDrawablesWithIntrinsicBounds(
-            CarBridgeIcons.create(host, CarBridgeIcons.Kind.BOLT, 18, theme.primary), null, null, null);
-        finishEarlyBtn.setCompoundDrawablePadding(UiTheme.dp(host, 8));
+        finishEarlyBtn = theme.tonalButton(host, "提前结束等待");
+        finishEarlyBtn.setVisibility(View.GONE);
         finishEarlyBtn.setOnClickListener(v -> engine.finishPhase1Early(host, true, true));
-        LinearLayout.LayoutParams earlyLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 48));
-        earlyLp.topMargin = UiTheme.dp(host, 10);
-        heroCard.addView(finishEarlyBtn, earlyLp);
+        LinearLayout.LayoutParams feLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 46));
+        feLp.topMargin = UiTheme.dp(host, 10);
+        heroCard.addView(finishEarlyBtn, feLp);
 
-        screenOffBtn = theme.capsuleButton(host, "仅熄灭手机屏（车机保持常亮）", theme.elevated, theme.border, theme.textPrimary, 48);
+        screenOffBtn = theme.capsuleButton(
+            host, "仅熄灭手机屏（车机保持常亮）", theme.card, Color.TRANSPARENT, theme.primary, 46);
         screenOffBtn.setCompoundDrawablePadding(UiTheme.dp(host, 8));
-        screenOffBtn.setOnClickListener(v -> CarPlaySessionService.togglePhoneScreenOff(host));
-        LinearLayout.LayoutParams offLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 48));
-        offLp.topMargin = UiTheme.dp(host, 10);
-        heroCard.addView(screenOffBtn, offLp);
-
-        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(-1, -2);
-        heroLp.bottomMargin = UiTheme.dp(host, 14);
-        root.addView(heroCard, heroLp);
-
-        // 2+1 Channel Status Card (hypercar StatGrid style)
-        LinearLayout statPanel = theme.card(host, 12);
-        LinearLayout statTopRow = new LinearLayout(host);
-        statTopRow.setOrientation(LinearLayout.HORIZONTAL);
-
-        LinearLayout videoChip = buildInsetChip("视频通路", "H.264/HEVC");
-        videoChipSub = (TextView) videoChip.getChildAt(1);
-        LinearLayout audioChip = buildInsetChip("音频与语音", "Wi-Fi 独占");
-        audioChipSub = (TextView) audioChip.getChildAt(1);
-        statTopRow.addView(videoChip, tileLayoutParams(host, true));
-        statTopRow.addView(audioChip, tileLayoutParams(host, false));
-        statPanel.addView(statTopRow);
-
-        engineChipBox = new LinearLayout(host);
-        engineChipBox.setOrientation(LinearLayout.HORIZONTAL);
-        engineChipBox.setGravity(Gravity.CENTER_VERTICAL);
-        engineChipBox.setBackground(theme.rippleBg(host, theme.elevated, theme.border, 1, 14));
-        engineChipBox.setPadding(UiTheme.dp(host, 12), UiTheme.dp(host, 10), UiTheme.dp(host, 12), UiTheme.dp(host, 10));
-        engineChipDot = new View(host);
-        engineChipDot.setBackground(theme.roundedBg(host, theme.success, Color.TRANSPARENT, 0, 99));
-        LinearLayout.LayoutParams eDotLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 8), UiTheme.dp(host, 8));
-        eDotLp.rightMargin = UiTheme.dp(host, 8);
-        engineChipBox.addView(engineChipDot, eDotLp);
-        LinearLayout eTextWrap = new LinearLayout(host);
-        eTextWrap.setOrientation(LinearLayout.VERTICAL);
-        eTextWrap.addView(theme.label(host, "独立虚拟屏引擎", 12, theme.textSecondary, true));
-        engineChipSub = theme.label(host, "检查中", 13, theme.textPrimary, true);
-        engineChipSub.setSingleLine(true);
-        eTextWrap.addView(engineChipSub);
-        engineChipBox.addView(eTextWrap, new LinearLayout.LayoutParams(0, -2, 1f));
-        engineChipBox.addView(theme.label(host, "›", 18, theme.textSecondary, false));
-        LinearLayout.LayoutParams eBoxLp = new LinearLayout.LayoutParams(-1, -2);
-        eBoxLp.topMargin = UiTheme.dp(host, 8);
-        statPanel.addView(engineChipBox, eBoxLp);
-
-        LinearLayout.LayoutParams statLp = new LinearLayout.LayoutParams(-1, -2);
-        statLp.bottomMargin = UiTheme.dp(host, 14);
-        root.addView(statPanel, statLp);
-
-        // Collapsible 3x2 Ordered Setup & Health Status Grid (1 -> 6)
-        checklistHeader = new LinearLayout(host);
-        checklistHeader.setOrientation(LinearLayout.HORIZONTAL);
-        checklistHeader.setGravity(Gravity.CENTER_VERTICAL);
-        checklistHeader.setBackground(theme.rippleBg(host, theme.card, theme.border, 1, 18));
-        checklistHeader.setPadding(UiTheme.dp(host, 14), UiTheme.dp(host, 11), UiTheme.dp(host, 14), UiTheme.dp(host, 11));
-        checklistTitle = theme.label(host, "首次准备与运行检查", 14, theme.textPrimary, true);
-        checklistHeader.addView(checklistTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-        checklistBadge = theme.badge(host, "0/6", theme.warnBg, theme.warn);
-        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(-2, -2);
-        cbLp.rightMargin = UiTheme.dp(host, 8);
-        checklistHeader.addView(checklistBadge, cbLp);
-        checklistChevron = new ImageView(host);
-        checklistChevron.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        checklistHeader.addView(checklistChevron, new LinearLayout.LayoutParams(UiTheme.dp(host, 18), UiTheme.dp(host, 18)));
-        checklistHeader.setOnClickListener(v -> {
-            checklistUserToggled = true;
-            checklistExpanded = !checklistExpanded;
-            updateChecklistVisibility();
+        screenOffBtn.setVisibility(View.GONE);
+        screenOffBtn.setOnClickListener(v -> {
+            CarPlaySessionService.togglePhoneScreenOff(host);
+            refresh();
         });
-        LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(-1, -2);
-        chLp.bottomMargin = UiTheme.dp(host, 10);
-        root.addView(checklistHeader, chLp);
+        LinearLayout.LayoutParams soLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 46));
+        soLp.topMargin = UiTheme.dp(host, 10);
+        heroCard.addView(screenOffBtn, soLp);
 
-        checklistBody = new LinearLayout(host);
-        checklistBody.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams hcLp = new LinearLayout.LayoutParams(-1, -2);
+        hcLp.bottomMargin = UiTheme.dp(host, 14);
+        mainPage.addView(heroCard, hcLp);
 
-        LinearLayout gridRow1 = new LinearLayout(host);
-        gridRow1.setOrientation(LinearLayout.HORIZONTAL);
-        tileNotif = buildHealthTile("1. 状态栏通知");
-        tileBattery = buildHealthTile("2. 后台防杀");
-        gridRow1.addView(tileNotif.root, tileLayoutParams(host, true));
-        gridRow1.addView(tileBattery.root, tileLayoutParams(host, false));
-        LinearLayout.LayoutParams gr1Lp = new LinearLayout.LayoutParams(-1, -2);
-        gr1Lp.bottomMargin = UiTheme.dp(host, 10);
-        checklistBody.addView(gridRow1, gr1Lp);
+        // 3a. Progressive-Disclosure Setup Pending Card (shown only when steps remain)
+        setupPendingCard = new LinearLayout(host);
+        setupPendingCard.setOrientation(LinearLayout.VERTICAL);
+        setupPendingCard.setBackground(theme.rippleBg(host, theme.warnBg, Color.TRANSPARENT, 0, 20));
+        int spPad = UiTheme.dp(host, 16);
+        setupPendingCard.setPadding(spPad, spPad, spPad, spPad);
+        setupPendingCard.setOnClickListener(v -> openSubPage(PAGE_ENV));
 
-        LinearLayout gridRow2 = new LinearLayout(host);
-        gridRow2.setOrientation(LinearLayout.HORIZONTAL);
-        tileAccessibility = buildHealthTile("3. 无障碍服务");
-        tileMediaAccess = buildHealthTile("4. 媒体通知读取");
-        gridRow2.addView(tileAccessibility.root, tileLayoutParams(host, true));
-        gridRow2.addView(tileMediaAccess.root, tileLayoutParams(host, false));
-        LinearLayout.LayoutParams gr2Lp = new LinearLayout.LayoutParams(-1, -2);
-        gr2Lp.bottomMargin = UiTheme.dp(host, 10);
-        checklistBody.addView(gridRow2, gr2Lp);
+        LinearLayout spHead = new LinearLayout(host);
+        spHead.setOrientation(LinearLayout.HORIZONTAL);
+        spHead.setGravity(Gravity.CENTER_VERTICAL);
+        spHead.addView(theme.label(host, "首次使用准备", 15, theme.textPrimary, 700),
+            new LinearLayout.LayoutParams(0, -2, 1f));
+        setupProgressBadge = theme.label(host, "去完成 ›", 12, theme.warn, 700);
+        spHead.addView(setupProgressBadge);
+        setupPendingCard.addView(spHead);
 
-        LinearLayout gridRow3 = new LinearLayout(host);
-        gridRow3.setOrientation(LinearLayout.HORIZONTAL);
-        tileEngine = buildHealthTile("5. 虚拟屏引擎");
-        tileBt = buildHealthTile("6. 蓝牙车机");
-        gridRow3.addView(tileEngine.root, tileLayoutParams(host, true));
-        gridRow3.addView(tileBt.root, tileLayoutParams(host, false));
-        LinearLayout.LayoutParams gr3Lp = new LinearLayout.LayoutParams(-1, -2);
-        gr3Lp.bottomMargin = UiTheme.dp(host, 14);
-        checklistBody.addView(gridRow3, gr3Lp);
-        root.addView(checklistBody);
+        FrameLayout track = new FrameLayout(host);
+        track.setBackground(theme.roundedBg(host, theme.card, Color.TRANSPARENT, 0, 99));
+        setupProgressFill = new View(host);
+        setupProgressFill.setBackground(theme.roundedBg(host, theme.warn, Color.TRANSPARENT, 0, 99));
+        track.addView(setupProgressFill, new FrameLayout.LayoutParams(UiTheme.dp(host, 12), -1));
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 5));
+        trLp.topMargin = UiTheme.dp(host, 10);
+        trLp.bottomMargin = UiTheme.dp(host, 10);
+        setupPendingCard.addView(track, trLp);
 
-        // Vehicle & Apps Card
-        root.addView(theme.sectionTitle(host, "车辆与车机桌面"));
-        LinearLayout summaryCard = theme.card(host, 12);
-        vehicleRow = theme.createNavRow(
-            host, "当前目标车机", "点击切换车机，或开启 CarPlay 广播配对新/重连车机",
-            "未选择", theme.elevated, theme.textPrimary, this::showVehiclePickerDialog);
-        appsSummaryRow = theme.createNavRow(
-            host, "车机桌面应用白名单", "勾选车载应用，前 2 项固定在左侧 Dock",
-            "0 个", theme.elevated, theme.primary,
-            () -> { if (hostActions != null) hostActions.onNavigateToAppsTab(); });
-        summaryCard.addView(vehicleRow.root);
-        summaryCard.addView(theme.divider(host));
-        summaryCard.addView(appsSummaryRow.root);
-        LinearLayout.LayoutParams sumLp = new LinearLayout.LayoutParams(-1, -2);
-        sumLp.bottomMargin = UiTheme.dp(host, 12);
-        root.addView(summaryCard, sumLp);
+        setupNextTitle = theme.label(host, "点击完成基础权限设置", 14, theme.textPrimary, 600);
+        setupPendingCard.addView(setupNextTitle);
+        setupNextSub = theme.label(host, "只需设置一次，以后上车自动连接", 12, theme.textSecondary, 400);
+        setupNextSub.setPadding(0, UiTheme.dp(host, 3), 0, 0);
+        setupPendingCard.addView(setupNextSub);
 
-        // Compact Expandable Quick Guide Row (keeps first screen clean & uncluttered)
-        LinearLayout guideCard = new LinearLayout(host);
-        guideCard.setOrientation(LinearLayout.HORIZONTAL);
-        guideCard.setGravity(Gravity.CENTER_VERTICAL);
-        guideCard.setBackground(theme.rippleBg(host, theme.card, theme.border, 1, 18));
-        guideCard.setPadding(UiTheme.dp(host, 14), UiTheme.dp(host, 12), UiTheme.dp(host, 14), UiTheme.dp(host, 12));
-        ImageView guideIcon = new ImageView(host);
-        guideIcon.setImageDrawable(CarBridgeIcons.create(host, CarBridgeIcons.Kind.BOOK, 18, theme.primary));
-        LinearLayout.LayoutParams giLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 18), UiTheme.dp(host, 18));
-        giLp.rightMargin = UiTheme.dp(host, 10);
-        guideCard.addView(guideIcon, giLp);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(-1, -2);
+        spLp.bottomMargin = UiTheme.dp(host, 14);
+        mainPage.addView(setupPendingCard, spLp);
 
-        LinearLayout guideTexts = new LinearLayout(host);
-        guideTexts.setOrientation(LinearLayout.VERTICAL);
-        guideTexts.addView(theme.label(host, "上车连接与边连边上网指南", 14, theme.textPrimary, true));
-        guideSubLabel = theme.label(host, "点击查看当前模式下的推荐步骤", 12, theme.textSecondary, false);
-        guideSubLabel.setSingleLine(true);
-        guideTexts.addView(guideSubLabel);
-        guideCard.addView(guideTexts, new LinearLayout.LayoutParams(0, -2, 1f));
-        guideCard.addView(theme.label(host, "›", 20, theme.textSecondary, false));
-        guideCard.setOnClickListener(v -> showQuickGuideDialog());
-        root.addView(guideCard);
+        // 3b. Collapsed 1-Line Readiness Strip (shown when all ready)
+        setupReadyStrip = new LinearLayout(host);
+        setupReadyStrip.setOrientation(LinearLayout.HORIZONTAL);
+        setupReadyStrip.setGravity(Gravity.CENTER_VERTICAL);
+        setupReadyStrip.setBackground(theme.rippleBg(host, theme.successBg, Color.TRANSPARENT, 0, 16));
+        setupReadyStrip.setPadding(UiTheme.dp(host, 14), UiTheme.dp(host, 12), UiTheme.dp(host, 14), UiTheme.dp(host, 12));
+        setupReadyStrip.setOnClickListener(v -> openSubPage(PAGE_ENV));
 
-        addView(root);
+        ImageView okIcon = new ImageView(host);
+        okIcon.setImageDrawable(CarBridgeIcons.create(host, CarBridgeIcons.Kind.CHECK_CIRCLE, 18, theme.success));
+        LinearLayout.LayoutParams okLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 18), UiTheme.dp(host, 18));
+        okLp.rightMargin = UiTheme.dp(host, 8);
+        setupReadyStrip.addView(okIcon, okLp);
+
+        setupReadyText = theme.label(host, "独立车机屏与所需权限已全部就绪", 13, theme.success, 600);
+        setupReadyStrip.addView(setupReadyText, new LinearLayout.LayoutParams(0, -2, 1f));
+        setupReadyStrip.addView(theme.label(host, "查看 ›", 12, theme.success, 600));
+        setupReadyStrip.setVisibility(View.GONE);
+
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(-1, -2);
+        srLp.bottomMargin = UiTheme.dp(host, 14);
+        mainPage.addView(setupReadyStrip, srLp);
+
+        // 4. Bottom 2-Column Material 3 Quick Tiles (我的车机 + 投屏方式)
+        LinearLayout tilesRow = new LinearLayout(host);
+        tilesRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        vehicleTile = theme.createQuickTile(
+            host,
+            CarBridgeIcons.Kind.CAR,
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            "我的车机",
+            "点击选择或配对",
+            this::openMyVehicleSheet);
+        LinearLayout.LayoutParams vtLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        vtLp.rightMargin = UiTheme.dp(host, 12);
+        tilesRow.addView(vehicleTile.root, vtLp);
+
+        modeTile = theme.createQuickTile(
+            host,
+            CarBridgeIcons.Kind.DISPLAY,
+            theme.secondaryContainer,
+            theme.onSecondaryContainer,
+            "投屏方式",
+            "独立车机屏",
+            () -> openSubPage(PAGE_MODE));
+        tilesRow.addView(modeTile.root, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        mainPage.addView(tilesRow);
+
+        // ==================== PAGE 1: PROJECTION MODE SUBPAGE ====================
+        modePage = new LinearLayout(host);
+        modePage.setOrientation(LinearLayout.VERTICAL);
+        modePage.setPadding(pad, UiTheme.dp(host, 12), pad, UiTheme.dp(host, 24));
+        modePage.setVisibility(View.GONE);
+        modePage.addView(buildSubPageHeader("投屏方式", null));
+        modePageBody = new LinearLayout(host);
+        modePageBody.setOrientation(LinearLayout.VERTICAL);
+        modePage.addView(modePageBody);
+
+        // ==================== PAGE 2: PREPARATION SUBPAGE ====================
+        envPage = new LinearLayout(host);
+        envPage.setOrientation(LinearLayout.VERTICAL);
+        envPage.setPadding(pad, UiTheme.dp(host, 12), pad, UiTheme.dp(host, 24));
+        envPage.setVisibility(View.GONE);
+        envPageModeChip = theme.badge(host, "独立车机屏", theme.primaryContainer, theme.onPrimaryContainer);
+        envPage.addView(buildSubPageHeader("使用准备", envPageModeChip));
+        envPageBody = new LinearLayout(host);
+        envPageBody.setOrientation(LinearLayout.VERTICAL);
+        envPage.addView(envPageBody);
+
+        stack.addView(mainPage, new FrameLayout.LayoutParams(-1, -2));
+        stack.addView(modePage, new FrameLayout.LayoutParams(-1, -2));
+        stack.addView(envPage, new FrameLayout.LayoutParams(-1, -2));
+        addView(stack);
         refresh();
     }
 
-    private LinearLayout buildInsetChip(String title, String sub) {
-        LinearLayout box = new LinearLayout(host);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(theme.roundedBg(host, theme.elevated, theme.border, 1, 14));
-        box.setPadding(UiTheme.dp(host, 12), UiTheme.dp(host, 10), UiTheme.dp(host, 12), UiTheme.dp(host, 10));
-        TextView t = theme.label(host, title, 11, theme.textSecondary, true);
-        t.setSingleLine(true);
-        box.addView(t);
-        TextView s = theme.label(host, sub, 13, theme.textPrimary, true);
-        s.setSingleLine(true);
-        s.setPadding(0, UiTheme.dp(host, 3), 0, 0);
-        box.addView(s);
-        return box;
+    private LinearLayout buildSubPageHeader(String title, View trailingView) {
+        LinearLayout bar = new LinearLayout(host);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(0, 0, 0, UiTheme.dp(host, 14));
+
+        TextView backBtn = theme.label(host, "‹ 返回", 14, theme.onSecondaryContainer, 600);
+        backBtn.setBackground(theme.rippleBg(host, theme.secondaryContainer, Color.TRANSPARENT, 0, 99));
+        backBtn.setPadding(UiTheme.dp(host, 14), UiTheme.dp(host, 7), UiTheme.dp(host, 16), UiTheme.dp(host, 7));
+        backBtn.setOnClickListener(v -> openSubPage(PAGE_MAIN));
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(-2, -2);
+        bLp.rightMargin = UiTheme.dp(host, 12);
+        bar.addView(backBtn, bLp);
+
+        bar.addView(theme.label(host, title, 20, theme.textPrimary, 700),
+            new LinearLayout.LayoutParams(0, -2, 1f));
+        if (trailingView != null) {
+            bar.addView(trailingView);
+        }
+        return bar;
     }
 
-    private void updateChecklistVisibility() {
-        checklistBody.setVisibility(checklistExpanded ? View.VISIBLE : View.GONE);
-        checklistChevron.setImageDrawable(CarBridgeIcons.create(
-            host,
-            checklistExpanded ? CarBridgeIcons.Kind.CHEVRON_UP : CarBridgeIcons.Kind.CHEVRON_DOWN,
-            18, theme.textSecondary));
+    public void openSubPage(int page) {
+        currentPage = page;
+        mainPage.setVisibility(page == PAGE_MAIN ? View.VISIBLE : View.GONE);
+        modePage.setVisibility(page == PAGE_MODE ? View.VISIBLE : View.GONE);
+        envPage.setVisibility(page == PAGE_ENV ? View.VISIBLE : View.GONE);
+        scrollTo(0, 0);
+        refresh();
+        if (hostActions != null) {
+            hostActions.onSubPageStateChanged();
+        }
+    }
+
+    public boolean isInSubPage() {
+        return currentPage != PAGE_MAIN;
+    }
+
+    public boolean handleBackPressed() {
+        if (currentPage != PAGE_MAIN) {
+            openSubPage(PAGE_MAIN);
+            return true;
+        }
+        return false;
+    }
+
+    /** Public entry so Settings "我的车机" opens the exact same unified vehicle &amp; brand sheet. */
+    public void openMyVehicleSheet() {
+        showVehiclePickerSheet();
+    }
+
+    private void openVisualGuide(int initialPage) {
+        VisualGuideSheet.show(host, theme, initialPage, new VisualGuideSheet.Actions() {
+            @Override
+            public void onOpenModePage() {
+                openSubPage(PAGE_MODE);
+            }
+
+            @Override
+            public void onOpenWirelessDebugWizard() {
+                ShizukuWizardDialog.show(host, theme);
+            }
+
+            @Override
+            public void onOpenEnvironmentPage() {
+                openSubPage(PAGE_ENV);
+            }
+
+            @Override
+            public void onOpenVehiclePairing() {
+                showVehiclePickerSheet();
+            }
+        });
     }
 
     private static String formatDurationMmSs(long totalSec) {
@@ -452,7 +464,7 @@ public final class DashboardTabView extends ScrollView {
         if (engine == null) return;
         long sec = engine.getStreamingElapsedSec();
         if (sec >= 0L) {
-            heroTimerBadge.setText(formatDurationMmSs(sec));
+            heroTimerBadge.setText("· " + formatDurationMmSs(sec));
             heroTimerBadge.setVisibility(View.VISIBLE);
             if (attachedToWindow && !timerTickScheduled) {
                 timerTickScheduled = true;
@@ -465,257 +477,528 @@ public final class DashboardTabView extends ScrollView {
         }
     }
 
-    private HealthTile buildHealthTile(String title) {
-        LinearLayout box = new LinearLayout(host);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(theme.rippleBg(host, theme.card, theme.border, 1, 18));
-        int p = UiTheme.dp(host, 13);
-        box.setPadding(p, UiTheme.dp(host, 12), p, UiTheme.dp(host, 12));
-
-        LinearLayout top = new LinearLayout(host);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView iv = new ImageView(host);
-        iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 18), UiTheme.dp(host, 18));
-        ivLp.rightMargin = UiTheme.dp(host, 8);
-        top.addView(iv, ivLp);
-
-        TextView titleTv = theme.label(host, title, 14, theme.textPrimary, true);
-        titleTv.setSingleLine(true);
-        top.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1f));
-
-        View dot = new View(host);
-        dot.setBackground(theme.roundedBg(host, theme.success, Color.TRANSPARENT, 0, 99));
-        top.addView(dot, new LinearLayout.LayoutParams(UiTheme.dp(host, 8), UiTheme.dp(host, 8)));
-        box.addView(top);
-
-        TextView subTv = theme.label(host, "检查中", 12, theme.textSecondary, false);
-        subTv.setSingleLine(true);
-        subTv.setPadding(0, UiTheme.dp(host, 6), 0, 0);
-        box.addView(subTv);
-        return new HealthTile(box, iv, dot, titleTv, subTv);
-    }
-
-    private static LinearLayout.LayoutParams tileLayoutParams(Context ctx, boolean rightMargin) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
-        if (rightMargin) lp.rightMargin = UiTheme.dp(ctx, 10);
-        return lp;
-    }
-
-    private void showQuickGuideDialog() {
-        new AlertDialog.Builder(host)
-            .setTitle("上车连接与边连边上网指南")
-            .setMessage(currentTipText)
-            .setPositiveButton("知道了", null)
-            .show();
-    }
-
     public void refresh() {
-        boolean devMode = AppPreferences.isDeveloperModeEnabled(host);
-        devChip.setVisibility(devMode ? View.VISIBLE : View.GONE);
-        boolean canExport = !engine.isBusy() && engine.hasReport();
-        exportChip.setAlpha(canExport ? 1.0f : 0.55f);
-
         boolean btPerm = engine.hasBluetoothPermissions();
         boolean btOn = engine.isBluetoothEnabled();
         BluetoothDevice sel = engine.getSelectedDevice();
         boolean hasCar = btPerm && btOn && sel != null;
         boolean vdEnabled = CarDisplayController.isVirtualDisplayModeEnabled();
         boolean daemonOn = CarDisplayController.isDaemonConnected();
-        boolean shzInstalled = ShizukuClient.isShizukuInstalled(host);
-        boolean shzRunning = ShizukuClient.isBinderAlive();
-        boolean shzPerm = shzRunning && (ShizukuClient.isPermissionGranted() || ShizukuClient.checkSelfPermission());
+        boolean daemonOutdated = daemonOn && CarDisplayController.isDaemonProtocolOutdated();
+        boolean daemonReady = daemonOn && !daemonOutdated;
         boolean notifOn = isNotificationsEnabled();
+        boolean basePermReady = btPerm && notifOn;
         boolean batteryFree = isBatteryOptimizationIgnored();
         boolean accOn = CarPlayAccessibilityService.isServiceEnabled();
         boolean mediaOn = CarMediaSessionTracker.isNotificationAccessEnabled(host);
-        boolean wifiOn = WifiEndpointManager.inspectWifi(host).isConnected;
+        String savedBtMac = AppPreferences.loadControllerBtMac(host).trim();
+        boolean btMacAuto = AppPreferences.isControllerBtMacAutoDetected(host);
+        boolean btMacReady = !savedBtMac.isEmpty();
 
-        OnboardingEvaluator.ReadinessReport report = OnboardingEvaluator.evaluate(
-            new OnboardingEvaluator.HealthInput(
-                btPerm, btOn, hasCar,
-                shzInstalled, shzRunning, shzPerm, daemonOn,
-                vdEnabled, notifOn, batteryFree, wifiOn));
-        boolean adbPaired = BuiltinAdbEngine.isPaired(host);
-        boolean daemonOutdated = daemonOn && CarDisplayController.isDaemonProtocolOutdated();
-        boolean engineReady = report.displayEngineReady && !daemonOutdated;
-        OnboardingEvaluator.SetupChecklist checklist = OnboardingEvaluator.evaluateSetupChecklist(
-            notifOn, batteryFree, accOn, mediaOn, engineReady, report.btReady);
+        OnboardingEvaluator.ModeEnvReport envReport = OnboardingEvaluator.evaluateModeEnvironment(
+            vdEnabled, daemonReady, btMacReady, basePermReady, batteryFree, mediaOn, accOn, hasCar);
+        boolean allEnvReady = envReport.readyCount == envReport.totalCount;
 
-        // Update Hero card
         boolean active = engine.isSessionActive();
         boolean vdActive = CarDisplayController.isVirtualDisplayActive();
         boolean phoneOff = CarPlaySessionService.isPhysicalScreenOff();
         OnboardingEvaluator.ConnectionPhase phase = engine.getPhase();
 
-        String headline = OnboardingEvaluator.resolveHeroHeadline(phase, daemonOn, vdEnabled, phoneOff);
-        heroTitle.setText(headline);
-        if (!active && phase != OnboardingEvaluator.ConnectionPhase.STREAMING
-                && checklist.nextStepNumber > 0
-                && engine.getStatusTone() != CarBridgeEngine.StatusTone.ERROR
-                && engine.getStatusTone() != CarBridgeEngine.StatusTone.WARN) {
-            heroDetail.setText(checklist.nextStepHint);
-        } else {
-            heroDetail.setText(engine.getStatusText());
-        }
+        HeadunitProfileRegistry.HeadunitProfile effProfile = engine.getEffectiveHeadunitProfile();
+        String carName = sel != null ? engine.formatDeviceTitle(sel) : effProfile.brandName;
+        heroCarChip.setText((sel != null ? carName : "选择我的车机") + " ›");
 
+        // --- Update Material 3 Hero Card ---
         if (phase == OnboardingEvaluator.ConnectionPhase.STREAMING) {
-            heroCard.setBackground(theme.gradientRoundedBg(
-                host, theme.heroStreamingBg, theme.heroStreamingBgEnd, theme.heroStreamingStroke, 1, 24));
-            heroBadge.setText("● 正在投屏中");
-            heroBadge.setBackground(theme.roundedBg(host, theme.successBg, Color.TRANSPARENT, 0, 99));
-            heroBadge.setTextColor(theme.success);
-            String modeSummary = vdActive
-                ? (CarDisplayController.isSplitModeActive() ? "双卡分屏" : "独立全屏")
-                    + (AppPreferences.loadHighFpsMode(host) ? " · 60fps" : " · 30fps")
-                : "整机镜像";
-            heroMetaChip.setText(modeSummary);
-            heroMetaChip.setVisibility(View.VISIBLE);
+            heroCard.setBackground(theme.roundedBg(host, theme.heroStreamingBg, Color.TRANSPARENT, 0, 24));
+            heroStatusDot.setBackground(theme.roundedBg(host, theme.success, Color.TRANSPARENT, 0, 99));
+            heroStatusText.setText("已连接");
+            heroStatusText.setTextColor(theme.success);
+            heroTitle.setText(phoneOff ? "车机运行中 · 手机已息屏" : "已连接车机");
+            heroDetail.setText(vdActive
+                ? "车机正在独立显示导航与音乐，手机可放心锁屏或自由使用。"
+                : "正在将手机画面实时同步到车机屏幕，请保持手机亮屏。");
         } else {
-            heroCard.setBackground(theme.gradientRoundedBg(
-                host, theme.heroBg, theme.heroBgEnd, theme.heroStroke, 1, 24));
-            heroMetaChip.setVisibility(View.GONE);
+            heroCard.setBackground(theme.roundedBg(host, theme.heroBg, Color.TRANSPARENT, 0, 24));
             if (active) {
-                heroBadge.setText("● 连接进行中");
-                heroBadge.setBackground(theme.roundedBg(host, theme.warnBg, Color.TRANSPARENT, 0, 99));
-                heroBadge.setTextColor(theme.warn);
-            } else if (checklist.readyCount == checklist.totalCount) {
-                heroBadge.setText("● 就绪 6/6");
-                heroBadge.setBackground(theme.roundedBg(host, theme.successBg, Color.TRANSPARENT, 0, 99));
-                heroBadge.setTextColor(theme.success);
+                heroStatusDot.setBackground(theme.roundedBg(host, theme.warn, Color.TRANSPARENT, 0, 99));
+                heroStatusText.setText("连接中");
+                heroStatusText.setTextColor(theme.warn);
+                heroTitle.setText("正在连接车机...");
+                heroDetail.setText(engine.getStatusText());
+            } else if (allEnvReady) {
+                heroStatusDot.setBackground(theme.roundedBg(host, theme.success, Color.TRANSPARENT, 0, 99));
+                heroStatusText.setText("已就绪");
+                heroStatusText.setTextColor(theme.success);
+                heroTitle.setText("准备就绪，上车即连");
+                heroDetail.setText(vdEnabled
+                    ? "点下方按钮即可连接车机；连上后可锁屏省电，车机画面不受影响。"
+                    : "当前为直接投屏模式，点下方按钮即可将手机画面投到车机屏幕。");
             } else {
-                heroBadge.setText("● 待配置 " + checklist.readyCount + "/" + checklist.totalCount);
-                heroBadge.setBackground(theme.roundedBg(host, theme.warnBg, Color.TRANSPARENT, 0, 99));
-                heroBadge.setTextColor(theme.warn);
+                heroStatusDot.setBackground(theme.roundedBg(host, theme.warn, Color.TRANSPARENT, 0, 99));
+                heroStatusText.setText("待准备");
+                heroStatusText.setTextColor(theme.warn);
+                heroTitle.setText("还差几步就能上车使用");
+                heroDetail.setText(plainNextStepHint(vdEnabled, daemonReady, hasCar, basePermReady, envReport));
             }
         }
 
         if (active) {
-            primaryBtn.setText("结束投屏 / 停止连接");
-            primaryBtn.setTextColor(0xFFFFFFFF);
+            primaryBtn.setText("断开连接");
+            primaryBtn.setTextColor(Color.WHITE);
             primaryBtn.setBackground(theme.rippleBg(host, theme.danger, Color.TRANSPARENT, 0, 99));
             primaryBtn.setCompoundDrawablesWithIntrinsicBounds(
                 CarBridgeIcons.create(host, CarBridgeIcons.Kind.STOP, 18, Color.WHITE), null, null, null);
         } else if (engine.isLoopbackDebugConfigured()) {
-            primaryBtn.setText("连接本地控制台 (127.0.0.1)");
+            primaryBtn.setText("连接本地测试端");
             primaryBtn.setTextColor(theme.onPrimary);
-            int endCol = theme.dark ? 0xFF0066D6 : 0xFF0062CC;
-            primaryBtn.setBackground(theme.gradientRippleBg(host, theme.primary, endCol, Color.TRANSPARENT, 0, 99));
+            primaryBtn.setBackground(theme.rippleBg(host, theme.primary, Color.TRANSPARENT, 0, 99));
             primaryBtn.setCompoundDrawablesWithIntrinsicBounds(
                 CarBridgeIcons.create(host, CarBridgeIcons.Kind.WRENCH, 18, theme.onPrimary), null, null, null);
         } else {
-            primaryBtn.setText("一键连接 CarPlay");
+            primaryBtn.setText("开始连接车机");
             primaryBtn.setTextColor(theme.onPrimary);
-            int endCol = theme.dark ? 0xFF0066D6 : 0xFF0062CC;
-            primaryBtn.setBackground(theme.gradientRippleBg(host, theme.primary, endCol, Color.TRANSPARENT, 0, 99));
+            primaryBtn.setBackground(theme.rippleBg(host, theme.primary, Color.TRANSPARENT, 0, 99));
             primaryBtn.setCompoundDrawablesWithIntrinsicBounds(
                 CarBridgeIcons.create(host, CarBridgeIcons.Kind.CAR, 20, theme.onPrimary), null, null, null);
         }
         refreshStreamingTimer();
 
-        // Update 2+1 Channel Status Card
-        boolean hevcPref = AppPreferences.loadPreferHevc(host);
-        boolean altClusterPref = AppPreferences.loadClusterMapAltScreen(host);
-        String fpsTag = AppPreferences.loadHighFpsMode(host) ? "60fps" : "30fps";
-        videoChipSub.setText((hevcPref ? "HEVC" : "H.264") + " · " + fpsTag + (altClusterPref ? " · 副屏开" : ""));
-
-        boolean wifiAud = AppPreferences.loadCarPlayWifiAudio(host);
-        boolean micUplink = AppPreferences.loadCarMicUplink(host);
-        audioChipSub.setText((wifiAud ? "Wi-Fi 独占" : "蓝牙路由") + (micUplink ? " · 车机麦" : ""));
-
-        String engChipLabel = !vdEnabled ? "整机镜像模式（未用虚拟屏）"
-            : (daemonOutdated ? "引擎版本旧 · 点击升级"
-                : (daemonOn ? "免 Shizuku 已运行 · 状态正常"
-                    : (adbPaired ? "已配对 · 点击自动唤醒" : "未激活 · 点击打开配对向导")));
-        engineChipSub.setText(engChipLabel);
-        engineChipDot.setBackground(theme.roundedBg(host,
-            engineReady ? theme.success : theme.warn, Color.TRANSPARENT, 0, 99));
-        engineChipBox.setOnClickListener(v -> fixDisplayEngine(vdEnabled, daemonOn, shzRunning, shzPerm));
-
-        boolean allReady = checklist.readyCount == checklist.totalCount;
-        if (!checklistUserToggled) {
-            checklistExpanded = !allReady;
-        }
-        checklistTitle.setText(allReady ? "运行环境已全部就绪（点击展开详情）" : "首次运行准备（按 1→6 顺序完成）");
-        checklistBadge.setText(checklist.readyCount + "/" + checklist.totalCount);
-        checklistBadge.setBackground(theme.roundedBg(host, allReady ? theme.successBg : theme.warnBg, Color.TRANSPARENT, 0, 99));
-        checklistBadge.setTextColor(allReady ? theme.success : theme.warn);
-        updateChecklistVisibility();
-
-        boolean waitingInbound = engine.isWaitingInbound();
-        finishEarlyBtn.setVisibility(waitingInbound ? View.VISIBLE : View.GONE);
+        finishEarlyBtn.setVisibility(engine.isWaitingInbound() ? View.VISIBLE : View.GONE);
 
         boolean canTogglePhoneScreen = engine.isBusy() && vdActive;
         screenOffBtn.setVisibility(canTogglePhoneScreen ? View.VISIBLE : View.GONE);
-        screenOffBtn.setText(phoneOff
-            ? "点亮手机屏幕（车机仍在运行）"
-            : "仅熄灭手机屏（车机保持常亮）");
+        screenOffBtn.setText(phoneOff ? "点亮手机屏幕" : "仅熄灭手机屏（车机保持常亮）");
         screenOffBtn.setCompoundDrawablesWithIntrinsicBounds(
             CarBridgeIcons.create(host, phoneOff ? CarBridgeIcons.Kind.SUN : CarBridgeIcons.Kind.MOON,
-                18, theme.textPrimary), null, null, null);
+                18, theme.primary), null, null, null);
 
-        // Update 3x2 ordered setup tiles (1 -> 6)
-        String btSub = !btPerm ? "点击授权蓝牙" : (!btOn ? "蓝牙未开启" : (sel != null ? engine.formatDeviceTitle(sel) : "点此广播配对"));
-        String engSub = !vdEnabled ? "整机镜像模式"
-            : (daemonOutdated ? "旧版引擎·点此升级"
-                : (daemonOn ? "免Shizuku已运行" : (adbPaired ? "已配对·点此唤醒" : "点此无线配对")));
-        styleHealthTile(tileNotif, CarBridgeIcons.Kind.BELL,
-            notifOn ? "已开启" : "点此允许通知", notifOn, v -> fixNotifications());
-        styleHealthTile(tileBattery, CarBridgeIcons.Kind.SHIELD,
-            batteryFree ? "不受限制" : "点此加白名单", batteryFree, v -> openBatteryOptimizationSettings());
-        styleHealthTile(tileAccessibility, CarBridgeIcons.Kind.BOLT,
-            accOn ? "已开启·支持读码" : "点此开启（前置）", accOn, v -> openAccessibilitySettings());
-        styleHealthTile(tileMediaAccess, CarBridgeIcons.Kind.SWAP,
-            mediaOn ? "已开启·同步歌曲" : "点此开启（推荐）", mediaOn, v -> openMediaAccessSettings());
-        styleHealthTile(tileEngine, CarBridgeIcons.Kind.DISPLAY, engSub,
-            engineReady, v -> fixDisplayEngine(vdEnabled, daemonOn, shzRunning, shzPerm));
-        styleHealthTile(tileBt, CarBridgeIcons.Kind.BLUETOOTH, btSub,
-            report.btReady, v -> fixBluetooth(btPerm, btOn));
-
-        // Update summary rows
-        vehicleRow.valueBadge.setText(sel != null ? engine.formatDeviceTitle(sel) : "未配对");
-        vehicleRow.valueBadge.setBackground(theme.roundedBg(host,
-            sel != null ? theme.successBg : theme.warnBg, Color.TRANSPARENT, 0, 99));
-        vehicleRow.valueBadge.setTextColor(sel != null ? theme.success : theme.warn);
-
-        List<String> wl = CarDisplayController.loadInstalledWhitelistPackages(host);
-        appsSummaryRow.valueBadge.setText(wl.size() + " 个应用");
-
-        // Dynamic onboarding tip (compact 1-line summary on screen, full guide on tap)
-        String tip;
-        String shortSummary;
-        if (!vdEnabled) {
-            tip = "当前处于「整机镜像」模式；如需车机与手机互不干扰，可在「设置」开启独立虚拟屏。";
-            shortSummary = "当前为整机镜像模式，可在设置切换独立虚拟屏";
-        } else if (checklist.nextStepNumber > 0) {
-            tip = "推荐按首页 1→6 顺序完成首次准备：\n"
-                + "1. 状态栏通知  2. 后台防杀（不受限制）\n"
-                + "3. 无障碍服务（开后再配对虚拟屏可自动读 6 位码）\n"
-                + "4. 媒体通知读取  5. 虚拟屏引擎（无线配对）\n"
-                + "6. 蓝牙车机（重连/新车机点「CarPlay 广播配对」）\n\n"
-                + "当前建议：" + checklist.nextStepHint;
-            shortSummary = checklist.nextStepHint;
+        // --- Progressive-Disclosure Readiness Area ---
+        if (allEnvReady) {
+            setupPendingCard.setVisibility(View.GONE);
+            setupReadyStrip.setVisibility(View.VISIBLE);
+            setupReadyText.setText(vdEnabled
+                ? "独立车机屏与所需权限已全部就绪"
+                : "直接投屏所需的基础权限已就绪");
         } else {
-            tip = "1. 上车用法：点【一键连接 CarPlay】，在宝马屏幕选移动设备【Apple CarPlay】即可；投屏后可按电源键或点【仅熄灭手机屏】省电防烧屏。\n\n"
-                + "2. 重连或换新宝马无 CarPlay 模式：点【6. 蓝牙车机 → 配对新/重连宝马 (CarPlay广播)】，再从宝马中控搜索配对。\n\n"
-                + "3. 边投屏边联网：请在系统 WLAN 设置「忘记」DIRECT-BMW 热点，保留手机 5G/4G 上网。";
-            shortSummary = "6 项配置已就绪 · 点击查看上车连接与边连边上网指南";
+            setupPendingCard.setVisibility(View.VISIBLE);
+            setupReadyStrip.setVisibility(View.GONE);
+            int remain = Math.max(1, envReport.totalCount - envReport.readyCount);
+            setupProgressBadge.setText("还差 " + remain + " 项 · 去完成 ›");
+            final float ratio = envReport.totalCount > 0
+                ? ((float) envReport.readyCount / envReport.totalCount) : 0f;
+            setupProgressFill.post(() -> {
+                View parent = (View) setupProgressFill.getParent();
+                if (parent != null && parent.getWidth() > 0) {
+                    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) setupProgressFill.getLayoutParams();
+                    lp.width = Math.max(UiTheme.dp(host, ratio > 0f ? 10 : 0),
+                        Math.round(parent.getWidth() * ratio));
+                    setupProgressFill.setLayoutParams(lp);
+                }
+            });
+            setupNextTitle.setText(plainNextStepTitle(vdEnabled, daemonReady, daemonOutdated, hasCar, basePermReady));
+            setupNextSub.setText(plainNextStepHint(vdEnabled, daemonReady, hasCar, basePermReady, envReport));
         }
-        currentTipText = tip;
-        guideSubLabel.setText(shortSummary);
+
+        // --- Update 2-Column Quick Tiles ---
+        vehicleTile.subtitleView.setText(sel != null
+            ? engine.formatDeviceTitle(sel)
+            : (effProfile.brandName + " · 未配对"));
+        modeTile.subtitleView.setText(vdEnabled ? "独立车机屏（推荐）" : "直接投屏（免配对）");
+
+        // Render active 2nd-level subpages on demand
+        if (currentPage == PAGE_MODE) {
+            rebuildModeSubPage(vdEnabled, daemonReady, daemonOutdated);
+        } else if (currentPage == PAGE_ENV) {
+            rebuildEnvSubPage(vdEnabled, daemonOn, daemonReady, daemonOutdated,
+                btMacReady, btMacAuto, savedBtMac, basePermReady, btPerm, notifOn,
+                batteryFree, mediaOn, accOn);
+        }
     }
 
-    private void styleHealthTile(
-            HealthTile tile, CarBridgeIcons.Kind iconKind, String subtitle, boolean ok, View.OnClickListener onClick) {
-        int accent = ok ? theme.success : theme.warn;
-        int stroke = ok ? theme.border : (theme.dark ? 0x66FF9F0A : 0x66D97706);
-        tile.root.setBackground(theme.rippleBg(host, theme.card, stroke, 1, 18));
-        tile.iconView.setImageDrawable(CarBridgeIcons.create(host, iconKind, 18, ok ? theme.primary : theme.warn));
-        tile.statusDot.setBackground(theme.roundedBg(host, accent, Color.TRANSPARENT, 0, 99));
-        tile.subView.setText(subtitle);
-        tile.subView.setTextColor(ok ? theme.textSecondary : theme.warn);
-        tile.root.setOnClickListener(onClick);
+    private String plainNextStepTitle(
+            boolean vdEnabled, boolean daemonReady, boolean daemonOutdated,
+            boolean hasCar, boolean basePermReady) {
+        if (vdEnabled && !daemonReady) {
+            return daemonOutdated ? "点击一键升级独立车机屏" : "下一步：连一次 Wi-Fi 开启独立车机屏";
+        }
+        if (!basePermReady) {
+            return "下一步：允许蓝牙与通知权限";
+        }
+        if (!hasCar) {
+            return "下一步：配对或选择你的车机";
+        }
+        return "下一步：一键开启剩余权限";
+    }
+
+    private String plainNextStepHint(
+            boolean vdEnabled, boolean daemonReady, boolean hasCar,
+            boolean basePermReady, OnboardingEvaluator.ModeEnvReport envReport) {
+        if (vdEnabled && !daemonReady) {
+            return "连任意 Wi-Fi 配对一次即可，之后上车不用再设，手机还能锁屏省电。";
+        }
+        if (!basePermReady) {
+            return "开启后手机才能连接车机，并在状态栏保持稳定运行。";
+        }
+        if (!hasCar) {
+            return "在「我的车机」里选好常用车辆，以后上车一点就通。";
+        }
+        return "点这里可一键补齐后台保活、音乐封面同步与旋钮操作权限。";
+    }
+
+    private void rebuildModeSubPage(boolean vdEnabled, boolean daemonReady, boolean daemonOutdated) {
+        modePageBody.removeAllViews();
+
+        TextView intro = theme.label(host,
+            "根据平时用车习惯选择即可，随时都能切换。",
+            13, theme.textSecondary, 400);
+        intro.setPadding(UiTheme.dp(host, 4), 0, UiTheme.dp(host, 4), UiTheme.dp(host, 14));
+        modePageBody.addView(intro);
+
+        LinearLayout vdCard = buildModeChoiceCard(
+            "独立车机屏",
+            "推荐",
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            vdEnabled,
+            new String[] {
+                "• 车机独立显示导航与音乐，手机可以锁屏省电或正常回消息。",
+                "• 首次连一次 Wi-Fi 完成开启后，剩余权限都能一键自动搞定。",
+                daemonReady
+                    ? "• 当前状态：已开启并就绪，随时可上车连接。"
+                    : (daemonOutdated
+                        ? "• 当前状态：检测到新版，点击即可自动升级。"
+                        : "• 开启前准备：需先连任意 Wi-Fi 完成一次 6 位码配对。")
+            },
+            () -> {
+                if (vdEnabled && daemonReady) return;
+                ProjectionModeHelper.requestSwitchToVirtualMode(
+                    host, theme, this::refresh, () -> openVisualGuide(1));
+            });
+        LinearLayout.LayoutParams c1Lp = new LinearLayout.LayoutParams(-1, -2);
+        c1Lp.bottomMargin = UiTheme.dp(host, 12);
+        modePageBody.addView(vdCard, c1Lp);
+
+        LinearLayout mirrorCard = buildModeChoiceCard(
+            "直接投屏",
+            "免配对",
+            theme.secondaryContainer,
+            theme.onSecondaryContainer,
+            !vdEnabled,
+            new String[] {
+                "• 不用开开发者选项，也不用无线配对，打开蓝牙权限就能直接用。",
+                "• 适合临时借车或快速体验；投屏期间需要保持手机亮屏。"
+            },
+            () -> {
+                if (!vdEnabled) return;
+                CarDisplayController.setVirtualDisplayModeEnabled(false);
+                Toast.makeText(host, "已切换为「直接投屏」", Toast.LENGTH_SHORT).show();
+                refresh();
+            });
+        LinearLayout.LayoutParams c2Lp = new LinearLayout.LayoutParams(-1, -2);
+        c2Lp.bottomMargin = UiTheme.dp(host, 14);
+        modePageBody.addView(mirrorCard, c2Lp);
+
+        LinearLayout tipCard = theme.card(host, 16);
+        tipCard.addView(theme.label(host, "不知道怎么选？", 14, theme.textPrimary, 700));
+        TextView tipBody = theme.label(host,
+            "每天开车导航听歌，优先选「独立车机屏」（更省电、手机不发烫、车机像原厂一样好用）；如果现在就在车上没连 Wi-Fi，先选「直接投屏」马上就能用，回家连上 Wi-Fi 再切回来。",
+            13, theme.textSecondary, 400);
+        tipBody.setLineSpacing(UiTheme.dp(host, 4), 1f);
+        tipBody.setPadding(0, UiTheme.dp(host, 6), 0, 0);
+        tipCard.addView(tipBody);
+        modePageBody.addView(tipCard);
+    }
+
+    private LinearLayout buildModeChoiceCard(
+            String title, String tag, int tagBg, int tagFg,
+            boolean selected, String[] bullets, Runnable onClick) {
+        LinearLayout card = new LinearLayout(host);
+        card.setOrientation(LinearLayout.VERTICAL);
+        int fill = selected ? theme.heroBg : theme.card;
+        card.setBackground(theme.rippleBg(host, fill, Color.TRANSPARENT, 0, 20));
+        if (!theme.dark && !selected) {
+            card.setElevation(UiTheme.dp(host, 1));
+        }
+        int p = UiTheme.dp(host, 18);
+        card.setPadding(p, p, p, p);
+
+        LinearLayout top = new LinearLayout(host);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(theme.label(host, title, 17, theme.textPrimary, 700));
+        TextView tagView = theme.badge(host, tag, tagBg, tagFg);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(-2, -2);
+        tLp.leftMargin = UiTheme.dp(host, 8);
+        top.addView(tagView, tLp);
+        top.addView(new View(host), new LinearLayout.LayoutParams(0, 1, 1f));
+        top.addView(theme.label(host,
+            selected ? "● 使用中" : "选择",
+            12, selected ? theme.primary : theme.textSecondary, 700));
+        card.addView(top);
+
+        for (String line : bullets) {
+            TextView tv = theme.label(host, line, 13, theme.textSecondary, 400);
+            tv.setLineSpacing(UiTheme.dp(host, 3), 1f);
+            tv.setPadding(0, UiTheme.dp(host, 8), 0, 0);
+            card.addView(tv);
+        }
+
+        card.setOnClickListener(v -> {
+            if (onClick != null) onClick.run();
+        });
+        return card;
+    }
+
+    private void rebuildEnvSubPage(
+            boolean vdEnabled, boolean daemonOn, boolean daemonReady, boolean daemonOutdated,
+            boolean btMacReady, boolean btMacAuto, String savedBtMac,
+            boolean basePermReady, boolean btPerm, boolean notifOn,
+            boolean batteryFree, boolean mediaOn, boolean accOn) {
+        envPageBody.removeAllViews();
+        envPageModeChip.setText(vdEnabled ? "独立车机屏" : "直接投屏");
+
+        // Top quick switcher row so Settings -> "投屏方式与准备" reaches both cleanly
+        LinearLayout modeJumpCard = theme.m3ListCard(host);
+        modeJumpCard.addView(theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.DISPLAY,
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            "当前投屏方式",
+            vdEnabled ? "独立车机屏（支持手机息屏与分屏）" : "直接投屏（免配对，手机画面同步）",
+            "切换",
+            true,
+            () -> openSubPage(PAGE_MODE)).root);
+        LinearLayout.LayoutParams mjLp = new LinearLayout.LayoutParams(-1, -2);
+        mjLp.bottomMargin = UiTheme.dp(host, 8);
+        envPageBody.addView(modeJumpCard, mjLp);
+
+        if (vdEnabled) {
+            envPageBody.addView(theme.sectionTitle(host, "第 1 步 · 开启独立车机屏"));
+            LinearLayout step1Card = theme.card(host, 14);
+
+            String engineSub;
+            if (daemonReady) {
+                engineSub = "已成功开启，连接车机时可独立显示并允许手机锁屏";
+            } else if (daemonOutdated) {
+                engineSub = "检测到后台服务有新版，点下方按钮即可自动更新";
+            } else {
+                boolean wifiOn = WifiEndpointManager.inspectWifi(host).isConnected;
+                engineSub = wifiOn
+                    ? "已连上 Wi-Fi，按向导输入一次 6 位配对码就能开启"
+                    : "请先连上任意 Wi-Fi（家里或热点都可以），再开始开启";
+            }
+            step1Card.addView(theme.createM3ListRow(
+                host,
+                CarBridgeIcons.Kind.WIFI,
+                daemonReady ? theme.successBg : theme.warnBg,
+                daemonReady ? theme.success : theme.warn,
+                "独立车机屏服务",
+                engineSub,
+                daemonReady ? "已就绪" : (daemonOutdated ? "待更新" : "未开启"),
+                true,
+                () -> fixDisplayEngine(true, daemonOn)).root);
+
+            if (!daemonReady) {
+                TextView usbTip = theme.label(host,
+                    "推荐设置：开启无线调试前，先在「开发者选项 → 默认 USB 配置」设为「仅充电」（如有「仅调试」也可），可避免切换 Wi-Fi 或连接电脑后需要重新授权。",
+                    12, theme.textSecondary, 400);
+                usbTip.setBackground(theme.roundedBg(host, theme.surfaceLow, Color.TRANSPARENT, 0, 12));
+                usbTip.setLineSpacing(UiTheme.dp(host, 3), 1f);
+                usbTip.setPadding(UiTheme.dp(host, 12), UiTheme.dp(host, 9), UiTheme.dp(host, 12), UiTheme.dp(host, 9));
+                LinearLayout.LayoutParams utLp = new LinearLayout.LayoutParams(-1, -2);
+                utLp.topMargin = UiTheme.dp(host, 8);
+                step1Card.addView(usbTip, utLp);
+
+                Button step1Btn = theme.primaryButton(host,
+                    daemonOutdated ? "一键更新独立车机屏服务" : "开始配对开启（约 1 分钟）");
+                step1Btn.setOnClickListener(v -> fixDisplayEngine(true, daemonOn));
+                LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 48));
+                bLp.topMargin = UiTheme.dp(host, 10);
+                step1Card.addView(step1Btn, bLp);
+
+                Button fallbackMirror = theme.capsuleButton(
+                    host, "现在没连 Wi-Fi？先改用直接投屏",
+                    Color.TRANSPARENT, Color.TRANSPARENT, theme.textSecondary, 38);
+                fallbackMirror.setTextSize(13);
+                fallbackMirror.setOnClickListener(v -> {
+                    CarDisplayController.setVirtualDisplayModeEnabled(false);
+                    Toast.makeText(host, "已切换为「直接投屏」", Toast.LENGTH_SHORT).show();
+                    refresh();
+                });
+                LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 38));
+                fLp.topMargin = UiTheme.dp(host, 4);
+                step1Card.addView(fallbackMirror, fLp);
+            }
+            envPageBody.addView(step1Card);
+
+            envPageBody.addView(theme.sectionTitle(host, "第 2 步 · 常用权限（一键完成）"));
+            boolean allItemsOk = btMacReady && basePermReady && batteryFree && mediaOn && accOn;
+            Button oneClickBtn = theme.primaryButton(host,
+                allItemsOk ? "✓ 所有权限已就绪（点此复查）" : "一键自动开启全部权限");
+            oneClickBtn.setAlpha(daemonReady ? 1f : 0.55f);
+            oneClickBtn.setOnClickListener(v ->
+                ProjectionModeHelper.runOneClickSilentGrant(host, theme, this::refresh));
+            LinearLayout.LayoutParams ocLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 50));
+            ocLp.bottomMargin = UiTheme.dp(host, 12);
+            envPageBody.addView(oneClickBtn, ocLp);
+
+            LinearLayout listCard = theme.m3ListCard(host);
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BELL, "蓝牙与通知权限",
+                "用来发现车机并在状态栏显示连接状态",
+                basePermReady, "已开启", "去开启",
+                () -> requestBasePermissions(btPerm, notifOn)));
+            listCard.addView(theme.divider(host));
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.SHIELD, "允许后台运行",
+                "锁屏后不断连，防止系统自动关闭 CarBridge",
+                batteryFree, "已开启", daemonReady ? "去开启" : "待第1步",
+                this::openBatteryOptimizationSettings));
+            listCard.addView(theme.divider(host));
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.MUSIC_NOTE, "同步音乐封面与切歌",
+                "在车机右侧卡片显示正在播放的歌曲和控制按钮",
+                mediaOn, "已开启", daemonReady ? "去开启" : "待第1步",
+                this::openMediaAccessSettings));
+            listCard.addView(theme.divider(host));
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BOLT, "旋钮与车机反控辅助",
+                "支持车机旋钮选中应用按钮及触控操作",
+                accOn, "已开启", daemonReady ? "去开启" : "待第1步",
+                this::openAccessibilitySettings));
+            listCard.addView(theme.divider(host));
+            String macSub = btMacReady
+                ? ((btMacAuto ? "已自动识别：" : "已填写：") + savedBtMac)
+                : "开启独立车机屏后会自动识别，帮助车机认出同一部手机";
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BLUETOOTH, "手机蓝牙识别码",
+                macSub,
+                btMacReady, "已就绪", daemonReady ? "去读取" : "待第1步",
+                this::showBtMacSheet));
+            envPageBody.addView(listCard);
+        } else {
+            envPageBody.addView(theme.sectionTitle(host, "直接投屏所需权限（免无线配对）"));
+            Button baseBtn = theme.primaryButton(host,
+                basePermReady ? "✓ 蓝牙与通知权限已就绪" : "一键允许蓝牙与通知权限");
+            baseBtn.setOnClickListener(v -> requestBasePermissions(btPerm, notifOn));
+            LinearLayout.LayoutParams bbLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 50));
+            bbLp.bottomMargin = UiTheme.dp(host, 12);
+            envPageBody.addView(baseBtn, bbLp);
+
+            LinearLayout listCard = theme.m3ListCard(host);
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BELL, "蓝牙与通知权限（必选）",
+                "连接车机并在状态栏保持前台运行",
+                basePermReady, "已开启", "去开启",
+                () -> requestBasePermissions(btPerm, notifOn)));
+            listCard.addView(theme.divider(host));
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.SHIELD, "允许后台运行（建议）",
+                "避免系统省电策略中断车机连接",
+                batteryFree, "已开启", "去开启",
+                this::openBatteryOptimizationSettings));
+            listCard.addView(theme.divider(host));
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BOLT, "车机触摸反控（建议）",
+                "在车机屏幕上直接点击操作手机画面",
+                accOn, "已开启", "去开启",
+                this::openAccessibilitySettings));
+            listCard.addView(theme.divider(host));
+            listCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BLUETOOTH, "手机蓝牙识别码（可选）",
+                btMacReady ? ("已填写：" + savedBtMac) : "如车机反复提示重新连接，可点此补充",
+                btMacReady, "已配置", "可选",
+                this::showBtMacSheet));
+            LinearLayout.LayoutParams lcLp = new LinearLayout.LayoutParams(-1, -2);
+            lcLp.bottomMargin = UiTheme.dp(host, 14);
+            envPageBody.addView(listCard, lcLp);
+
+            LinearLayout upCard = new LinearLayout(host);
+            upCard.setOrientation(LinearLayout.VERTICAL);
+            upCard.setBackground(theme.rippleBg(host, theme.heroBg, Color.TRANSPARENT, 0, 20));
+            int upPad = UiTheme.dp(host, 16);
+            upCard.setPadding(upPad, upPad, upPad, upPad);
+            upCard.addView(theme.label(host, "想要锁屏省电 + 车机独立分屏？ ›", 15, theme.primary, 700));
+            TextView upSub = theme.label(host,
+                "点这里升级为「独立车机屏」，连一次 Wi-Fi 就能长期自动使用。",
+                12, theme.textSecondary, 400);
+            upSub.setPadding(0, UiTheme.dp(host, 4), 0, 0);
+            upCard.addView(upSub);
+            upCard.setOnClickListener(v -> ProjectionModeHelper.requestSwitchToVirtualMode(
+                host, theme, this::refresh, () -> openVisualGuide(1)));
+            envPageBody.addView(upCard);
+        }
+    }
+
+    private LinearLayout buildPrepRow(
+            CarBridgeIcons.Kind iconKind,
+            String title,
+            String subtitle,
+            boolean ok,
+            String okLabel,
+            String todoLabel,
+            Runnable onClick) {
+        UiTheme.M3ListRow row = theme.createM3ListRow(
+            host,
+            iconKind,
+            ok ? theme.successBg : theme.surfaceLow,
+            ok ? theme.success : theme.textSecondary,
+            title,
+            subtitle,
+            ok ? okLabel : todoLabel,
+            true,
+            onClick);
+        row.trailingText.setTextColor(ok ? theme.success : theme.warn);
+        return row.root;
+    }
+
+    private void requestBasePermissions(boolean btPerm, boolean notifOn) {
+        if (!btPerm) {
+            if (hostActions != null) hostActions.onRequestBluetoothPermission();
+        } else if (!notifOn) {
+            fixNotifications();
+        } else {
+            Toast.makeText(host, "蓝牙与通知权限均已开启", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showBtMacSheet() {
+        String current = AppPreferences.loadControllerBtMac(host);
+        boolean canAuto = CarDisplayController.supportsOneClickGrant();
+        BottomSheetDialogHelper.showInput(
+            host,
+            theme,
+            "手机蓝牙识别码（MAC）",
+            "部分宝马车机会核对手机的蓝牙识别码，以确认蓝牙和 Wi-Fi 来自同一部手机。开启独立车机屏后一般会自动识别，也可以手动填写。",
+            current,
+            "例如 7C:2E:BD:12:34:56",
+            "保存",
+            text -> {
+                AppPreferences.saveControllerBtMac(host, text);
+                Toast.makeText(host, text.isEmpty() ? "已清空手动蓝牙识别码" : "已保存蓝牙识别码", Toast.LENGTH_SHORT).show();
+                refresh();
+            },
+            canAuto ? "重新自动识别" : "去系统「关于手机」查看",
+            () -> {
+                if (canAuto) {
+                    CarDisplayController.grantAllAppPermissionsAndDetectMacAsync(host, res -> {
+                        if (host.isFinishing() || host.isDestroyed()) return;
+                        if (!res.detectedBtMac.isEmpty()) {
+                            AppPreferences.saveAutoDetectedControllerBtMac(host, res.detectedBtMac);
+                            Toast.makeText(host, "已自动识别：" + res.detectedBtMac, Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(host, "系统未公开蓝牙识别码，可到「关于手机」查看后手动填入", Toast.LENGTH_LONG).show();
+                        }
+                        refresh();
+                    });
+                } else {
+                    try {
+                        host.startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
+                    } catch (Throwable ignored) {}
+                }
+            });
     }
 
     private void onPrimaryActionClick() {
@@ -741,28 +1024,19 @@ public final class DashboardTabView extends ScrollView {
         }
     }
 
-    private void fixBluetooth(boolean btPerm, boolean btOn) {
-        if (!btPerm) {
-            if (hostActions != null) hostActions.onRequestBluetoothPermission();
-        } else if (!btOn) {
-            host.startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
-        } else {
-            showVehiclePickerDialog();
-        }
-    }
-
-    private void fixDisplayEngine(boolean vdEnabled, boolean daemonOn, boolean shzRunning, boolean shzPerm) {
+    private void fixDisplayEngine(boolean vdEnabled, boolean daemonOn) {
         if (!vdEnabled) {
-            Toast.makeText(host, "已选用整机镜像模式；可在「设置」切换独立虚拟屏", Toast.LENGTH_SHORT).show();
+            openSubPage(PAGE_MODE);
             return;
         }
         boolean needUpgrade = daemonOn && CarDisplayController.isDaemonProtocolOutdated();
         if (needUpgrade && CarDisplayController.supportsDaemonSelfUpgrade()) {
-            Toast.makeText(host, "正在静默升级虚拟屏引擎至新版...", Toast.LENGTH_SHORT).show();
+            Toast.makeText(host, "正在自动更新独立车机屏服务...", Toast.LENGTH_SHORT).show();
             CarDisplayController.selfUpgradeDaemonAsync(host, true, ok -> {
                 if (!host.isFinishing() && !host.isDestroyed()) {
                     if (ok) {
-                        Toast.makeText(host, "虚拟屏引擎已升级至新版", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(host, "独立车机屏服务已更新完成", Toast.LENGTH_SHORT).show();
+                        refresh();
                     } else {
                         ShizukuWizardDialog.show(host, theme);
                     }
@@ -770,18 +1044,25 @@ public final class DashboardTabView extends ScrollView {
             });
             return;
         }
-        if ((!daemonOn || needUpgrade) && BuiltinAdbEngine.isPaired(host) && WifiEndpointManager.inspectWifi(host).isConnected) {
-            Toast.makeText(host, needUpgrade ? "正在热升级虚拟屏引擎至新版..." : "正在免 Shizuku 自动唤醒虚拟屏引擎...", Toast.LENGTH_SHORT).show();
+        if ((!daemonOn || needUpgrade) && BuiltinAdbEngine.isPaired(host)
+                && WifiEndpointManager.inspectWifi(host).isConnected) {
+            Toast.makeText(host,
+                needUpgrade ? "正在自动更新独立车机屏服务..." : "正在自动启动独立车机屏服务...",
+                Toast.LENGTH_SHORT).show();
             BuiltinAdbEngine.autoActivateDaemonAsync(host, true, res -> {
                 if (!host.isFinishing() && !host.isDestroyed()) {
                     Toast.makeText(host, res.message, Toast.LENGTH_LONG).show();
                     if (!res.daemonConnected || CarDisplayController.isDaemonProtocolOutdated()) {
                         ShizukuWizardDialog.show(host, theme);
+                    } else {
+                        refresh();
                     }
                 }
             });
             return;
         }
+        boolean shzRunning = ShizukuClient.isBinderAlive();
+        boolean shzPerm = shzRunning && (ShizukuClient.isPermissionGranted() || ShizukuClient.checkSelfPermission());
         if ((!daemonOn || needUpgrade) && shzRunning && shzPerm) {
             engine.ensureShizukuOrSpawn(host);
             return;
@@ -809,7 +1090,7 @@ public final class DashboardTabView extends ScrollView {
         try {
             host.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
             Toast.makeText(host,
-                "请开启【CarBridge 触控服务】（若开关灰色，先到系统应用详情右上角点「允许受限设置」）",
+                "请开启【CarBridge 触控服务】（若开关无法点击，回到「使用准备」点一键自动开启）",
                 Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
             openAppDetailsSettings();
@@ -820,7 +1101,7 @@ public final class DashboardTabView extends ScrollView {
         try {
             host.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
             Toast.makeText(host,
-                "请开启【CarBridge 媒体卡片服务】（若开关灰色，先到系统应用详情右上角点「允许受限设置」）",
+                "请开启【CarBridge 媒体卡片服务】（若开关无法点击，回到「使用准备」点一键自动开启）",
                 Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
             openAppDetailsSettings();
@@ -831,7 +1112,7 @@ public final class DashboardTabView extends ScrollView {
         try {
             Intent i = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
             host.startActivity(i);
-            Toast.makeText(host, "建议将 CarBridge 电池用量设为「不受限制」", Toast.LENGTH_LONG).show();
+            Toast.makeText(host, "请将 CarBridge 设为「不受限制」以防锁屏断连", Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
             openAppDetailsSettings();
         }
@@ -845,42 +1126,112 @@ public final class DashboardTabView extends ScrollView {
         } catch (Throwable ignored) {}
     }
 
-    private void showVehiclePickerDialog() {
+    private void showVehiclePickerSheet() {
         if (!engine.hasBluetoothPermissions()) {
             if (hostActions != null) hostActions.onRequestBluetoothPermission();
             return;
         }
         engine.refreshDevices();
+        HeadunitProfileRegistry.HeadunitProfile activeProfile = engine.getEffectiveHeadunitProfile();
         List<BluetoothDevice> list = engine.getDevices();
-        if (list.isEmpty()) {
-            new AlertDialog.Builder(host)
-                .setTitle("未发现已配对车机")
-                .setMessage("为让宝马识别到 Apple CarPlay 模式，建议先点下方「开启 CarPlay 广播配对新车机」，再在宝马中控「移动设备 → 连接新设备」搜索本手机配对。")
-                .setPositiveButton("开启 CarPlay 广播配对新车机", (d, w) -> engine.startPairNewVehicleBroadcast(host))
-                .setNeutralButton("打开系统蓝牙", (d, w) -> host.startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)))
-                .setNegativeButton("取消", null)
-                .show();
-            return;
+
+        LinearLayout body = new LinearLayout(host);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(theme.label(host, "我的车机", 18, theme.textPrimary, 700));
+
+        TextView intro = theme.label(host,
+            "选好常用车辆后，以后上车只需在主页点「开始连接车机」即可。",
+            12, theme.textSecondary, 400);
+        intro.setPadding(0, UiTheme.dp(host, 4), 0, UiTheme.dp(host, 12));
+        body.addView(intro);
+
+        final Dialog[] holder = new Dialog[1];
+
+        // Unified Brand/Model row inside "我的车机"
+        LinearLayout brandCard = new LinearLayout(host);
+        brandCard.setOrientation(LinearLayout.VERTICAL);
+        brandCard.setBackground(theme.roundedBg(host, theme.surfaceLow, Color.TRANSPARENT, 0, 16));
+        int bp = UiTheme.dp(host, 4);
+        brandCard.setPadding(bp, bp, bp, bp);
+        brandCard.addView(theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.CAR,
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            "车型适配方案",
+            HeadunitProfileRegistry.displayLabelForPreference(
+                engine.getSelectedHeadunitProfileId(), activeProfile),
+            "更改",
+            true,
+            () -> {
+                if (holder[0] != null) holder[0].dismiss();
+                HeadunitProfilePickerSheet.show(host, theme, engine, this::refresh);
+            }).root);
+        LinearLayout.LayoutParams bcLp = new LinearLayout.LayoutParams(-1, -2);
+        bcLp.bottomMargin = UiTheme.dp(host, 12);
+        body.addView(brandCard, bcLp);
+
+        if (!list.isEmpty()) {
+            LinearLayout listCard = new LinearLayout(host);
+            listCard.setOrientation(LinearLayout.VERTICAL);
+            listCard.setBackground(theme.roundedBg(host, theme.surfaceLow, Color.TRANSPARENT, 0, 16));
+            int cp = UiTheme.dp(host, 6);
+            listCard.setPadding(cp, cp, cp, cp);
+
+            BluetoothDevice cur = engine.getSelectedDevice();
+            for (int i = 0; i < list.size(); i++) {
+                final BluetoothDevice d = list.get(i);
+                boolean selected = cur != null && cur.getAddress().equalsIgnoreCase(d.getAddress());
+                if (i > 0) listCard.addView(theme.divider(host));
+                LinearLayout row = new LinearLayout(host);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setMinimumHeight(UiTheme.dp(host, 48));
+                row.setPadding(UiTheme.dp(host, 12), UiTheme.dp(host, 10), UiTheme.dp(host, 12), UiTheme.dp(host, 10));
+                row.setBackground(theme.rippleBg(
+                    host, selected ? theme.navActivePill : Color.TRANSPARENT, Color.TRANSPARENT, 0, 12));
+                row.addView(theme.label(host, engine.formatDeviceTitle(d), 14,
+                    selected ? theme.primary : theme.textPrimary, selected ? 700 : 500),
+                    new LinearLayout.LayoutParams(0, -2, 1f));
+                row.addView(theme.label(host, selected ? "●" : "", 14, theme.primary, 700));
+                row.setOnClickListener(v -> {
+                    engine.selectDevice(d);
+                    if (holder[0] != null) holder[0].dismiss();
+                    refresh();
+                });
+                listCard.addView(row);
+            }
+            LinearLayout.LayoutParams lcLp = new LinearLayout.LayoutParams(-1, -2);
+            lcLp.bottomMargin = UiTheme.dp(host, 12);
+            body.addView(listCard, lcLp);
+        } else {
+            TextView emptyHint = theme.label(host,
+                "还没有已配对的车辆蓝牙。点下方按钮开启配对，再到车机屏幕添加新手机即可。\n" + activeProfile.pairingHint,
+                12, theme.textSecondary, 400);
+            emptyHint.setLineSpacing(UiTheme.dp(host, 3), 1f);
+            emptyHint.setPadding(UiTheme.dp(host, 4), 0, UiTheme.dp(host, 4), UiTheme.dp(host, 12));
+            body.addView(emptyHint);
         }
-        String[] titles = new String[list.size()];
-        BluetoothDevice cur = engine.getSelectedDevice();
-        int checked = 0;
-        for (int i = 0; i < list.size(); i++) {
-            BluetoothDevice d = list.get(i);
-            titles[i] = engine.formatDeviceTitle(d);
-            if (cur != null && cur.getAddress().equalsIgnoreCase(d.getAddress())) checked = i;
-        }
-        new AlertDialog.Builder(host)
-            .setTitle("选择或重连宝马车机")
-            .setSingleChoiceItems(titles, checked, (dialog, which) -> {
-                engine.selectDevice(list.get(which));
-                dialog.dismiss();
-                refresh();
-            })
-            .setPositiveButton("配对新/重连宝马 (CarPlay广播)", (d, w) -> engine.startPairNewVehicleBroadcast(host))
-            .setNeutralButton("打开蓝牙设置", (d, w) -> host.startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)))
-            .setNegativeButton("关闭", null)
-            .show();
+
+        Button pairBtn = theme.primaryButton(host, "配对新车机（在车机添加手机）");
+        pairBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            engine.startPairNewVehicleBroadcast(host);
+        });
+        body.addView(pairBtn, new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 48)));
+
+        Button btBtn = theme.tonalButton(host, "打开手机蓝牙设置");
+        btBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            try {
+                host.startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+            } catch (Throwable ignored) {}
+        });
+        LinearLayout.LayoutParams btLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 44));
+        btLp.topMargin = UiTheme.dp(host, 8);
+        body.addView(btBtn, btLp);
+
+        holder[0] = BottomSheetDialogHelper.showCustom(host, theme, body);
     }
 
     private boolean isNotificationsEnabled() {

@@ -8,10 +8,12 @@ import android.content.SharedPreferences;
 import android.os.SystemClock;
 import dev.carbridge.probe.domain.CarDisplayLayout;
 import dev.carbridge.probe.domain.CarPlayTouchMapper;
+import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.Iap2RouteGuidanceHelper;
 import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.StreamSetupProbe;
 import dev.carbridge.probe.domain.VerifiedChannel;
+import java.util.Locale;
 
 /**
  * Typed SharedPreferences repository preserving all legacy {@code carbridge_device_prefs} keys
@@ -26,8 +28,13 @@ public final class AppPreferences {
     public static final int THEME_LIGHT = 2;
 
     private static final String PREF_LAST_VERIFIED_PEER = "last_verified_peer";
+    private static final String PREF_LAST_SELECTED_PEER = "last_selected_peer_v1";
+    private static final String PREF_HEADUNIT_PROFILE_ID = "headunit_profile_id_v1";
+    private static final String PREF_VEHICLE_WIFI_SSID_PREFIX = "vehicle_wifi_ssid_";
+    private static final String PREF_VEHICLE_WIFI_PASS_PREFIX = "vehicle_wifi_pass_";
     private static final String PREF_DEBUG_RTSP_HOST = "debug_rtsp_host";
     private static final String PREF_CONTROLLER_BT_MAC = "controller_bt_mac";
+    private static final String PREF_CONTROLLER_BT_MAC_AUTO = "controller_bt_mac_auto_v1";
     private static final String PREF_MIRROR_PHONE_SCREEN = "mirror_phone_screen";
     private static final String PREF_FORCE_LANDSCAPE = "force_landscape";
     private static final String PREF_PRESERVE_BT_AUDIO = "preserve_bt_audio_hfp";
@@ -46,11 +53,14 @@ public final class AppPreferences {
     private static final String PREF_CLUSTER_MAP_ALT_SCREEN = "cluster_map_alt_screen_v1";
     private static final String PREF_INDEPENDENT_NAV_AUDIO = "independent_nav_audio_v1";
     private static final String PREF_CAR_MIC_UPLINK = "car_mic_uplink_v1";
+    private static final String PREF_TELEPHONY_CALL_BRIDGE = "carplay_telephony_call_bridge_v1";
     private static final String PREF_SPLIT_SCREEN_ENABLED = "carplay_split_screen_enabled";
     private static final String PREF_AUTO_LAUNCH_SPLIT = "carplay_auto_launch_split_apps";
     private static final String PREF_CAR_FONT_SCALE = "carplay_font_scale";
     private static final String PREF_PRIMARY_CARD_ZOOM = "carplay_primary_card_zoom";
     private static final String PREF_DISPLAY_SCALE_MODE = "carplay_display_scale_mode_v1";
+    private static final String PREF_UPDATE_DISMISSED_VERSION = "update_dismissed_version_v1";
+    private static final String PREF_UPDATE_LAST_CHECK_MS = "update_last_check_ms_v1";
 
     private AppPreferences() {}
 
@@ -75,6 +85,67 @@ public final class AppPreferences {
             }
         } catch (Exception ignored) {}
         return BluetoothTransport.UNBONDED_PLACEHOLDER_ADDRESS;
+    }
+
+    public static void saveLastSelectedPeer(Context ctx, String address) {
+        if (ctx == null || address == null) return;
+        String trimmed = address.trim();
+        if (!trimmed.matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")
+                || BluetoothTransport.UNBONDED_PLACEHOLDER_ADDRESS.equalsIgnoreCase(trimmed)
+                || "00:00:00:00:00:00".equalsIgnoreCase(trimmed)) {
+            return;
+        }
+        try {
+            SharedPreferences.Editor ed = prefs(ctx).edit().putString(PREF_LAST_SELECTED_PEER, trimmed);
+            if (VerifiedChannel.matches(trimmed)) {
+                ed.putString(PREF_LAST_VERIFIED_PEER, trimmed);
+            }
+            ed.apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static String loadLastSelectedPeer(Context ctx) {
+        if (ctx == null) return null;
+        try {
+            String saved = prefs(ctx).getString(PREF_LAST_SELECTED_PEER, null);
+            if (saved != null && saved.matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")
+                    && !BluetoothTransport.UNBONDED_PLACEHOLDER_ADDRESS.equalsIgnoreCase(saved)
+                    && !"00:00:00:00:00:00".equalsIgnoreCase(saved)) {
+                return saved;
+            }
+            String legacy = loadLastVerifiedPeer(ctx);
+            if (!BluetoothTransport.UNBONDED_PLACEHOLDER_ADDRESS.equalsIgnoreCase(legacy)) {
+                return legacy;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public static String loadHeadunitProfileId(Context ctx) {
+        if (ctx == null) return HeadunitProfileRegistry.PROFILE_AUTO;
+        try {
+            String v = prefs(ctx).getString(PREF_HEADUNIT_PROFILE_ID, HeadunitProfileRegistry.PROFILE_AUTO);
+            if (v == null || v.trim().isEmpty()) return HeadunitProfileRegistry.PROFILE_AUTO;
+            String trimmed = v.trim();
+            if (HeadunitProfileRegistry.PROFILE_AUTO.equalsIgnoreCase(trimmed)
+                    || HeadunitProfileRegistry.byId(trimmed) != null) {
+                return trimmed;
+            }
+        } catch (Exception ignored) {}
+        return HeadunitProfileRegistry.PROFILE_AUTO;
+    }
+
+    public static void saveHeadunitProfileId(Context ctx, String profileId) {
+        if (ctx == null) return;
+        String safe = (profileId == null || profileId.trim().isEmpty()
+                || HeadunitProfileRegistry.PROFILE_AUTO.equalsIgnoreCase(profileId.trim()))
+            ? HeadunitProfileRegistry.PROFILE_AUTO
+            : (HeadunitProfileRegistry.byId(profileId.trim()) != null
+                ? HeadunitProfileRegistry.byId(profileId.trim()).id
+                : HeadunitProfileRegistry.PROFILE_AUTO);
+        try {
+            prefs(ctx).edit().putString(PREF_HEADUNIT_PROFILE_ID, safe).apply();
+        } catch (Exception ignored) {}
     }
 
     public static String loadDebugRtspHost(Context ctx) {
@@ -111,8 +182,33 @@ public final class AppPreferences {
             String val = (mac == null || mac.trim().isEmpty())
                 ? ""
                 : (normalized != null ? normalized : mac.trim());
-            prefs(ctx).edit().putString(PREF_CONTROLLER_BT_MAC, val).apply();
+            prefs(ctx).edit()
+                .putString(PREF_CONTROLLER_BT_MAC, val)
+                .putBoolean(PREF_CONTROLLER_BT_MAC_AUTO, false)
+                .apply();
         } catch (Exception ignored) {}
+    }
+
+    public static void saveAutoDetectedControllerBtMac(Context ctx, String mac) {
+        if (ctx == null || mac == null || mac.trim().isEmpty()) return;
+        try {
+            String normalized = RtspRunState.normalizeControllerDeviceId(mac);
+            if (normalized == null || normalized.isEmpty()) return;
+            prefs(ctx).edit()
+                .putString(PREF_CONTROLLER_BT_MAC, normalized)
+                .putBoolean(PREF_CONTROLLER_BT_MAC_AUTO, true)
+                .apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean isControllerBtMacAutoDetected(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_CONTROLLER_BT_MAC_AUTO, false)
+                && !loadControllerBtMac(ctx).trim().isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     public static boolean loadMirrorPhoneScreen(Context ctx) {
@@ -246,6 +342,69 @@ public final class AppPreferences {
         return !loadBmwWifiSsid(ctx).isEmpty();
     }
 
+    private static String normalizePeerKey(String peerBtAddress) {
+        if (peerBtAddress == null || peerBtAddress.trim().isEmpty()
+                || VerifiedChannel.matches(peerBtAddress)) {
+            return null;
+        }
+        StringBuilder hex = new StringBuilder(12);
+        String lower = peerBtAddress.trim().toLowerCase(Locale.ROOT);
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+                hex.append(c);
+            }
+        }
+        return hex.length() == 12 ? hex.toString() : null;
+    }
+
+    public static void saveVehicleWifiCredentials(Context ctx, String peerBtAddress, String ssid, String pass) {
+        if (ctx == null || ssid == null || ssid.trim().isEmpty()) return;
+        String peerKey = normalizePeerKey(peerBtAddress);
+        if (peerKey == null) {
+            saveBmwWifiCredentials(ctx, ssid, pass);
+            return;
+        }
+        try {
+            prefs(ctx).edit()
+                .putString(PREF_VEHICLE_WIFI_SSID_PREFIX + peerKey, ssid.trim())
+                .putString(PREF_VEHICLE_WIFI_PASS_PREFIX + peerKey, pass == null ? "" : pass)
+                .apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static String loadVehicleWifiSsid(Context ctx, String peerBtAddress) {
+        if (ctx == null) return "";
+        String peerKey = normalizePeerKey(peerBtAddress);
+        if (peerKey == null) {
+            return loadBmwWifiSsid(ctx);
+        }
+        try {
+            String v = prefs(ctx).getString(PREF_VEHICLE_WIFI_SSID_PREFIX + peerKey, "");
+            return v != null ? v : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static String loadVehicleWifiPass(Context ctx, String peerBtAddress) {
+        if (ctx == null) return "";
+        String peerKey = normalizePeerKey(peerBtAddress);
+        if (peerKey == null) {
+            return loadBmwWifiPass(ctx);
+        }
+        try {
+            String v = prefs(ctx).getString(PREF_VEHICLE_WIFI_PASS_PREFIX + peerKey, "");
+            return v != null ? v : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static boolean hasSavedVehicleWifiCredentials(Context ctx, String peerBtAddress) {
+        return !loadVehicleWifiSsid(ctx, peerBtAddress).isEmpty();
+    }
+
     public static void saveLastDisplaySize(Context ctx, int width, int height) {
         if (ctx == null || width < 640 || width > 4096 || height < 360 || height > 2160) {
             return;
@@ -292,20 +451,54 @@ public final class AppPreferences {
     }
 
     public static int loadThemeMode(Context ctx) {
-        if (ctx == null) return THEME_DARK;
+        if (ctx == null) return THEME_SYSTEM;
         try {
-            int mode = prefs(ctx).getInt(PREF_UI_THEME_MODE, THEME_DARK);
-            return (mode >= THEME_DARK && mode <= THEME_LIGHT) ? mode : THEME_DARK;
+            int mode = prefs(ctx).getInt(PREF_UI_THEME_MODE, THEME_SYSTEM);
+            return (mode >= THEME_DARK && mode <= THEME_LIGHT) ? mode : THEME_SYSTEM;
         } catch (Exception ignored) {
-            return THEME_DARK;
+            return THEME_SYSTEM;
         }
     }
 
     public static void saveThemeMode(Context ctx, int mode) {
         if (ctx == null) return;
-        int safe = (mode >= THEME_DARK && mode <= THEME_LIGHT) ? mode : THEME_DARK;
+        int safe = (mode >= THEME_DARK && mode <= THEME_LIGHT) ? mode : THEME_SYSTEM;
         try {
             prefs(ctx).edit().putInt(PREF_UI_THEME_MODE, safe).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static String loadDismissedUpdateVersion(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            String v = prefs(ctx).getString(PREF_UPDATE_DISMISSED_VERSION, "");
+            return v != null ? v.trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static void saveDismissedUpdateVersion(Context ctx, String version) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putString(
+                PREF_UPDATE_DISMISSED_VERSION, version == null ? "" : version.trim()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static long loadLastUpdateCheckMs(Context ctx) {
+        if (ctx == null) return 0L;
+        try {
+            return Math.max(0L, prefs(ctx).getLong(PREF_UPDATE_LAST_CHECK_MS, 0L));
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
+
+    public static void saveLastUpdateCheckMs(Context ctx, long epochMs) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putLong(PREF_UPDATE_LAST_CHECK_MS, Math.max(0L, epochMs)).apply();
         } catch (Exception ignored) {}
     }
 
@@ -489,6 +682,23 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static boolean loadTelephonyCallBridge(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return prefs(ctx).getBoolean(PREF_TELEPHONY_CALL_BRIDGE, true);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public static void saveTelephonyCallBridge(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_TELEPHONY_CALL_BRIDGE, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
     public static int loadDisplayScaleMode(Context ctx) {
         if (ctx == null) return CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE;
         try {
@@ -527,6 +737,7 @@ public final class AppPreferences {
         RtspRunState.clusterMapAltScreenEnabled = loadClusterMapAltScreen(ctx);
         RtspRunState.independentNavAudioEnabled = loadIndependentNavAudio(ctx);
         RtspRunState.carMicUplinkEnabled = loadCarMicUplink(ctx);
+        RtspRunState.telephonyCallBridgeEnabled = loadTelephonyCallBridge(ctx);
         StreamSetupProbe.setNightModeListener(CarDisplayController::setCarNightMode);
         StreamSetupProbe.setConsumerKeyListener(CarDisplayController::dispatchConsumerAction);
         StreamSetupProbe.setVoiceAssistListener(CarDisplayController::dispatchVoiceAssist);

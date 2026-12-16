@@ -18,10 +18,12 @@ import java.lang.reflect.InvocationTargetException;
 public final class BluetoothTransport implements AutoCloseable {
     public static final UUID ACCESSORY_UUID=UUID.fromString("00000000-deca-fade-deca-deafdecacaff");
     public static final UUID PHONE_UUID=UUID.fromString("00000000-deca-fade-deca-deafdecacafe");
+    public static final UUID CARPLAY_MARKER_UUID=UUID.fromString("2d8d2466-e14d-451c-88bc-7301abea291a");
     public static final UUID CONTROL_UUID=UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
     public static final String UNBONDED_PLACEHOLDER_ADDRESS="00:00:00:00:"+VerifiedChannel.PEER_SUFFIX;
     private BluetoothSocket socket;
     private BluetoothServerSocket server;
+    private BluetoothServerSocket markerServer;
     private boolean closed;
     private final ProbeSession.Log progress;
     public BluetoothTransport(ProbeSession.Log progress){this.progress=progress;}
@@ -30,6 +32,9 @@ public final class BluetoothTransport implements AutoCloseable {
     }
     private synchronized void ownServer(BluetoothServerSocket value)throws IOException{
         if(closed){value.close();throw new IOException("canceled");}server=value;
+    }
+    private synchronized void ownMarkerServer(BluetoothServerSocket value)throws IOException{
+        if(closed){value.close();throw new IOException("canceled");}markerServer=value;
     }
     private void prepare(BluetoothAdapter adapter,BluetoothDevice device){
         progress.event("BT_CONTEXT","adapter_state="+adapter.getState()+" bond_state="+(device!=null?device.getBondState():-1)
@@ -41,6 +46,21 @@ public final class BluetoothTransport implements AutoCloseable {
         BluetoothServerSocket listener=adapter.listenUsingRfcommWithServiceRecord("CarBridge Probe",PHONE_UUID);
         ownServer(listener);progress.event("PHONE_SERVICE_REGISTERED","uuid="+PHONE_UUID);return listener;
     }
+    private void registerCarPlayMarkerBestEffort(BluetoothAdapter adapter){
+        try{
+            BluetoothServerSocket ms=adapter.listenUsingRfcommWithServiceRecord("Wireless CarPlay",CARPLAY_MARKER_UUID);
+            ownMarkerServer(ms);
+            progress.event("CARPLAY_MARKER_SDP_REGISTERED","uuid="+CARPLAY_MARKER_UUID+" security=authenticated");
+        }catch(Exception first){
+            try{
+                BluetoothServerSocket ms=adapter.listenUsingInsecureRfcommWithServiceRecord("Wireless CarPlay",CARPLAY_MARKER_UUID);
+                ownMarkerServer(ms);
+                progress.event("CARPLAY_MARKER_SDP_REGISTERED","uuid="+CARPLAY_MARKER_UUID+" security=insecure");
+            }catch(Exception second){
+                progress.event("CARPLAY_MARKER_SDP_SKIPPED","exception="+second.getClass().getSimpleName());
+            }
+        }
+    }
     public BluetoothSocket connect(BluetoothAdapter adapter,BluetoothDevice device,ProbeMode mode)throws IOException{
         return connect(adapter,device,mode,true);
     }
@@ -49,31 +69,41 @@ public final class BluetoothTransport implements AutoCloseable {
         return connectBootstrap(adapter,device,false);
     }
     /**
-     * Outbound CarPlay iAP2 wakeup on the selected BMW peer. Attempt #1 uses verified channel 4;
-     * when {@code useSdpFallback} is true (e.g. after channel-4 IOException), falls back to standard
-     * SDP lookup for {@link #ACCESSORY_UUID} in case the head unit reassigned its RFCOMM channel.
+     * Outbound CarPlay iAP2 wakeup on the selected peer. For verified BMW {@code 62:36}, Attempt #1
+     * uses verified channel 4 and {@code useSdpFallback=true} falls back to standard SDP lookup for
+     * {@link #ACCESSORY_UUID}. For all other car brands/headunits, uses standard SDP lookup directly.
      */
     public BluetoothSocket connectBootstrap(BluetoothAdapter adapter,BluetoothDevice device,boolean useSdpFallback)throws IOException{
-        if(useSdpFallback){
+        boolean useStandardSdp=useSdpFallback || device==null || !VerifiedChannel.matches(device.getAddress());
+        if(useStandardSdp){
             prepare(adapter,device);
-            progress.event("RFCOMM_SOCKET_CREATE","uuid="+ACCESSORY_UUID+" security=authenticated fallback=sdp");
+            progress.event("RFCOMM_SOCKET_CREATE","uuid="+ACCESSORY_UUID+" security=authenticated fallback="+(useSdpFallback?"sdp_retry":"sdp_multi_brand"));
             BluetoothSocket value=device.createRfcommSocketToServiceRecord(ACCESSORY_UUID);
-            ownSocket(value);progress.event("RFCOMM_CONNECT_BEGIN","正在通过 SDP 通道请求车机 CarPlay 字节通道");
-            value.connect();return value;
+            ownSocket(value);progress.event("RFCOMM_CONNECT_BEGIN","正在通过标准 iAP2 SDP 通道请求车机 CarPlay 字节通道");
+            try{
+                value.connect();return value;
+            }catch(IOException secureErr){
+                if(!useSdpFallback && device!=null && !VerifiedChannel.matches(device.getAddress())){
+                    resetSocket();
+                    progress.event("RFCOMM_SOCKET_CREATE","uuid="+ACCESSORY_UUID+" security=insecure fallback=sdp_insecure");
+                    BluetoothSocket insecure=device.createInsecureRfcommSocketToServiceRecord(ACCESSORY_UUID);
+                    ownSocket(insecure);
+                    insecure.connect();return insecure;
+                }
+                throw secureErr;
+            }
         }
         return connect(adapter,device,ProbeMode.IAP2_LINK_NEGOTIATION,false);
     }
     private BluetoothSocket connect(BluetoothAdapter adapter,BluetoothDevice device,ProbeMode mode,boolean registerService)throws IOException{
         if(mode.incoming)throw new IllegalArgumentException("incoming mode requires listen");
-        if(mode.usesVerifiedChannel() && !VerifiedChannel.matches(device.getAddress())){
-            progress.event("CHANNEL_PEER_MISMATCH","所选设备与抓包地址后缀不符，未连接");
-            throw new IOException("peer mismatch");
-        }
+        boolean useVerifiedCh4=mode.usesVerifiedChannel() && device!=null && VerifiedChannel.matches(device.getAddress());
         prepare(adapter,device);
         if(!mode.controlOnly && registerService)registerPhone(adapter);
         UUID target=mode.controlOnly?CONTROL_UUID:ACCESSORY_UUID;
-        progress.event("RFCOMM_SOCKET_CREATE","uuid="+target+" security="+(mode.authenticate?"authenticated":"authentication_and_encryption_not_required"));
-        BluetoothSocket value=mode.usesVerifiedChannel()?verifiedSocket(device)
+        progress.event("RFCOMM_SOCKET_CREATE","uuid="+target+" security="+(mode.authenticate?"authenticated":"authentication_and_encryption_not_required")
+            +(mode.usesVerifiedChannel() && !useVerifiedCh4?" fallback=sdp_multi_brand":""));
+        BluetoothSocket value=useVerifiedCh4?verifiedSocket(device)
             :mode.authenticate?device.createRfcommSocketToServiceRecord(target)
             :device.createInsecureRfcommSocketToServiceRecord(target);
         ownSocket(value);progress.event("RFCOMM_CONNECT_BEGIN","正在请求字节通道");
@@ -103,9 +133,15 @@ public final class BluetoothTransport implements AutoCloseable {
         return listen(adapter,selected,timeoutMs,keepListener,()->{});
     }
     public BluetoothSocket listen(BluetoothAdapter adapter,BluetoothDevice selected,int timeoutMs,boolean keepListener,Runnable registered)throws IOException{
+        return listen(adapter,selected,timeoutMs,keepListener,false,registered);
+    }
+    public BluetoothSocket listen(BluetoothAdapter adapter,BluetoothDevice selected,int timeoutMs,boolean keepListener,boolean registerCarPlayMarker,Runnable registered)throws IOException{
         if(timeoutMs!=20000 && timeoutMs!=30000 && timeoutMs!=120000)throw new IllegalArgumentException("accept timeout bounds");
         prepare(adapter,selected);
         BluetoothServerSocket listener=registerPhone(adapter);
+        if(registerCarPlayMarker){
+            registerCarPlayMarkerBestEffort(adapter);
+        }
         registered.run();
         progress.event("RFCOMM_ACCEPT_BEGIN","等待"+(selected!=null?"所选设备":"新车机")+"发起连接 timeout_ms="+timeoutMs+"；手机通道由系统分配，不硬编码通道 13");
         BluetoothSocket value=listener.accept(timeoutMs);
@@ -141,12 +177,14 @@ public final class BluetoothTransport implements AutoCloseable {
     /** Closes any pending RFCOMM server listener (unblocking accept) while retaining a connected socket. */
     public synchronized void closeServer(){
         if(server!=null)try{server.close();}catch(IOException ignored){}
-        server=null;
+        if(markerServer!=null)try{markerServer.close();}catch(IOException ignored){}
+        server=null;markerServer=null;
     }
     @Override public synchronized void close(){
         closed=true;
         if(socket!=null)try{socket.close();}catch(IOException ignored){}
         if(server!=null)try{server.close();}catch(IOException ignored){}
-        socket=null;server=null;
+        if(markerServer!=null)try{markerServer.close();}catch(IOException ignored){}
+        socket=null;server=null;markerServer=null;
     }
 }

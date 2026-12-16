@@ -112,7 +112,7 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
         if (node == null || depth > 16 || budget[0] <= 0) return;
         budget[0]--;
         if (!node.isVisibleToUser() || !node.isEnabled()) return;
-        if (node.isClickable() || node.isFocusable()) {
+        if (node.isClickable()) {
             Rect r = new Rect();
             node.getBoundsInScreen(r);
             if (!r.isEmpty()) {

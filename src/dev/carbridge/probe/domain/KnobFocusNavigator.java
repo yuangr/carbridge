@@ -77,7 +77,7 @@ public final class KnobFocusNavigator {
             return Collections.emptyList();
         }
         long displayArea = (long) displayW * (long) displayH;
-        long maxNodeArea = (displayArea * 4L) / 5L; // Exclude >80% full-screen containers
+        long maxNodeArea = (displayArea * 7L) / 20L; // Exclude >35% full-map / background containers
         List<FocusNode> filtered = new ArrayList<>(raw.size());
         for (FocusNode n : raw) {
             if (n == null) continue;
@@ -192,9 +192,15 @@ public final class KnobFocusNavigator {
             case SWIPE_RIGHT:
                 activeIndex = findDirectionalNeighbor(refreshedNodes, prevIdx, 1, 0);
                 return refreshedNodes.get(activeIndex);
-            case SWIPE_LEFT:
-                activeIndex = findDirectionalNeighbor(refreshedNodes, prevIdx, -1, 0);
+            case SWIPE_LEFT: {
+                int nextLeft = findDirectionalNeighbor(refreshedNodes, prevIdx, -1, 0);
+                if (nextLeft < 0) {
+                    clear();
+                    return null;
+                }
+                activeIndex = nextLeft;
                 return refreshedNodes.get(activeIndex);
+            }
             case SWIPE_DOWN:
                 activeIndex = findDirectionalNeighbor(refreshedNodes, prevIdx, 0, 1);
                 return refreshedNodes.get(activeIndex);
@@ -226,6 +232,16 @@ public final class KnobFocusNavigator {
         return bestDistSq <= (96f * 96f) ? bestIdx : -1;
     }
 
+    /**
+     * Returns {@code true} when rotating counter-clockwise ({@code SCROLL_UP}) from the first
+     * focusable app node ({@code index == 0}) should exit the app content back into the Left Dock
+     * rather than wrapping to the bottom-right of the app.
+     */
+    public static boolean shouldExitToLeftDockOnScrollUp(
+            int prevActiveIndex, CarPlayTouchMapper.HardKeyAction.Type action) {
+        return prevActiveIndex == 0 && action == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP;
+    }
+
     private static int findDirectionalNeighbor(List<FocusNode> list, int curIdx, int dirX, int dirY) {
         FocusNode cur = list.get(curIdx);
         float cx = cur.centerX();
@@ -241,6 +257,12 @@ public final class KnobFocusNavigator {
             float minPrimary = Math.max(24f, (dirX != 0 ? cur.width() : cur.height()) * 0.25f);
             if (primary <= minPrimary) continue;
             float ortho = (dirX != 0) ? Math.abs(dy) : Math.abs(dx);
+            // When tilting LEFT to return toward the Left Dock, stay within the current horizontal
+            // band so a leftmost button on row 1 never jumps 600px down to an unrelated bottom edge.
+            if (dirX < 0) {
+                float maxLeftBand = Math.max(180f, Math.max(cur.height(), cand.height()) * 2.0f);
+                if (ortho > maxLeftBand) continue;
+            }
             double score = primary + ortho * 2.5;
             if (score < bestScore) {
                 bestScore = score;
@@ -249,6 +271,10 @@ public final class KnobFocusNavigator {
         }
         if (bestIdx >= 0) {
             return bestIdx;
+        }
+        // Never wrap around on SWIPE_LEFT: signal left-edge exit so caller jumps back to Left Dock.
+        if (dirX < 0) {
+            return -1;
         }
         int delta = (dirX > 0 || dirY > 0) ? 1 : -1;
         return ((curIdx + delta) % list.size() + list.size()) % list.size();

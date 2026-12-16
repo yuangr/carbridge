@@ -30,6 +30,23 @@ public final class CarPlayTelephonyProtocol {
     public static final int COMPRESSION_TYPE_PCM = 1;
     public static final int COMPRESSION_TYPE_OPUS = 8;
     public static final long DEFAULT_CONN_ID_OFFSET = 500L;
+    public static final int DEFAULT_TELEPHONY_LATENCY_MS = 100;
+
+    /** Computes target RTCP Sync playout latency in audio samples for the given sample rate. */
+    public static int computeLatencySamples(int sampleRateHz) {
+        int rate = sampleRateHz >= 8000 ? sampleRateHz : 16_000;
+        return (rate * DEFAULT_TELEPHONY_LATENCY_MS) / 1000;
+    }
+
+    /** Builds a 20-byte AirPlay RTCP Sync packet ({@code PT=84}) for telephony downlink clock lock. */
+    public static byte[] buildTelephonyRtcpSyncPacket(
+            boolean firstSync,
+            long rtpTimestampNow,
+            long ntpTimestamp64,
+            long rtpTimestampNext) {
+        return CarPlayAudioStreamer.buildRtcpSyncPacket(
+            firstSync, rtpTimestampNow, ntpTimestamp64, rtpTimestampNext);
+    }
 
     private CarPlayTelephonyProtocol() {}
 
@@ -242,5 +259,24 @@ public final class CarPlayTelephonyProtocol {
         public synchronized void onTeardownComplete() {
             state = CallState.IDLE;
         }
+    }
+
+    /**
+     * Returns whether UID 2000 PSTN call bridging should force {@code AudioManager.MODE_CALL_REDIRECT}
+     * (mode 5) to mute both local earpiece and local microphone.
+     *
+     * <p>Samsung Galaxy S-series Qualcomm Audio HAL firmware accepts {@code TYPE_TELEPHONY}
+     * uplink {@code AudioTrack} writes at 16 kHz but silently drops them before the cellular modem
+     * TX mixer; forcing {@code MODE_CALL_REDIRECT} on Samsung therefore silences the phone's own
+     * microphone while dropping car-mic uplink, breaking two-way conversation. Keeping
+     * {@code MODE_IN_CALL} and minimizing earpiece volume preserves full two-way voice while
+     * streaming caller downlink through the head unit speakers.
+     */
+    public static boolean shouldUseCallRedirectMode(String manufacturer) {
+        if (manufacturer == null) {
+            return true;
+        }
+        String norm = manufacturer.trim().toLowerCase(java.util.Locale.ROOT);
+        return !norm.contains("samsung");
     }
 }

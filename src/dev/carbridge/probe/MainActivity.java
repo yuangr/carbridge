@@ -16,6 +16,8 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -30,6 +32,7 @@ import dev.carbridge.probe.data.AppPreferences;
 import dev.carbridge.probe.data.BuiltinAdbEngine;
 import dev.carbridge.probe.data.CarBridgeEngine;
 import dev.carbridge.probe.data.CarDisplayController;
+import dev.carbridge.probe.data.GitHubReleaseUpdater;
 import dev.carbridge.probe.data.ScreenCaptureService;
 import dev.carbridge.probe.data.WifiEndpointManager;
 import dev.carbridge.probe.ui.AppsTabView;
@@ -38,6 +41,7 @@ import dev.carbridge.probe.ui.DashboardTabView;
 import dev.carbridge.probe.ui.DeveloperLabActivity;
 import dev.carbridge.probe.ui.SettingsTabView;
 import dev.carbridge.probe.ui.UiTheme;
+import dev.carbridge.probe.ui.UpdateDialogHelper;
 
 /**
  * Consumer Material 3 3-tab host Activity (车联 / 应用 / 设置).
@@ -80,6 +84,9 @@ public final class MainActivity extends Activity
     };
 
     private int activeTab = TAB_DASHBOARD;
+    private int returnTabAfterDashboardSubpage = -1;
+    private Object backInvokedBridge;
+    private boolean backCallbackRegistered = false;
     private boolean destroyed = false;
     private boolean recordAudioPrompted = false;
     private Runnable pendingAfterRecordAudio;
@@ -104,6 +111,16 @@ public final class MainActivity extends Activity
         }
         selectTab(activeTab);
         refreshAllTabs();
+        checkForUpdatesOnLaunch();
+    }
+
+    private void checkForUpdatesOnLaunch() {
+        GitHubReleaseUpdater.checkAsync(this, false, result -> {
+            if (destroyed || isFinishing() || isDestroyed() || result == null) return;
+            if (result.status == GitHubReleaseUpdater.Status.UPDATE_AVAILABLE && result.release != null) {
+                UpdateDialogHelper.show(this, theme, result.release);
+            }
+        });
     }
 
     @Override
@@ -143,11 +160,13 @@ public final class MainActivity extends Activity
             }
         }
         refreshAllTabs();
+        syncBackInterception();
     }
 
     @Override
     protected void onDestroy() {
         destroyed = true;
+        unregisterBackCallbackIfNeeded();
         pendingAfterRecordAudio = null;
         pendingAfterScreenConsent = null;
         if (engine != null) {
@@ -200,16 +219,17 @@ public final class MainActivity extends Activity
 
         LinearLayout navWrap = new LinearLayout(this);
         navWrap.setOrientation(LinearLayout.VERTICAL);
-        navWrap.setBackgroundColor(theme.bg);
-        navWrap.setPadding(UiTheme.dp(this, 16), UiTheme.dp(this, 6), UiTheme.dp(this, 16), UiTheme.dp(this, 10));
+        navWrap.setBackgroundColor(theme.navBg);
+
+        View navDivider = new View(this);
+        navDivider.setBackgroundColor(theme.divider);
+        navWrap.addView(navDivider, new LinearLayout.LayoutParams(-1, Math.max(1, UiTheme.dp(this, 1))));
 
         LinearLayout navBar = new LinearLayout(this);
         navBar.setOrientation(LinearLayout.HORIZONTAL);
-        navBar.setBackground(theme.roundedBg(this, theme.navBg, theme.border, 1, 28));
-        navBar.setElevation(UiTheme.dp(this, 10));
-        navBar.setPadding(UiTheme.dp(this, 10), UiTheme.dp(this, 7), UiTheme.dp(this, 10), UiTheme.dp(this, 7));
+        navBar.setPadding(UiTheme.dp(this, 8), UiTheme.dp(this, 8), UiTheme.dp(this, 8), UiTheme.dp(this, 8));
 
-        String[] titles = new String[]{"车联", "应用", "设置"};
+        String[] titles = new String[]{"主页", "应用", "设置"};
         navItems = new LinearLayout[3];
         navPills = new FrameLayout[3];
         navIconViews = new ImageView[3];
@@ -223,20 +243,31 @@ public final class MainActivity extends Activity
             item.setPadding(0, UiTheme.dp(this, 2), 0, UiTheme.dp(this, 2));
 
             FrameLayout pill = new FrameLayout(this);
-            pill.setPadding(UiTheme.dp(this, 22), UiTheme.dp(this, 5), UiTheme.dp(this, 22), UiTheme.dp(this, 5));
+            pill.setPadding(UiTheme.dp(this, 20), UiTheme.dp(this, 5), UiTheme.dp(this, 20), UiTheme.dp(this, 5));
             ImageView iconView = new ImageView(this);
             iconView.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             FrameLayout.LayoutParams ivLp = new FrameLayout.LayoutParams(
-                UiTheme.dp(this, 21), UiTheme.dp(this, 21), Gravity.CENTER);
+                UiTheme.dp(this, 22), UiTheme.dp(this, 22), Gravity.CENTER);
             pill.addView(iconView, ivLp);
             item.addView(pill, new LinearLayout.LayoutParams(-2, -2));
 
-            TextView label = theme.label(this, titles[i], 11, theme.textSecondary, true);
+            TextView label = theme.label(this, titles[i], 12, theme.textSecondary, 600);
             label.setGravity(Gravity.CENTER);
-            label.setPadding(0, UiTheme.dp(this, 3), 0, 0);
+            label.setPadding(0, UiTheme.dp(this, 4), 0, 0);
             item.addView(label);
 
-            item.setOnClickListener(v -> selectTab(idx));
+            item.setOnClickListener(v -> {
+                returnTabAfterDashboardSubpage = -1;
+                if (activeTab == idx) {
+                    if (idx == TAB_DASHBOARD && dashboardTab != null && dashboardTab.isInSubPage()) {
+                        dashboardTab.handleBackPressed();
+                    } else if (idx == TAB_SETTINGS && settingsTab != null && settingsTab.isInSubPage()) {
+                        settingsTab.handleBackPressed();
+                    }
+                    return;
+                }
+                selectTab(idx);
+            });
             navItems[i] = item;
             navPills[i] = pill;
             navIconViews[i] = iconView;
@@ -251,21 +282,71 @@ public final class MainActivity extends Activity
             android.graphics.Insets bars = insets.getInsets(
                 WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             mainArea.setPadding(bars.left, bars.top, bars.right, 0);
-            navWrap.setPadding(
-                UiTheme.dp(this, 16) + bars.left,
-                UiTheme.dp(this, 6),
-                UiTheme.dp(this, 16) + bars.right,
-                UiTheme.dp(this, 10) + bars.bottom);
+            navWrap.setPadding(bars.left, 0, bars.right, bars.bottom);
             return insets;
         });
 
         setContentView(root);
     }
 
+    private boolean handleSubPageBack() {
+        if (activeTab == TAB_DASHBOARD && dashboardTab != null && dashboardTab.handleBackPressed()) {
+            return true;
+        }
+        if (activeTab == TAB_SETTINGS && settingsTab != null && settingsTab.handleBackPressed()) {
+            return true;
+        }
+        return false;
+    }
+
+    private void syncBackInterception() {
+        if (destroyed || Build.VERSION.SDK_INT < 33) return;
+        boolean shouldIntercept =
+            (activeTab == TAB_DASHBOARD && dashboardTab != null && dashboardTab.isInSubPage())
+            || (activeTab == TAB_SETTINGS && settingsTab != null && settingsTab.isInSubPage());
+        if (shouldIntercept && !backCallbackRegistered) {
+            if (backInvokedBridge == null) {
+                backInvokedBridge = new Api33BackBridge(this::handleSubPageBack);
+            }
+            ((Api33BackBridge) backInvokedBridge).register(this);
+            backCallbackRegistered = true;
+        } else if (!shouldIntercept && backCallbackRegistered) {
+            unregisterBackCallbackIfNeeded();
+        }
+    }
+
+    private void unregisterBackCallbackIfNeeded() {
+        if (backCallbackRegistered && backInvokedBridge != null && Build.VERSION.SDK_INT >= 33) {
+            ((Api33BackBridge) backInvokedBridge).unregister(this);
+        }
+        backCallbackRegistered = false;
+    }
+
+    private static final class Api33BackBridge {
+        private final OnBackInvokedCallback callback;
+
+        Api33BackBridge(Runnable onBack) {
+            this.callback = onBack::run;
+        }
+
+        void register(Activity activity) {
+            try {
+                activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            } catch (Throwable ignored) {}
+        }
+
+        void unregister(Activity activity) {
+            try {
+                activity.getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(callback);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
-        if (activeTab == TAB_SETTINGS && settingsTab != null && settingsTab.handleBackPressed()) {
+        if (handleSubPageBack()) {
             return;
         }
         super.onBackPressed();
@@ -284,13 +365,16 @@ public final class MainActivity extends Activity
                 this,
                 selected ? theme.navActivePill : Color.TRANSPARENT,
                 Color.TRANSPARENT, 0, 99));
-            int tint = selected ? theme.primary : theme.textSecondary;
-            navIconViews[i].setImageDrawable(CarBridgeIcons.create(this, NAV_ICON_KINDS[i], 22, tint));
-            navLabels[i].setTextColor(tint);
+            int iconTint = selected ? theme.onPrimaryContainer : theme.textSecondary;
+            int labelTint = selected ? theme.textPrimary : theme.textSecondary;
+            navIconViews[i].setImageDrawable(CarBridgeIcons.create(this, NAV_ICON_KINDS[i], 22, iconTint));
+            navLabels[i].setTextColor(labelTint);
+            navLabels[i].setTypeface(selected ? theme.typefaceBold : theme.typefaceMedium);
             navPills[i].animate().scaleX(selected ? 1.04f : 1.0f).scaleY(selected ? 1.04f : 1.0f)
                 .setDuration(140L).start();
         }
         refreshAllTabs();
+        syncBackInterception();
     }
 
     private void refreshAllTabs() {
@@ -445,6 +529,51 @@ public final class MainActivity extends Activity
     @Override
     public void onThemeChanged() {
         recreate();
+    }
+
+    @Override
+    public void onOpenProjectionModePage() {
+        int prevTab = activeTab;
+        if (prevTab == TAB_SETTINGS) {
+            returnTabAfterDashboardSubpage = TAB_SETTINGS;
+        }
+        selectTab(TAB_DASHBOARD);
+        if (dashboardTab != null) {
+            dashboardTab.openSubPage(DashboardTabView.PAGE_MODE);
+        }
+    }
+
+    @Override
+    public void onOpenEnvironmentPage() {
+        int prevTab = activeTab;
+        if (prevTab == TAB_SETTINGS) {
+            returnTabAfterDashboardSubpage = TAB_SETTINGS;
+        }
+        selectTab(TAB_DASHBOARD);
+        if (dashboardTab != null) {
+            dashboardTab.openSubPage(DashboardTabView.PAGE_ENV);
+        }
+    }
+
+    @Override
+    public void onSubPageStateChanged() {
+        if (activeTab == TAB_DASHBOARD
+                && dashboardTab != null
+                && !dashboardTab.isInSubPage()
+                && returnTabAfterDashboardSubpage >= 0) {
+            int backTab = returnTabAfterDashboardSubpage;
+            returnTabAfterDashboardSubpage = -1;
+            selectTab(backTab);
+            return;
+        }
+        syncBackInterception();
+    }
+
+    @Override
+    public void onOpenVehiclePicker() {
+        if (dashboardTab != null) {
+            dashboardTab.openMyVehicleSheet();
+        }
     }
 
     @Override

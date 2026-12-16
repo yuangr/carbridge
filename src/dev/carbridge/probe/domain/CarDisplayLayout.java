@@ -54,6 +54,8 @@ public final class CarDisplayLayout {
     public static final int MEDIA_BTN_NEXT = 2;
     public static final int MEDIA_BTN_EXPAND_APP = 3;
     public static final int MEDIA_BTN_SCREEN_POWER = 4;
+    public static final int MEDIA_BTN_QUICK_MUSIC_1 = 5;
+    public static final int MEDIA_BTN_QUICK_MUSIC_2 = 6;
 
     public static final int HOME_HIT_NONE = -1;
     public static final int HOME_HIT_SPLIT_TOGGLE = -2;
@@ -738,14 +740,26 @@ public final class CarDisplayLayout {
 
     /**
      * Maps local Right Media Card touch coordinates {@code (cardX, cardY)} in {@code [0..cardW, 0..cardH]}
-     * onto the GL-rendered Apple CarPlay media control targets.
+     * onto the GL-rendered Apple CarPlay media control targets (active media session layout).
      */
     public static int mapRightMediaCardTouch(float cardX, float cardY, int cardW, int cardH) {
+        return mapRightMediaCardTouch(cardX, cardY, cardW, cardH, false);
+    }
+
+    /**
+     * Maps local Right Media Card touch coordinates {@code (cardX, cardY)} in {@code [0..cardW, 0..cardH]}
+     * onto the GL-rendered Apple CarPlay media control targets, optionally exposing the 2 standby
+     * quick-launch music pills when {@code standby} is {@code true} (no active MediaSession).
+     */
+    public static int mapRightMediaCardTouch(float cardX, float cardY, int cardW, int cardH, boolean standby) {
         if (cardW <= 0 || cardH <= 0 || cardX < 0f || cardY < 0f || cardX > cardW || cardY > cardH) {
             return MEDIA_BTN_NONE;
         }
         float nx = cardX / (float) cardW;
         float ny = cardY / (float) cardH;
+        if (standby && ny >= 0.415f && ny <= 0.525f && nx >= 0.04f && nx <= 0.96f) {
+            return (nx < 0.50f) ? MEDIA_BTN_QUICK_MUSIC_1 : MEDIA_BTN_QUICK_MUSIC_2;
+        }
         if (ny >= 0.54f && ny <= 0.75f) {
             if (nx < 0.34f) {
                 return MEDIA_BTN_PREV;
@@ -797,6 +811,50 @@ public final class CarDisplayLayout {
             return (idx >= 0 && idx < visibleCount) ? idx : HOME_HIT_NONE;
         }
         return HOME_HIT_NONE;
+    }
+
+    /** Top-to-bottom rotary focus order for the 5 interactive Left Dock icons. */
+    public static final int[] DOCK_FOCUS_ORDER = new int[] {
+        DOCK_SLOT_QUICK_1,
+        DOCK_SLOT_QUICK_2,
+        DOCK_SLOT_SPLIT_TOGGLE,
+        DOCK_SLOT_BACK,
+        DOCK_SLOT_HOME
+    };
+
+    /**
+     * Advances the BMW iDrive rotary/tilt focus across the 5 Left Dock icons
+     * ({@code QUICK_1 -> QUICK_2 -> SPLIT_TOGGLE -> BACK -> HOME}).
+     */
+    public static int advanceDockFocusSlot(
+            int currentSlot, CarPlayTouchMapper.HardKeyAction.Type type) {
+        if (type == null) {
+            return currentSlot;
+        }
+        int curIdx = -1;
+        for (int i = 0; i < DOCK_FOCUS_ORDER.length; i++) {
+            if (DOCK_FOCUS_ORDER[i] == currentSlot) {
+                curIdx = i;
+                break;
+            }
+        }
+        if (curIdx < 0) {
+            if (type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
+                    || type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_UP) {
+                return DOCK_FOCUS_ORDER[DOCK_FOCUS_ORDER.length - 1];
+            }
+            return DOCK_FOCUS_ORDER[0];
+        }
+        switch (type) {
+            case SCROLL_DOWN:
+            case SWIPE_DOWN:
+                return DOCK_FOCUS_ORDER[(curIdx + 1) % DOCK_FOCUS_ORDER.length];
+            case SCROLL_UP:
+            case SWIPE_UP:
+                return DOCK_FOCUS_ORDER[(curIdx - 1 + DOCK_FOCUS_ORDER.length) % DOCK_FOCUS_ORDER.length];
+            default:
+                return currentSlot;
+        }
     }
 
     /**

@@ -41,6 +41,8 @@ import java.util.Map;
 
 import dev.carbridge.probe.data.CarDisplayController;
 import dev.carbridge.probe.domain.CarDisplayLayout;
+import dev.carbridge.probe.ui.CarUiTokens;
+import dev.carbridge.probe.ui.UiTheme;
 
 /**
  * Apple CarPlay & Google Design-for-Driving compliant car launcher inside the Primary
@@ -49,13 +51,13 @@ import dev.carbridge.probe.domain.CarDisplayLayout;
  */
 public final class CarPlayHomeActivity extends Activity implements CarDisplayController.StateListener {
 
-    private static final int BG_OBSIDIAN = 0xFF0A0D14;
-    private static final int BG_CARD = 0xFF141A26;
-    private static final int BG_ELEVATED = 0xFF1E2738;
+    private static final int BG_OBSIDIAN = CarUiTokens.NIGHT_BG;
+    private static final int BG_CARD = CarUiTokens.NIGHT_CARD;
+    private static final int BG_ELEVATED = CarUiTokens.NIGHT_ELEVATED;
     private static final int BG_ELEVATED_PRESS = 0xFF283754;
-    private static final int APPLE_BLUE = 0xFF0A84FF;
-    private static final int APPLE_GREEN = 0xFF30D158;
-    private static final int APPLE_RED = 0xFFFF453A;
+    private static final int APPLE_BLUE = CarUiTokens.NIGHT_ACCENT;
+    private static final int APPLE_GREEN = CarUiTokens.NIGHT_SUCCESS;
+    private static final int APPLE_RED = CarUiTokens.NIGHT_DANGER;
     private static final int BORDER_SUBTLE = 0xFF28344A;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -157,14 +159,15 @@ public final class CarPlayHomeActivity extends Activity implements CarDisplayCon
         TextView title = new TextView(this);
         title.setText("CarPlay 应用");
         title.setTextSize(32);
-        title.setTextColor(Color.WHITE);
-        title.getPaint().setFakeBoldText(true);
+        title.setTextColor(CarUiTokens.NIGHT_TEXT_PRIMARY);
+        title.setTypeface(UiTheme.font(700));
         titleCol.addView(title);
 
         clockView = new TextView(this);
         clockView.setTextSize(22);
-        clockView.setTextColor(0xFFB8C4D8);
-        clockView.getPaint().setFakeBoldText(true);
+        clockView.setTextColor(CarUiTokens.NIGHT_TEXT_SECONDARY);
+        clockView.setTypeface(UiTheme.font(600));
+        UiTheme.applyTabularNums(clockView);
         titleCol.addView(clockView);
 
         header.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -226,9 +229,9 @@ public final class CarPlayHomeActivity extends Activity implements CarDisplayCon
         btn.setAllCaps(false);
         btn.setTextColor(Color.WHITE);
         btn.setTextSize(22);
-        btn.getPaint().setFakeBoldText(true);
-        btn.setMinimumHeight(dp(76));
-        btn.setMinHeight(dp(76));
+        btn.setTypeface(UiTheme.font(600));
+        btn.setMinimumHeight(dp(CarUiTokens.MIN_TOUCH_TARGET_DP));
+        btn.setMinHeight(dp(CarUiTokens.MIN_TOUCH_TARGET_DP));
         btn.setPadding(dp(22), dp(12), dp(22), dp(12));
         btn.setFocusable(true);
         btn.setBackground(createInteractiveBg(bgColor, pressedColor, 20));
@@ -321,9 +324,9 @@ public final class CarPlayHomeActivity extends Activity implements CarDisplayCon
 
         TextView label = new TextView(this);
         label.setText(app.label);
-        label.setTextColor(Color.WHITE);
+        label.setTextColor(CarUiTokens.NIGHT_TEXT_PRIMARY);
         label.setTextSize(24);
-        label.getPaint().setFakeBoldText(true);
+        label.setTypeface(UiTheme.font(600));
         label.setGravity(Gravity.CENTER);
         label.setMaxLines(1);
         label.setEllipsize(TextUtils.TruncateAt.END);
@@ -336,7 +339,7 @@ public final class CarPlayHomeActivity extends Activity implements CarDisplayCon
             TextView badge = new TextView(this);
             badge.setText(isRight ? "右屏·音乐" : "左屏·主卡");
             badge.setTextSize(16);
-            badge.getPaint().setFakeBoldText(true);
+            badge.setTypeface(UiTheme.font(600));
             badge.setTextColor(isRight ? APPLE_GREEN : APPLE_BLUE);
             badge.setPadding(dp(10), dp(3), dp(10), dp(3));
             GradientDrawable bBg = new GradientDrawable();
@@ -359,7 +362,7 @@ public final class CarPlayHomeActivity extends Activity implements CarDisplayCon
     private StateListDrawable createInteractiveBg(int normalColor, int pressedColor, int radiusDp) {
         GradientDrawable focused = new GradientDrawable();
         focused.setColor(BG_ELEVATED);
-        focused.setStroke(dp(3), APPLE_BLUE);
+        focused.setStroke(dp(3), CarUiTokens.FOCUS_RING_BLUE);
         focused.setCornerRadius(dp(radiusDp));
 
         GradientDrawable pressed = new GradientDrawable();

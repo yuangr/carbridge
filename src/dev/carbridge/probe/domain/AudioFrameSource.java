@@ -15,6 +15,16 @@ public interface AudioFrameSource {
 
     int samplesPerFrame();
 
+    /** CarPlay audio stream type ({@code 102} MainHighAudio by default, {@code 101} AltAudio for nav). */
+    default int streamType() {
+        return CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
+    }
+
+    /** Human-readable codec tag for non-PII stream telemetry ({@code AAC-LC} or {@code OPUS}). */
+    default String codecLabel() {
+        return "AAC-LC";
+    }
+
     /**
      * Returns and clears the count of encoded frames dropped by the producer queue since the last
      * call, so callers can keep RTP timestamps and NTP clocks synchronized across buffer overflows.
@@ -44,5 +54,10 @@ public interface AudioFrameSource {
     /** Factory creating per-session audio capture sources after CarPlay video/audio negotiation. */
     interface Factory {
         AudioFrameSource create(ProbeSession.Log log);
+
+        /** Optional format-aware factory overload (e.g. {@code type=101} Opus 48kHz vs AAC-LC). */
+        default AudioFrameSource create(ProbeSession.Log log, long audioFormatMask) {
+            return create(log);
+        }
     }
 }

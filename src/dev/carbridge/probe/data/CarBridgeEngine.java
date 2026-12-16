@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import dev.carbridge.probe.domain.AssistedBootstrap;
 import dev.carbridge.probe.domain.ConnectionError;
 import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
+import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.Iap2Inspector;
 import dev.carbridge.probe.domain.IdentityProbe;
 import dev.carbridge.probe.domain.LinkProbeSession;
@@ -61,6 +62,7 @@ import dev.carbridge.probe.domain.ProbeMode;
 import dev.carbridge.probe.domain.ProbeSession;
 import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.SessionSelection;
+import dev.carbridge.probe.domain.TargetHostSelector;
 import dev.carbridge.probe.domain.VerifiedChannel;
 
 /**
@@ -175,12 +177,16 @@ public final class CarBridgeEngine {
                     if (bondState == BluetoothDevice.BOND_BONDED) {
                         if (newVehiclePairingMode) {
                             selectedDeviceAddress = sourceAddr;
+                            AppPreferences.saveLastSelectedPeer(appContext, sourceAddr);
                             refreshDevices();
                         }
                         activeBootstrapPeer.set(source);
-                        setStatus("配对成功！正在启动通道4唤醒车机CarPlay...", StatusTone.OK);
-                        event("BOND_SUCCESS", "收到配对完成广播(BOND_BONDED)；立即启动通道4出站握手唤醒车机CarPlay");
-                        if (busy && bootstrap != null && (!newVehiclePairingMode || VerifiedChannel.matches(sourceAddr))) {
+                        HeadunitProfileRegistry.HeadunitProfile boundProfile = getEffectiveHeadunitProfile();
+                        boolean useCh4 = VerifiedChannel.matches(sourceAddr) && boundProfile.usesBmwVerifiedChannel4;
+                        setStatus("配对成功！正在唤醒" + boundProfile.brandName + "车机 CarPlay...", StatusTone.OK);
+                        event("BOND_SUCCESS", "收到配对完成广播(BOND_BONDED)；立即启动"
+                            + (useCh4 ? "通道4" : "标准 iAP2 SDP") + "出站握手唤醒车机 CarPlay");
+                        if (busy && bootstrap != null && boundProfile.allowOutboundIap2) {
                             bootstrap.start();
                         }
                     }
@@ -234,7 +240,10 @@ public final class CarBridgeEngine {
         BuiltinAdbEngine.maybeAutoActivateInBackground(this.appContext, false);
 
         IdentityProbe.wifiListener = (ssid, pass, sec, chan) -> main.post(() -> {
-            AppPreferences.saveBmwWifiCredentials(appContext, ssid, pass);
+            BluetoothDevice activePeer = activeBootstrapPeer.get();
+            if (activePeer == null) activePeer = getSelectedDevice();
+            String activePeerAddr = activePeer != null ? activePeer.getAddress() : null;
+            AppPreferences.saveVehicleWifiCredentials(appContext, activePeerAddr, ssid, pass);
             if (rtspProbeRunning) {
                 if (busy) {
                     event("AUTO_BT_PREFLIGHT_WIFI_CONFIG_NOTED",
@@ -246,7 +255,7 @@ public final class CarBridgeEngine {
             try {
                 ClipboardManager cb = (ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cb != null) {
-                    ClipData clip = ClipData.newPlainText("BMW CarPlay WiFi Password", pass);
+                    ClipData clip = ClipData.newPlainText("CarPlay WiFi Password", pass);
                     if (Build.VERSION.SDK_INT >= 33 && clip.getDescription() != null) {
                         PersistableBundle extras = new PersistableBundle();
                         extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
@@ -258,21 +267,21 @@ public final class CarBridgeEngine {
             } catch (Throwable ignored) {}
 
             WifiEndpointManager.WifiState ws = WifiEndpointManager.inspectWifi(appContext);
-            if (ws.isConnected && ws.isBmwHotspot()) {
+            if (ws.isConnected && TargetHostSelector.isLikelyCarHotspot(ws.ssid, ws.localIp, ws.gatewayIp, ssid)) {
                 event("PHASE1_AUTO_HANDOFF_PHASE2",
-                    "收到 0x5703 时手机已连接宝马热点 (ip=" + ws.localIp + ")，自动保持蓝牙在线并切入 Phase 2 RTSP");
-                setStatus("已获取宝马热点凭证且 Wi-Fi (" + ws.localIp + ") 已在线，正在自动切入 Phase 2 RTSP...", StatusTone.OK);
+                    "收到 0x5703 时手机已连接车载热点 (ip=" + ws.localIp + ")，自动保持蓝牙在线并切入 Phase 2 RTSP");
+                setStatus("已获取车机热点凭证且 Wi-Fi (" + ws.localIp + ") 已在线，正在自动切入 Phase 2 RTSP...", StatusTone.OK);
                 finishPhase1Early(null, true, true);
                 return;
             }
             if (ssid != null && !ssid.trim().isEmpty()) {
                 event("PHASE1_AUTO_HANDOFF_LOCAL_WIFI",
-                    "已保存宝马热点凭证 (ssid=" + ssid.trim() + ")；自动切入 Phase 2 调起无互联网专用 Wi-Fi 通道，保留手机 5G/4G 网络");
-                setStatus("已获取宝马热点凭证；正在调起无互联网专用 Wi-Fi 通道切入 Phase 2...", StatusTone.OK);
+                    "已保存车载热点凭证 (ssid=" + ssid.trim() + ")；自动切入 Phase 2 调起无互联网专用 Wi-Fi 通道，保留手机 5G/4G 网络");
+                setStatus("已获取车机热点凭证；正在调起无互联网专用 Wi-Fi 通道切入 Phase 2...", StatusTone.OK);
                 finishPhase1Early(null, true, true);
                 return;
             }
-            setStatus("已获取宝马 Wi-Fi 凭证 (SSID: " + ssid + ")；请在 ~24 秒窗口内连入热点", StatusTone.INFO);
+            setStatus("已获取车机 Wi-Fi 凭证 (SSID: " + ssid + ")；请在 ~24 秒窗口内连入热点", StatusTone.INFO);
             startPhase1WifiWatcher();
         });
 
@@ -395,7 +404,9 @@ public final class CarBridgeEngine {
         if (!hasKnownBmw) {
             try {
                 String savedPeer = AppPreferences.loadLastVerifiedPeer(appContext);
-                devices.add(adapter.getRemoteDevice(savedPeer));
+                if (devices.isEmpty() || !BluetoothTransport.UNBONDED_PLACEHOLDER_ADDRESS.equalsIgnoreCase(savedPeer)) {
+                    devices.add(adapter.getRemoteDevice(savedPeer));
+                }
             } catch (Exception ignored) {}
         }
         devices.sort((a, b) -> {
@@ -408,6 +419,17 @@ public final class CarBridgeEngine {
             return nameCmp != 0 ? nameCmp : a.getAddress().compareToIgnoreCase(b.getAddress());
         });
 
+        if (selectedDeviceAddress == null) {
+            String remembered = AppPreferences.loadLastSelectedPeer(appContext);
+            if (remembered != null) {
+                for (BluetoothDevice d : devices) {
+                    if (remembered.equalsIgnoreCase(d.getAddress())) {
+                        selectedDeviceAddress = d.getAddress();
+                        break;
+                    }
+                }
+            }
+        }
         BluetoothDevice current = getSelectedDeviceLocked();
         if (current == null && !devices.isEmpty()) {
             selectedDeviceAddress = devices.get(0).getAddress();
@@ -436,11 +458,37 @@ public final class CarBridgeEngine {
     public synchronized void selectDevice(BluetoothDevice device) {
         if (device != null) {
             selectedDeviceAddress = device.getAddress();
+            AppPreferences.saveLastSelectedPeer(appContext, selectedDeviceAddress);
             if (VerifiedChannel.matches(selectedDeviceAddress)) {
                 AppPreferences.saveLastVerifiedPeer(appContext, selectedDeviceAddress);
             }
             scheduleNotify();
         }
+    }
+
+    public String getSelectedHeadunitProfileId() {
+        return AppPreferences.loadHeadunitProfileId(appContext);
+    }
+
+    public void setSelectedHeadunitProfileId(String profileId) {
+        AppPreferences.saveHeadunitProfileId(appContext, profileId);
+        scheduleNotify();
+    }
+
+    public HeadunitProfileRegistry.HeadunitProfile getEffectiveHeadunitProfile() {
+        String prefId = AppPreferences.loadHeadunitProfileId(appContext);
+        BluetoothDevice sel = getSelectedDevice();
+        String btName = null;
+        String btAddr = null;
+        if (sel != null) {
+            btAddr = sel.getAddress();
+            try {
+                if (hasBluetoothPermissions()) {
+                    btName = sel.getName();
+                }
+            } catch (SecurityException ignored) {}
+        }
+        return HeadunitProfileRegistry.resolveForSelection(prefId, btName, btAddr);
     }
 
     public String formatDeviceTitle(BluetoothDevice device) {
@@ -518,7 +566,7 @@ public final class CarBridgeEngine {
         }
         if (!bluetoothReady()) return;
         BluetoothDevice sel = getSelectedDevice();
-        if (sel != null && VerifiedChannel.matches(sel.getAddress())) {
+        if (sel != null) {
             startProbe(host, ProbeMode.IAP2_ASSISTED_INCOMING_IDENTITY, false);
         } else {
             probeWifiRtsp(host);
@@ -595,7 +643,11 @@ public final class CarBridgeEngine {
             }
             try {
                 WifiEndpointManager.WifiState pollWs = WifiEndpointManager.inspectWifi(appContext);
-                if (pollWs.isConnected && pollWs.isBmwHotspot()) {
+                BluetoothDevice curPeer = getSelectedDevice();
+                String savedSsid = AppPreferences.loadVehicleWifiSsid(
+                    appContext, curPeer != null ? curPeer.getAddress() : null);
+                if (pollWs.isConnected && TargetHostSelector.isLikelyCarHotspot(
+                        pollWs.ssid, pollWs.localIp, pollWs.gatewayIp, savedSsid)) {
                     clearPhase1Watcher();
                     final long elapsedMs = SystemClock.elapsedRealtime() - wifiConfigAtMs;
                     main.post(() -> {
@@ -661,12 +713,12 @@ public final class CarBridgeEngine {
         bootstrap.start();
     }
 
-    private BluetoothDevice findBondedBmwDevice() {
+    private BluetoothDevice findBondedTargetDevice() {
         if (!hasBluetoothPermissions() || adapter == null || !adapter.isEnabled()) return null;
         try {
             BluetoothDevice sel = getSelectedDevice();
-            if (sel != null && VerifiedChannel.matches(sel.getAddress())
-                    && sel.getBondState() == BluetoothDevice.BOND_BONDED) {
+            if (sel != null && sel.getBondState() == BluetoothDevice.BOND_BONDED
+                    && !BluetoothTransport.UNBONDED_PLACEHOLDER_ADDRESS.equalsIgnoreCase(sel.getAddress())) {
                 return sel;
             }
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
@@ -775,10 +827,9 @@ public final class CarBridgeEngine {
         lastManualDisconnectElapsedMs = 0L;
         BluetoothDevice device = getSelectedDevice();
         if (device == null) {
-            setStatus("请先配对并选择一辆宝马车机", StatusTone.WARN);
+            setStatus("请先配对并选择一辆无线 CarPlay 车机", StatusTone.WARN);
             return;
         }
-        if (mode.assisted() && !VerifiedChannel.matches(device.getAddress())) return;
         runBluetoothSession(host, device, mode, proactiveChecked, false);
     }
 
@@ -788,6 +839,11 @@ public final class CarBridgeEngine {
             ProbeMode mode,
             boolean proactiveChecked,
             boolean newVehicleBroadcast) {
+        final HeadunitProfileRegistry.HeadunitProfile activeProfile = getEffectiveHeadunitProfile();
+        final String brandLabel = activeProfile.brandName;
+        final boolean enableOutboundAssist = mode.assisted() && activeProfile.allowOutboundIap2;
+        final boolean registerMarkerUuid = activeProfile.registerCarPlayMarkerUuid
+            || (newVehicleBroadcast && !activeProfile.isBmwFamily());
         boolean inbound = mode.incoming;
         boolean controlOnly = mode.controlOnly;
         boolean active = !controlOnly && !mode.assisted() && proactiveChecked;
@@ -797,9 +853,14 @@ public final class CarBridgeEngine {
             ? OnboardingEvaluator.ConnectionPhase.WAITING_CAR_CONFIRM
             : OnboardingEvaluator.ConnectionPhase.CONNECTING_BT;
         begin(newVehicleBroadcast ? "CARPLAY_NEW_VEHICLE_PAIRING" : mode.reportName,
-            device, mode.assisted() || active, mode.timeoutSeconds());
+            device, enableOutboundAssist || active, mode.timeoutSeconds());
+        event("HEADUNIT_PROFILE_ACTIVE", activeProfile.strategySummary()
+            + " pref=" + AppPreferences.loadHeadunitProfileId(appContext)
+            + " marker_sdp=" + registerMarkerUuid);
         CarPlaySessionService.start(appContext,
-            newVehicleBroadcast ? "CarPlay 蓝牙广播中，请在宝马车机搜索配对" : "正在连接宝马 CarPlay（息屏保持）");
+            newVehicleBroadcast
+                ? ("CarPlay 蓝牙广播中，请在" + brandLabel + "车机搜索配对")
+                : ("正在连接" + brandLabel + " CarPlay（息屏保持）"));
 
         if (inbound && (device == null || device.getBondState() != BluetoothDevice.BOND_BONDED) && host != null) {
             try {
@@ -812,11 +873,11 @@ public final class CarBridgeEngine {
         }
 
         if (newVehicleBroadcast) {
-            setStatus("已开启 CarPlay 广播 (120秒)！请在宝马中控「移动设备 → 连接新设备」搜索配对本手机", StatusTone.INFO);
+            setStatus("已开启 CarPlay 广播 (120秒)！" + activeProfile.pairingHint, StatusTone.INFO);
         } else {
-            setStatus((mode.assisted()
-                ? "正在自动探测并等待车机接入"
-                : inbound ? "等待所选车机主动连接" : "正在连接所选车机")
+            setStatus((enableOutboundAssist
+                ? "正在自动探测并等待" + brandLabel + "车机接入"
+                : inbound ? "等待所选" + brandLabel + "车机主动连接" : "正在连接所选" + brandLabel + "车机")
                 + "，本次总限时 " + mode.timeoutSeconds() + " 秒", StatusTone.INFO);
         }
 
@@ -835,13 +896,13 @@ public final class CarBridgeEngine {
         activeInboundDone = inboundReaderDone;
         activeAssistDone = assistReaderDone;
 
-        final BluetoothTransport assistTransport = mode.assisted()
+        final BluetoothTransport assistTransport = enableOutboundAssist
             ? new BluetoothTransport((stage, detail) -> postEvent(ticket, "ASSIST_" + stage, detail))
             : null;
         activeAssistTransport = assistTransport;
         final AtomicReference<ScheduledFuture<?>> assistScheduleRef = new AtomicReference<>();
 
-        final AssistedBootstrap assist = mode.assisted() ? new AssistedBootstrap(new AssistedBootstrap.Work() {
+        final AssistedBootstrap assist = enableOutboundAssist ? new AssistedBootstrap(new AssistedBootstrap.Work() {
             public String run(java.util.function.BooleanSupplier stopped, ProbeSession.Log log) throws Exception {
                 try {
                     if (token.get() || stopped.getAsBoolean() || owned.isConnected()) return "CANCELED";
@@ -855,14 +916,19 @@ public final class CarBridgeEngine {
                                 assistTransport.close();
                                 return "INBOUND_ALREADY_CONNECTED";
                             }
-                            boolean useSdpFallback = (attempts == 2);
-                            log.event("CONNECT_ATTEMPT", useSdpFallback
-                                ? "正在向宝马 iAP2 SDP 服务发送出站唤醒 (第 " + attempts + " 次)..."
-                                : "正在向宝马通道4发送出站唤醒 (第 " + attempts + " 次)...");
                             BluetoothDevice targetPeer = activeBootstrapPeer.get();
+                            BluetoothDevice effPeer = targetPeer != null ? targetPeer : device;
+                            boolean isBmwCh4 = effPeer != null
+                                && VerifiedChannel.matches(effPeer.getAddress())
+                                && activeProfile.usesBmwVerifiedChannel4;
+                            boolean useSdpFallback = !isBmwCh4 || (attempts == 2);
+                            log.event("CONNECT_ATTEMPT", useSdpFallback
+                                ? "正在向" + brandLabel + " iAP2 SDP 服务发送出站唤醒 (第 " + attempts + " 次)..."
+                                : "正在向宝马通道4发送出站唤醒 (第 " + attempts + " 次)...");
                             BluetoothSocket socket = assistTransport.connectBootstrap(
-                                adapter, targetPeer != null ? targetPeer : device, useSdpFallback);
-                            log.event("RFCOMM_CONNECTED", "direction=outgoing；通道4已连接，发起iAP2握手触发车机CarPlay");
+                                adapter, effPeer, useSdpFallback);
+                            log.event("RFCOMM_CONNECTED", "direction=outgoing；"
+                                + (useSdpFallback ? "iAP2 SDP 通道" : "通道4") + "已连接，发起iAP2握手触发车机CarPlay");
                             return LinkProbeSession.run(socket.getInputStream(), socket.getOutputStream(),
                                 true, false, false, true,
                                 () -> token.get() || stopped.getAsBoolean(),
@@ -872,7 +938,7 @@ public final class CarBridgeEngine {
                                     log.event(stage, detail);
                                 }, () -> {
                                     if (token.get() || stopped.getAsBoolean()) return false;
-                                    postEvent(ticket, "ASSIST_TRIGGER_CONFIRMED", "direction=outgoing；通道4握手成功，车机已激活；保持入站监听守候CarPlay连入");
+                                    postEvent(ticket, "ASSIST_TRIGGER_CONFIRMED", "direction=outgoing；出站 iAP2 握手成功，车机已激活；保持入站监听守候CarPlay连入");
                                     return true;
                                 });
                         } catch (Exception e) {
@@ -909,7 +975,9 @@ public final class CarBridgeEngine {
 
         bootstrap = assist;
         if (assist != null) {
-            event("ASSIST_SCOPE", "入站CarPlay监听与宝马通道4辅助触发并行；通道4主动握手唤醒车机，入站监听守候车机接入CarPlay");
+            event("ASSIST_SCOPE", "入站CarPlay监听与" + brandLabel + "出站 iAP2 辅助触发并行；主动握手唤醒车机，入站监听守候车机接入CarPlay");
+        } else if (mode.assisted()) {
+            event("ASSIST_SCOPE", "当前车型 (" + activeProfile.displayName + ") 策略为纯被动入站守候（不主动发起出站 iAP2 抢占）");
         }
         deadline = timer.schedule(() -> {
             expired.set(true);
@@ -918,10 +986,13 @@ public final class CarBridgeEngine {
             if (assist != null) assist.close();
         }, mode.timeoutSeconds(), TimeUnit.SECONDS);
 
+        final String peerMacForWifi = device != null ? device.getAddress() : null;
+        final String savedCarWifiSsid = AppPreferences.loadVehicleWifiSsid(appContext, peerMacForWifi);
         WifiEndpointManager.WifiState initWs = WifiEndpointManager.inspectWifi(appContext);
-        final boolean wifiInitiallyConnected = initWs.isConnected && initWs.isBmwHotspot();
+        final boolean wifiInitiallyConnected = initWs.isConnected
+            && TargetHostSelector.isLikelyCarHotspot(initWs.ssid, initWs.localIp, initWs.gatewayIp, savedCarWifiSsid);
         event("PHASE1_WIFI_INITIAL_STATE",
-            "connected=" + initWs.isConnected + " bmw_hotspot=" + wifiInitiallyConnected + " local_ip=" + initWs.localIp);
+            "connected=" + initWs.isConnected + " car_hotspot=" + wifiInitiallyConnected + " local_ip=" + initWs.localIp);
 
         if (mode.assisted() || inbound) {
             ticker = timer.scheduleAtFixedRate(() -> {
@@ -929,7 +1000,9 @@ public final class CarBridgeEngine {
                 long elapsedSec = (SystemClock.elapsedRealtime() - (endsAt - mode.timeoutSeconds() * 1000L)) / 1000L;
                 try {
                     WifiEndpointManager.WifiState ws = WifiEndpointManager.inspectWifi(appContext);
-                    if (ws.isConnected && ws.isBmwHotspot()) {
+                    String latestSavedSsid = AppPreferences.loadVehicleWifiSsid(appContext, peerMacForWifi);
+                    if (ws.isConnected && TargetHostSelector.isLikelyCarHotspot(
+                            ws.ssid, ws.localIp, ws.gatewayIp, latestSavedSsid)) {
                         boolean btActive = owned.isConnected() || (assistTransport != null && assistTransport.isConnected());
                         long reqAt = btWifiRequestedAtMs.get();
                         long nowMs = SystemClock.elapsedRealtime();
@@ -942,7 +1015,7 @@ public final class CarBridgeEngine {
                                     event("WIFI_DYNAMICALLY_DETECTED",
                                         "已动态检测到车载 Wi-Fi (SSID: " + ws.ssid + ", IP: " + ws.localIp + ")，自动结束 Phase 1 倒计时！");
                                     finishPhase1Early(null, false, true);
-                                    setStatus("已自动检测到宝马车载 Wi-Fi (" + ws.ssid + ")！可立即进入 RTSP 投屏", StatusTone.OK);
+                                    setStatus("已自动检测到" + brandLabel + "车载 Wi-Fi (" + ws.ssid + ")！可立即进入 RTSP 投屏", StatusTone.OK);
                                 });
                                 return;
                             }
@@ -961,12 +1034,12 @@ public final class CarBridgeEngine {
                 main.post(() -> {
                     if (!busy || ticket != generation) return;
                     if (newVehicleBroadcast) {
-                        setStatus("CarPlay 蓝牙广播中，请在宝马中控搜索并配对本手机 (" + elapsedSec + "s / " + mode.timeoutSeconds() + "s)…", StatusTone.INFO);
+                        setStatus("CarPlay 蓝牙广播中，请在" + brandLabel + "中控搜索并配对本手机 (" + elapsedSec + "s / " + mode.timeoutSeconds() + "s)…", StatusTone.INFO);
                     } else if (phase == OnboardingEvaluator.ConnectionPhase.CONNECTING_BT) {
                         if (elapsedSec >= 12L) {
-                            setStatus("正在唤醒并守候宝马连入 CarPlay (" + elapsedSec + "s / " + mode.timeoutSeconds() + "s) — 如未自动连入，可在车机【移动设备】轻点 CarPlay", StatusTone.INFO);
+                            setStatus("正在唤醒并守候" + brandLabel + "连入 CarPlay (" + elapsedSec + "s / " + mode.timeoutSeconds() + "s) — 如未自动连入，可在车机轻点 CarPlay", StatusTone.INFO);
                         } else {
-                            setStatus("正在守候宝马主动连入 CarPlay (" + elapsedSec + "s / " + mode.timeoutSeconds() + "s)…", StatusTone.INFO);
+                            setStatus("正在守候" + brandLabel + "主动连入 CarPlay (" + elapsedSec + "s / " + mode.timeoutSeconds() + "s)…", StatusTone.INFO);
                         }
                     }
                 });
@@ -977,20 +1050,20 @@ public final class CarBridgeEngine {
             String result = "FAILED";
             String errPhase = inbound ? "ACCEPT" : "CONNECT";
             try {
-                BluetoothSocket socket = inbound ? owned.listen(adapter, device, mode.acceptTimeoutMs(), mode.requestsIdentity(), () -> {
+                BluetoothSocket socket = inbound ? owned.listen(adapter, device, mode.acceptTimeoutMs(), mode.requestsIdentity(), registerMarkerUuid, () -> {
                     if (assist == null) return;
                     if (device != null && device.getBondState() == BluetoothDevice.BOND_BONDED) {
-                        postEvent(ticket, "ASSIST_SCHEDULED", "设备已处于配对状态，3.5秒内优先等待车机主动连入，超时后启动通道4/SDP辅助唤醒...");
+                        postEvent(ticket, "ASSIST_SCHEDULED", "设备已处于配对状态，3.5秒内优先等待车机主动连入，超时后启动出站 iAP2 辅助唤醒...");
                         ScheduledFuture<?> sf = timer.schedule(() -> {
                             if (!token.get() && !owned.isConnected()) assist.start();
                         }, 3500L, TimeUnit.MILLISECONDS);
                         assistScheduleRef.set(sf);
                     } else {
-                        postEvent(ticket, "WAIT_PAIRING_BROADCAST", "已注册 CarPlay 广播与蓝牙可见性，等待宝马车机搜索配对");
+                        postEvent(ticket, "WAIT_PAIRING_BROADCAST", "已注册 CarPlay 广播与蓝牙可见性，等待" + brandLabel + "车机搜索配对");
                         main.post(() -> {
                             if (ticket == generation && busy) {
                                 phase = OnboardingEvaluator.ConnectionPhase.WAITING_CAR_CONFIRM;
-                                setStatus("请在宝马车机点击【连接新设备】->【Apple CarPlay】并确认配对码", StatusTone.INFO);
+                                setStatus("请在" + brandLabel + "车机搜索本手机并确认 Apple CarPlay 配对", StatusTone.INFO);
                             }
                         });
                     }
@@ -1007,6 +1080,7 @@ public final class CarBridgeEngine {
                     String rAddr = remote.getAddress();
                     if (rAddr != null && !rAddr.isEmpty()) {
                         selectedDeviceAddress = rAddr;
+                        AppPreferences.saveLastSelectedPeer(appContext, rAddr);
                         AppPreferences.saveLastVerifiedPeer(appContext, rAddr);
                         main.post(this::refreshDevices);
                     }
@@ -1028,12 +1102,12 @@ public final class CarBridgeEngine {
                                 else if ("AUTH_SUCCEEDED_SENT".equals(stage)) btWifiRequestedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime() + 1500L);
                                 postEvent(ticket, stage, detail);
                                 if ("WIFI_REQUEST_NO_RESPONSE".equals(stage) && !rtspProbeRunning
-                                        && AppPreferences.hasSavedBmwWifiCredentials(appContext)) {
+                                        && AppPreferences.hasSavedVehicleWifiCredentials(appContext, peerMacForWifi)) {
                                     main.post(() -> {
                                         if (!busy || ticket != generation || rtspProbeRunning) return;
                                         event("PHASE1_CACHED_WIFI_FALLBACK",
-                                            "0x5702 重传后仍未收到 0x5703；检测到本地已缓存宝马热点凭证，保持蓝牙在线切入 Phase 2 专用 Wi-Fi 通道");
-                                        setStatus("车机未返回 0x5703，正在使用已保存宝马热点凭证切入 Phase 2...", StatusTone.INFO);
+                                            "0x5702 重传后仍未收到 0x5703；检测到本地已缓存车载热点凭证，保持蓝牙在线切入 Phase 2 专用 Wi-Fi 通道");
+                                        setStatus("车机未返回 0x5703，正在使用已保存车载热点凭证切入 Phase 2...", StatusTone.INFO);
                                         finishPhase1Early(null, true, true);
                                     });
                                 }
@@ -1156,13 +1230,19 @@ public final class CarBridgeEngine {
         final String hostOverride = (rawHost.isEmpty() || btIgnoredLoopback) ? null : rawHost;
         final boolean loopbackOverride = WifiEndpointManager.isLoopbackHost(hostOverride);
 
+        final HeadunitProfileRegistry.HeadunitProfile activeProfile = getEffectiveHeadunitProfile();
+        final BluetoothDevice selectedPeer = getSelectedDevice();
+        final String peerMac = selectedPeer != null ? selectedPeer.getAddress() : null;
+        final String savedCarWifiSsid = AppPreferences.loadVehicleWifiSsid(appContext, peerMac);
+        final String savedCarWifiPass = AppPreferences.loadVehicleWifiPass(appContext, peerMac);
+
         WifiEndpointManager.WifiState state = WifiEndpointManager.inspectWifi(appContext);
-        if (!loopbackOverride && !state.isConnected && !AppPreferences.hasSavedBmwWifiCredentials(appContext)) {
+        if (!loopbackOverride && !state.isConnected && savedCarWifiSsid.isEmpty()) {
             setStatus("请先连接车载 Wi-Fi 或先完成一次【一键连接 CarPlay】蓝牙唤醒", StatusTone.WARN);
             if (host != null && !host.isFinishing() && !host.isDestroyed()) {
                 new AlertDialog.Builder(host)
                     .setTitle("未连接车载 Wi-Fi")
-                    .setMessage("当前手机未连入车载热点。\n\n请先点击【一键连接 CarPlay】自动完成蓝牙握手并保存热点凭证；或前往系统【WLAN 设置】连接 DIRECT-BMW 热点。")
+                    .setMessage("当前手机未连入车载热点。\n\n请先点击【一键连接 CarPlay】自动完成蓝牙握手并保存热点凭证；或前往系统【WLAN 设置】连接" + activeProfile.brandName + "车载热点。")
                     .setPositiveButton("打开 WLAN 设置", (d, w) -> host.startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)))
                     .setNegativeButton("知道了", null)
                     .show();
@@ -1170,7 +1250,7 @@ public final class CarBridgeEngine {
             return;
         }
 
-        final BluetoothDevice autoBtPeer = (hostOverride != null || btAlreadyHeld) ? null : findBondedBmwDevice();
+        final BluetoothDevice autoBtPeer = (hostOverride != null || btAlreadyHeld) ? null : findBondedTargetDevice();
         rtspBtPreflightFallback = (hostOverride == null && !btAlreadyHeld && autoBtPeer == null);
         rtspProbeRunning = true;
         phase = autoBtPeer != null && !btAlreadyHeld
@@ -1181,10 +1261,12 @@ public final class CarBridgeEngine {
         boolean vDisplayReady = CarDisplayController.shouldUseVirtualDisplay();
         int rtspTimeoutSeconds = (mirrorActive || vDisplayReady) ? 1800 : 300;
         begin("WIFI_RTSP_PROBE", autoBtPeer, autoBtPeer != null, rtspTimeoutSeconds);
-        CarPlaySessionService.start(appContext, loopbackOverride ? "正在连接本地测试台" : "车机 Wi-Fi CarPlay 连接中（息屏保持）");
+        event("HEADUNIT_PROFILE_ACTIVE", activeProfile.strategySummary()
+            + " pref=" + AppPreferences.loadHeadunitProfileId(appContext));
+        CarPlaySessionService.start(appContext, loopbackOverride ? "正在连接本地测试台" : (activeProfile.brandName + " Wi-Fi CarPlay 连接中（息屏保持）"));
 
         if (btIgnoredLoopback) {
-            event("RTSP_LOOPBACK_IGNORED_FOR_BMW_BT", "已连宝马蓝牙并收到车机Wi-Fi交接，本次自动忽略遗留的调试地址 127.0.0.1");
+            event("RTSP_LOOPBACK_IGNORED_FOR_CAR_BT", "已连车机蓝牙并收到车机Wi-Fi交接，本次自动忽略遗留的调试地址 127.0.0.1");
         }
         event("SCREEN_MIRROR_PREF", "enabled=" + AppPreferences.loadMirrorPhoneScreen(appContext)
             + " active=" + mirrorActive + " vdisplay_ready=" + vDisplayReady
@@ -1204,20 +1286,20 @@ public final class CarBridgeEngine {
             setStatus("正在连接调试测试台 RTSP (" + hostOverride + ":7000)...", StatusTone.INFO);
             event("RTSP_DEBUG_HOST_OVERRIDE", "target_host=" + hostOverride + " loopback=" + loopbackOverride + "；跳过自动蓝牙唤醒直接连接测试目标");
         } else if (btAlreadyHeld) {
-            setStatus("正在连接车机 Wi-Fi RTSP (7000)...", StatusTone.INFO);
+            setStatus("正在连接" + activeProfile.brandName + " Wi-Fi RTSP...", StatusTone.INFO);
             event("BT_SESSION_HELD_DURING_RTSP", "蓝牙 iAP2 物理链路处于在线保持状态；车机处于受信任的 CarPlay 会话中");
         } else if (autoBtPeer != null) {
-            setStatus("正在自动执行前置蓝牙 CarPlay 唤醒握手 (1/2)...", StatusTone.INFO);
+            setStatus("正在自动执行" + activeProfile.brandName + "前置蓝牙 CarPlay 唤醒握手 (1/2)...", StatusTone.INFO);
         } else {
-            setStatus("正在连接车机 Wi-Fi RTSP (7000)...", StatusTone.INFO);
-            event("BT_SESSION_STATE", "蓝牙链路未处于连接态且未找到已配对宝马蓝牙设备 (纯 Wi-Fi RTSP 模式)");
+            setStatus("正在连接车机 Wi-Fi RTSP...", StatusTone.INFO);
+            event("BT_SESSION_STATE", "蓝牙链路未处于连接态且未找到已配对车机蓝牙设备 (纯 Wi-Fi RTSP 模式)");
         }
 
         Thread rtspThread = new Thread(() -> {
             String result = "FAILED";
             try {
                 if (!btAlreadyHeld && autoBtPeer != null && !token.get()) {
-                    runAutoBluetoothPreflight(ticket, autoBtPeer, token);
+                    runAutoBluetoothPreflight(ticket, autoBtPeer, activeProfile, token);
                 }
                 if (!token.get()) {
                     main.post(() -> {
@@ -1227,10 +1309,16 @@ public final class CarBridgeEngine {
                             scheduleNotify();
                         }
                     });
+                    String effPeerMac = autoBtPeer != null ? autoBtPeer.getAddress() : peerMac;
+                    String effSsid = AppPreferences.loadVehicleWifiSsid(appContext, effPeerMac);
+                    String effPass = AppPreferences.loadVehicleWifiPass(appContext, effPeerMac);
+                    if (effSsid.isEmpty()) {
+                        effSsid = savedCarWifiSsid;
+                        effPass = savedCarWifiPass;
+                    }
                     result = WifiEndpointManager.probeRtsp(
                         appContext, hostOverride, 7000, controllerMac,
-                        AppPreferences.loadBmwWifiSsid(appContext),
-                        AppPreferences.loadBmwWifiPass(appContext),
+                        effSsid, effPass, effPeerMac, activeProfile,
                         token::get, (stage, detail) -> postEvent(ticket, stage, detail));
                 } else {
                     result = "CANCELED";
@@ -1254,8 +1342,18 @@ public final class CarBridgeEngine {
         rtspThread.start();
     }
 
-    private void runAutoBluetoothPreflight(int ticket, BluetoothDevice bmwDevice, AtomicBoolean token) {
-        postEvent(ticket, "AUTO_BT_PREFLIGHT_BEGIN", "peer=" + formatDeviceSuffix(bmwDevice)
+    private void runAutoBluetoothPreflight(
+            int ticket,
+            BluetoothDevice carDevice,
+            HeadunitProfileRegistry.HeadunitProfile activeProfile,
+            AtomicBoolean token) {
+        final HeadunitProfileRegistry.HeadunitProfile effProfile = activeProfile != null
+            ? activeProfile : HeadunitProfileRegistry.bmwBaselineProfile();
+        final boolean isBmwCh4 = carDevice != null
+            && VerifiedChannel.matches(carDevice.getAddress())
+            && effProfile.usesBmwVerifiedChannel4;
+        postEvent(ticket, "AUTO_BT_PREFLIGHT_BEGIN", "peer=" + formatDeviceSuffix(carDevice)
+            + " profile=" + effProfile.id + " outbound=" + effProfile.allowOutboundIap2
             + " accept_timeout_ms=20000；检测到蓝牙 iAP2 未激活，自动前置执行无线 CarPlay 唤醒与认证交接");
         final BluetoothTransport preInbound = new BluetoothTransport((s, d) -> postEvent(ticket, s, d));
         final BluetoothTransport preAssistBt = new BluetoothTransport((s, d) -> postEvent(ticket, "ASSIST_" + s, d));
@@ -1283,9 +1381,12 @@ public final class CarBridgeEngine {
                                 preAssistBt.close();
                                 return "INBOUND_ALREADY_CONNECTED";
                             }
-                            log.event("CONNECT_ATTEMPT", "前置蓝牙唤醒宝马通道4 (第 " + attempts + "/" + maxAttempts + " 次)...");
-                            BluetoothSocket socket = preAssistBt.connectBootstrap(adapter, bmwDevice);
-                            log.event("RFCOMM_CONNECTED", "direction=outgoing；前置通道4已连接，发起 iAP2 握手");
+                            boolean useSdp = !isBmwCh4 || (attempts == 2);
+                            log.event("CONNECT_ATTEMPT", "前置蓝牙唤醒"
+                                + (useSdp ? (effProfile.brandName + " iAP2 SDP") : "宝马通道4")
+                                + " (第 " + attempts + "/" + maxAttempts + " 次)...");
+                            BluetoothSocket socket = preAssistBt.connectBootstrap(adapter, carDevice, useSdp);
+                            log.event("RFCOMM_CONNECTED", "direction=outgoing；前置" + (useSdp ? "SDP通道" : "通道4") + "已连接，发起 iAP2 握手");
                             return LinkProbeSession.run(socket.getInputStream(), socket.getOutputStream(),
                                 true, false, false, true, true, 18_000L,
                                 () -> token.get() || preStop.get() || stopped.getAsBoolean(),
@@ -1375,12 +1476,16 @@ public final class CarBridgeEngine {
 
         String btRes = "FAILED";
         try {
-            BluetoothSocket inSock = preInbound.listen(adapter, bmwDevice, 20_000, true, () -> {
-                postEvent(ticket, "AUTO_BT_PREFLIGHT_LISTENING", "已注册 PHONE_UUID 入站监听，800ms 后启动通道4出站唤醒...");
-                ScheduledFuture<?> sf = timer.schedule(() -> {
-                    if (!token.get() && !preStop.get() && !preInbound.isConnected()) preAssist.start();
-                }, 800L, TimeUnit.MILLISECONDS);
-                preAssistScheduleRef.set(sf);
+            BluetoothSocket inSock = preInbound.listen(adapter, carDevice, 20_000, true, effProfile.registerCarPlayMarkerUuid, () -> {
+                if (effProfile.allowOutboundIap2) {
+                    postEvent(ticket, "AUTO_BT_PREFLIGHT_LISTENING", "已注册 PHONE_UUID 入站监听，800ms 后启动出站唤醒...");
+                    ScheduledFuture<?> sf = timer.schedule(() -> {
+                        if (!token.get() && !preStop.get() && !preInbound.isConnected()) preAssist.start();
+                    }, 800L, TimeUnit.MILLISECONDS);
+                    preAssistScheduleRef.set(sf);
+                } else {
+                    postEvent(ticket, "AUTO_BT_PREFLIGHT_LISTENING", "已注册 PHONE_UUID 入站监听，被动等待" + effProfile.brandName + "车机连入...");
+                }
             });
             ScheduledFuture<?> sf = preAssistScheduleRef.getAndSet(null);
             if (sf != null) sf.cancel(false);

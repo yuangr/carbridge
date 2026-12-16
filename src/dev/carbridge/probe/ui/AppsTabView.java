@@ -86,14 +86,24 @@ public final class AppsTabView extends LinearLayout {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService loader = Executors.newSingleThreadExecutor();
 
+    private static final int FILTER_ALL = 0;
+    private static final int FILTER_SELECTED = 1;
+    private static final int FILTER_NAV = 2;
+    private static final int FILTER_AUDIO = 3;
+
     private final TextView summaryText;
     private final Button restoreBtn;
     private final EditText searchInput;
+    private final ImageView clearSearchBtn;
+    private final TextView[] filterChips = new TextView[4];
+    private int activeFilter = FILTER_ALL;
 
     // Top Dual-Slot CarPlay Dock Card
     private final LinearLayout dockSlotsCard;
+    private final LinearLayout slot0Box;
     private final ImageView slot0Icon;
     private final TextView slot0Title;
+    private final LinearLayout slot1Box;
     private final ImageView slot1Icon;
     private final TextView slot1Title;
     private final ImageView swapBtn;
@@ -124,8 +134,8 @@ public final class AppsTabView extends LinearLayout {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titleBox = new LinearLayout(ctx);
         titleBox.setOrientation(VERTICAL);
-        titleBox.addView(theme.label(ctx, "车机桌面应用", 22, theme.textPrimary, true));
-        summaryText = theme.label(ctx, "正在读取已安装应用...", 12, theme.textSecondary, false);
+        titleBox.addView(theme.label(ctx, "车机应用", 24, theme.textPrimary, 700));
+        summaryText = theme.label(ctx, "正在读取手机里的应用...", 12, theme.textSecondary, 400);
         titleBox.addView(summaryText);
         headerRow.addView(titleBox, new LayoutParams(0, -2, 1f));
 
@@ -135,21 +145,21 @@ public final class AppsTabView extends LinearLayout {
         headerRow.addView(restoreBtn, new LayoutParams(-2, UiTheme.dp(ctx, 38)));
         top.addView(headerRow);
 
-        // Search box with crisp vector search icon
+        // Material 3 pill SearchBar (tonal surfaceLow, borderless)
         LinearLayout searchBox = new LinearLayout(ctx);
         searchBox.setOrientation(HORIZONTAL);
         searchBox.setGravity(Gravity.CENTER_VERTICAL);
-        searchBox.setBackground(theme.roundedBg(ctx, theme.card, theme.border, 1, 14));
-        searchBox.setPadding(UiTheme.dp(ctx, 12), 0, UiTheme.dp(ctx, 12), 0);
+        searchBox.setBackground(theme.roundedBg(ctx, theme.surfaceLow, Color.TRANSPARENT, 0, 99));
+        searchBox.setPadding(UiTheme.dp(ctx, 16), 0, UiTheme.dp(ctx, 12), 0);
         ImageView searchIcon = new ImageView(ctx);
-        searchIcon.setImageDrawable(CarBridgeIcons.create(ctx, CarBridgeIcons.Kind.SEARCH, 16, theme.textSecondary));
-        LayoutParams siLp = new LayoutParams(UiTheme.dp(ctx, 16), UiTheme.dp(ctx, 16));
-        siLp.rightMargin = UiTheme.dp(ctx, 8);
+        searchIcon.setImageDrawable(CarBridgeIcons.create(ctx, CarBridgeIcons.Kind.SEARCH, 18, theme.textSecondary));
+        LayoutParams siLp = new LayoutParams(UiTheme.dp(ctx, 18), UiTheme.dp(ctx, 18));
+        siLp.rightMargin = UiTheme.dp(ctx, 10);
         searchBox.addView(searchIcon, siLp);
 
         searchInput = new EditText(ctx);
         searchInput.setSingleLine(true);
-        searchInput.setHint("搜索应用名称或包名（如：高德、音乐）");
+        searchInput.setHint("搜索应用（如高德地图、QQ音乐）");
         searchInput.setTextColor(theme.textPrimary);
         searchInput.setHintTextColor(theme.textSecondary);
         searchInput.setTextSize(14);
@@ -160,38 +170,78 @@ public final class AppsTabView extends LinearLayout {
             public void onTextChanged(CharSequence s, int start, int before, int count) {}
             public void afterTextChanged(Editable s) {
                 queryText = s != null ? s.toString().trim().toLowerCase(Locale.ROOT) : "";
+                clearSearchBtn.setVisibility(queryText.isEmpty() ? GONE : VISIBLE);
                 rebuildList();
             }
         });
         searchBox.addView(searchInput, new LayoutParams(0, -1, 1f));
-        LayoutParams searchLp = new LayoutParams(-1, UiTheme.dp(ctx, 44));
-        searchLp.topMargin = UiTheme.dp(ctx, 10);
+
+        clearSearchBtn = new ImageView(ctx);
+        clearSearchBtn.setImageDrawable(CarBridgeIcons.create(ctx, CarBridgeIcons.Kind.CLOSE, 16, theme.textSecondary));
+        clearSearchBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        clearSearchBtn.setBackground(theme.rippleBg(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 0, 99));
+        int clrPad = UiTheme.dp(ctx, 6);
+        clearSearchBtn.setPadding(clrPad, clrPad, clrPad, clrPad);
+        clearSearchBtn.setVisibility(GONE);
+        clearSearchBtn.setOnClickListener(v -> searchInput.setText(""));
+        searchBox.addView(clearSearchBtn, new LayoutParams(UiTheme.dp(ctx, 28), UiTheme.dp(ctx, 28)));
+
+        LayoutParams searchLp = new LayoutParams(-1, UiTheme.dp(ctx, 48));
+        searchLp.topMargin = UiTheme.dp(ctx, 12);
         top.addView(searchBox, searchLp);
 
-        // Dual-Slot CarPlay Dock Card
-        dockSlotsCard = theme.card(ctx, 12);
+        // 4 Material 3 Filter Chips (全部 / 已添加 / 导航 / 音乐音频)
+        LinearLayout filterStrip = new LinearLayout(ctx);
+        filterStrip.setOrientation(HORIZONTAL);
+        filterStrip.setGravity(Gravity.CENTER_VERTICAL);
+        String[] filterLabels = new String[]{"全部", "已添加", "导航", "音乐音频"};
+        for (int i = 0; i < 4; i++) {
+            final int filterIdx = i;
+            TextView chip = theme.label(ctx, filterLabels[i], 13, theme.textSecondary, 600);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(UiTheme.dp(ctx, 14), UiTheme.dp(ctx, 7), UiTheme.dp(ctx, 14), UiTheme.dp(ctx, 7));
+            chip.setOnClickListener(v -> {
+                if (activeFilter != filterIdx) {
+                    activeFilter = filterIdx;
+                    updateFilterChipStyles();
+                    rebuildList();
+                }
+            });
+            LayoutParams cLp = new LayoutParams(-2, -2);
+            if (i < 3) cLp.rightMargin = UiTheme.dp(ctx, 8);
+            filterStrip.addView(chip, cLp);
+            filterChips[i] = chip;
+        }
+        updateFilterChipStyles();
+        LayoutParams fsLp = new LayoutParams(-1, -2);
+        fsLp.topMargin = UiTheme.dp(ctx, 10);
+        top.addView(filterStrip, fsLp);
+
+        // Compact 2-Slot Quick Preview Card (borderless M3 card)
+        dockSlotsCard = theme.card(ctx, 14);
         LinearLayout dockHead = new LinearLayout(ctx);
         dockHead.setOrientation(HORIZONTAL);
         dockHead.setGravity(Gravity.CENTER_VERTICAL);
-        dockHead.addView(theme.label(ctx, "车机左侧 Dock 快捷位", 12, theme.textSecondary, true),
+        dockHead.addView(theme.label(ctx, "车机常驻快捷位", 13, theme.textPrimary, 600),
             new LayoutParams(0, -2, 1f));
-        dockHead.addView(theme.label(ctx, "点中间互换左右卡", 11, theme.textSecondary, false));
+        dockHead.addView(theme.label(ctx, "点击更换 · 中间互换", 11, theme.textSecondary, 400));
         dockSlotsCard.addView(dockHead);
 
         LinearLayout slotsRow = new LinearLayout(ctx);
         slotsRow.setOrientation(HORIZONTAL);
         slotsRow.setGravity(Gravity.CENTER_VERTICAL);
-        slotsRow.setPadding(0, UiTheme.dp(ctx, 8), 0, 0);
+        slotsRow.setPadding(0, UiTheme.dp(ctx, 10), 0, 0);
 
         slot0Icon = new ImageView(ctx);
-        slot0Title = theme.label(ctx, "未配置", 13, theme.textPrimary, true);
-        LinearLayout slot0Box = buildDockSlotBox("左屏主卡", theme.heroBg, theme.primary, slot0Icon, slot0Title);
+        slot0Title = theme.label(ctx, "未设置", 13, theme.textPrimary, 600);
+        slot0Box = buildDockSlotBox("主画面常用", theme.primaryContainer, theme.primary, slot0Icon, slot0Title);
+        slot0Box.setOnClickListener(v -> showDockSlotPickerSheet(0));
         slotsRow.addView(slot0Box, new LayoutParams(0, -2, 1f));
 
         swapBtn = new ImageView(ctx);
         swapBtn.setImageDrawable(CarBridgeIcons.create(ctx, CarBridgeIcons.Kind.SWAP, 18, theme.primary));
         swapBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        swapBtn.setBackground(theme.rippleBg(ctx, theme.elevated, Color.TRANSPARENT, 0, 99));
+        swapBtn.setBackground(theme.rippleBg(ctx, theme.surfaceLow, Color.TRANSPARENT, 0, 99));
         int sp = UiTheme.dp(ctx, 8);
         swapBtn.setPadding(sp, sp, sp, sp);
         swapBtn.setOnClickListener(v -> swapTopTwoSlots());
@@ -201,8 +251,9 @@ public final class AppsTabView extends LinearLayout {
         slotsRow.addView(swapBtn, swpLp);
 
         slot1Icon = new ImageView(ctx);
-        slot1Title = theme.label(ctx, "未配置", 13, theme.textPrimary, true);
-        LinearLayout slot1Box = buildDockSlotBox("右屏副卡", theme.successBg, theme.success, slot1Icon, slot1Title);
+        slot1Title = theme.label(ctx, "未设置", 13, theme.textPrimary, 600);
+        slot1Box = buildDockSlotBox("音乐快捷位", theme.successBg, theme.success, slot1Icon, slot1Title);
+        slot1Box.setOnClickListener(v -> showDockSlotPickerSheet(1));
         slotsRow.addView(slot1Box, new LayoutParams(0, -2, 1f));
 
         dockSlotsCard.addView(slotsRow);
@@ -226,12 +277,50 @@ public final class AppsTabView extends LinearLayout {
         loadAppsAsync();
     }
 
+    private void updateFilterChipStyles() {
+        for (int i = 0; i < filterChips.length; i++) {
+            boolean on = (i == activeFilter);
+            filterChips[i].setBackground(theme.rippleBg(
+                ctx,
+                on ? theme.secondaryContainer : theme.surfaceLow,
+                Color.TRANSPARENT,
+                0, 99));
+            filterChips[i].setTextColor(on ? theme.onSecondaryContainer : theme.textSecondary);
+        }
+    }
+
+    private void showDockSlotPickerSheet(int targetRank) {
+        List<String> whitelist = CarDisplayController.loadWhitelistPackages(ctx);
+        List<LoadedApp> candidates = new ArrayList<>();
+        for (String pkg : whitelist) {
+            LoadedApp la = appByPkg.get(pkg);
+            if (la != null) candidates.add(la);
+        }
+        if (candidates.isEmpty()) {
+            Toast.makeText(ctx, "请先勾选至少 1 个车载应用", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            labels[i] = candidates.get(i).entry.label;
+        }
+        int selected = targetRank < candidates.size() ? targetRank : 0;
+        BottomSheetDialogHelper.showSingleChoice(
+            ctx,
+            theme,
+            targetRank == 0 ? "更换左屏主卡快捷应用" : "更换右屏副卡快捷应用",
+            "从已加入车机白名单的应用中选择（将固定在左侧 Dock 槽位 " + (targetRank + 1) + "）",
+            labels,
+            selected,
+            which -> assignAppToSlot(candidates.get(which).entry.packageName, targetRank));
+    }
+
     private LinearLayout buildDockSlotBox(
             String roleLabel, int badgeBg, int badgeFg, ImageView iconOut, TextView titleOut) {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setBackground(theme.roundedBg(ctx, theme.elevated, Color.TRANSPARENT, 0, 14));
+        box.setBackground(theme.rippleBg(ctx, theme.surfaceLow, Color.TRANSPARENT, 0, 14));
         box.setPadding(UiTheme.dp(ctx, 10), UiTheme.dp(ctx, 8), UiTheme.dp(ctx, 10), UiTheme.dp(ctx, 8));
 
         LayoutParams iconLp = new LayoutParams(UiTheme.dp(ctx, 30), UiTheme.dp(ctx, 30));
@@ -351,17 +440,27 @@ public final class AppsTabView extends LinearLayout {
         List<LoadedApp> selectedRows = new ArrayList<>();
         List<LoadedApp> unselectedRows = new ArrayList<>();
         for (LoadedApp app : allApps) {
-            boolean matches = queryText.isEmpty()
+            boolean matchesQuery = queryText.isEmpty()
                 || app.entry.label.toLowerCase(Locale.ROOT).contains(queryText)
                 || app.entry.packageName.toLowerCase(Locale.ROOT).contains(queryText);
-            if (!matches) continue;
-            if (rankMap.containsKey(app.entry.packageName)) {
+            if (!matchesQuery) continue;
+            boolean isSelected = rankMap.containsKey(app.entry.packageName);
+            if (activeFilter == FILTER_SELECTED && !isSelected) continue;
+            if (activeFilter == FILTER_NAV
+                    && CarDisplayLayout.classifyAppSlot(app.entry.packageName) != CarDisplayLayout.SLOT_PRIMARY) {
+                continue;
+            }
+            if (activeFilter == FILTER_AUDIO
+                    && CarDisplayLayout.classifyAppSlot(app.entry.packageName) != CarDisplayLayout.SLOT_SECONDARY) {
+                continue;
+            }
+            if (isSelected) {
                 selectedRows.add(app);
             } else {
                 unselectedRows.add(app);
             }
         }
-        summaryText.setText("已选 " + installedSelected.size() + " 个 · 前 2 项固定在左侧 Dock");
+        summaryText.setText("已添加 " + installedSelected.size() + " 个应用 · 前 2 个常驻左侧栏");
 
         Collections.sort(selectedRows, (a, b) -> Integer.compare(
             rankMap.getOrDefault(a.entry.packageName, 999),
@@ -468,12 +567,15 @@ public final class AppsTabView extends LinearLayout {
             LinearLayout card = new LinearLayout(ctx);
             card.setOrientation(HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setBackground(theme.roundedBg(ctx, theme.card, theme.border, 1, 16));
-            card.setMinimumHeight(UiTheme.dp(ctx, 58));
-            card.setPadding(UiTheme.dp(ctx, 12), UiTheme.dp(ctx, 8), UiTheme.dp(ctx, 12), UiTheme.dp(ctx, 8));
+            card.setBackground(theme.rippleBg(ctx, theme.card, Color.TRANSPARENT, 0, 18));
+            if (!theme.dark) {
+                card.setElevation(UiTheme.dp(ctx, 1));
+            }
+            card.setMinimumHeight(UiTheme.dp(ctx, 60));
+            card.setPadding(UiTheme.dp(ctx, 14), UiTheme.dp(ctx, 10), UiTheme.dp(ctx, 14), UiTheme.dp(ctx, 10));
 
             ImageView iconView = new ImageView(ctx);
-            LayoutParams iconLp = new LayoutParams(UiTheme.dp(ctx, 36), UiTheme.dp(ctx, 36));
+            LayoutParams iconLp = new LayoutParams(UiTheme.dp(ctx, 38), UiTheme.dp(ctx, 38));
             iconLp.rightMargin = UiTheme.dp(ctx, 12);
             card.addView(iconView, iconLp);
 
@@ -482,7 +584,7 @@ public final class AppsTabView extends LinearLayout {
             LinearLayout titleRow = new LinearLayout(ctx);
             titleRow.setOrientation(HORIZONTAL);
             titleRow.setGravity(Gravity.CENTER_VERTICAL);
-            TextView labelTv = theme.label(ctx, "", 15, theme.textPrimary, true);
+            TextView labelTv = theme.label(ctx, "", 15, theme.textPrimary, 600);
             labelTv.setSingleLine(true);
             titleRow.addView(labelTv);
             TextView slotBadge = theme.badge(ctx, "", theme.heroBg, theme.primary);
@@ -492,28 +594,18 @@ public final class AppsTabView extends LinearLayout {
             titleRow.addView(slotBadge, sbLp);
             info.addView(titleRow);
 
-            TextView pkgTv = theme.label(ctx, "", 11, theme.textSecondary, false);
+            TextView pkgTv = theme.label(ctx, "", 11, theme.textSecondary, 400);
             pkgTv.setSingleLine(true);
             info.addView(pkgTv);
             card.addView(info, new LayoutParams(0, -2, 1f));
 
-            TextView leftBtn = theme.badge(ctx, "置左", theme.elevated, theme.primary);
-            leftBtn.setTextSize(11);
-            LayoutParams lLp = new LayoutParams(-2, -2);
-            lLp.rightMargin = UiTheme.dp(ctx, 6);
-            card.addView(leftBtn, lLp);
-
-            TextView rightBtn = theme.badge(ctx, "置右", theme.elevated, theme.success);
-            rightBtn.setTextSize(11);
-            LayoutParams rLp = new LayoutParams(-2, -2);
-            rLp.rightMargin = UiTheme.dp(ctx, 8);
-            card.addView(rightBtn, rLp);
-
             Switch sw = theme.createStyledSwitch(ctx, false);
-            card.addView(sw);
+            LayoutParams swLp = new LayoutParams(-2, -2);
+            swLp.leftMargin = UiTheme.dp(ctx, 8);
+            card.addView(sw, swLp);
             wrap.addView(card, new LayoutParams(-1, -2));
 
-            return new AppHolder(wrap, card, iconView, labelTv, slotBadge, pkgTv, leftBtn, rightBtn, sw);
+            return new AppHolder(wrap, card, iconView, labelTv, slotBadge, pkgTv, sw);
         }
 
         private void bindAppHolder(AppHolder h, ListRow row) {
@@ -539,15 +631,34 @@ public final class AppsTabView extends LinearLayout {
             if (row.showPkg) {
                 h.pkgTv.setText(app.entry.packageName);
                 h.pkgTv.setVisibility(VISIBLE);
+            } else if (selected) {
+                h.pkgTv.setText("点这里可设为快捷位");
+                h.pkgTv.setVisibility(VISIBLE);
             } else {
                 h.pkgTv.setVisibility(GONE);
             }
 
-            h.leftBtn.setVisibility(selected && row.slotRank != 0 ? VISIBLE : GONE);
-            h.leftBtn.setOnClickListener(v -> assignAppToSlot(app.entry.packageName, 0));
-
-            h.rightBtn.setVisibility(selected && row.slotRank != 1 ? VISIBLE : GONE);
-            h.rightBtn.setOnClickListener(v -> assignAppToSlot(app.entry.packageName, 1));
+            h.card.setOnClickListener(v -> {
+                if (selected) {
+                    BottomSheetDialogHelper.showActionList(
+                        ctx,
+                        theme,
+                        app.entry.label,
+                        app.entry.packageName,
+                        new String[] {
+                            "设为左屏主卡（Dock 槽位 1）",
+                            "设为右屏副卡（Dock 槽位 2）",
+                            "查看包名"
+                        },
+                        new Runnable[] {
+                            () -> assignAppToSlot(app.entry.packageName, 0),
+                            () -> assignAppToSlot(app.entry.packageName, 1),
+                            () -> Toast.makeText(ctx, app.entry.label + "\n" + app.entry.packageName, Toast.LENGTH_LONG).show()
+                        });
+                } else {
+                    h.sw.toggle();
+                }
+            });
 
             h.card.setOnLongClickListener(v -> {
                 Toast.makeText(ctx, app.entry.label + "\n" + app.entry.packageName, Toast.LENGTH_SHORT).show();
@@ -576,20 +687,16 @@ public final class AppsTabView extends LinearLayout {
         final TextView labelTv;
         final TextView slotBadge;
         final TextView pkgTv;
-        final TextView leftBtn;
-        final TextView rightBtn;
         final Switch sw;
 
         AppHolder(LinearLayout root, LinearLayout card, ImageView iconView, TextView labelTv,
-                  TextView slotBadge, TextView pkgTv, TextView leftBtn, TextView rightBtn, Switch sw) {
+                  TextView slotBadge, TextView pkgTv, Switch sw) {
             this.root = root;
             this.card = card;
             this.iconView = iconView;
             this.labelTv = labelTv;
             this.slotBadge = slotBadge;
             this.pkgTv = pkgTv;
-            this.leftBtn = leftBtn;
-            this.rightBtn = rightBtn;
             this.sw = sw;
         }
     }

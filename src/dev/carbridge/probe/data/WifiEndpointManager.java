@@ -19,16 +19,19 @@ import android.net.wifi.WifiNetworkSpecifier;
 import android.os.Build;
 import dev.carbridge.probe.domain.CarPlayHidDecoder;
 import dev.carbridge.probe.domain.HapPairingStore;
+import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.InfoDescriptorParser;
 import dev.carbridge.probe.domain.MdnsCarPlayResponder;
 import dev.carbridge.probe.domain.PairingProbe;
 import dev.carbridge.probe.domain.ProbeSession;
 import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.RtspSession;
+import dev.carbridge.probe.domain.TargetHostSelector;
 import dev.carbridge.probe.domain.VideoFrameSource;
 import dev.carbridge.probe.domain.WlanIap2Server;
 import java.io.IOException;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
@@ -44,6 +47,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -359,7 +364,27 @@ public final class WifiEndpointManager {
             String bmwWifiPass,
             BooleanSupplier canceled,
             ProbeSession.Log log) {
+        return probeRtsp(context, hostOverride, port, controllerDeviceIdOverride,
+            bmwWifiSsid, bmwWifiPass, null, null, canceled, log);
+    }
+
+    public static String probeRtsp(
+            Context context,
+            String hostOverride,
+            int port,
+            String controllerDeviceIdOverride,
+            String bmwWifiSsid,
+            String bmwWifiPass,
+            String peerBtAddress,
+            HeadunitProfileRegistry.HeadunitProfile headunitProfile,
+            BooleanSupplier canceled,
+            ProbeSession.Log log) {
         if (canceled.getAsBoolean()) return "CANCELED";
+
+        final HeadunitProfileRegistry.HeadunitProfile activeProfile = headunitProfile != null
+            ? headunitProfile
+            : HeadunitProfileRegistry.bmwBaselineProfile();
+        log.event("HEADUNIT_WIFI_STRATEGY", activeProfile.strategySummary());
 
         final String normalizedOverride = RtspRunState.normalizeControllerDeviceId(controllerDeviceIdOverride);
         final String controllerDeviceId = normalizedOverride != null ? normalizedOverride : RtspRunState.DEFAULT_CONTROLLER_DEVICE_ID;
@@ -387,7 +412,11 @@ public final class WifiEndpointManager {
                     Network existingWifi = findWifiNetwork(cm);
                     String[] existingAddrs = inspectNetworkAddresses(cm, existingWifi);
                     boolean onBmwSubnet = existingAddrs[0] != null && existingAddrs[0].startsWith(BMW_DEFAULT_SUBNET_PREFIX);
-                    if (onBmwSubnet) {
+                    String currentSsid = findSsid(context);
+                    boolean alreadyOnSavedCarSsid = bmwWifiSsid != null && !bmwWifiSsid.trim().isEmpty()
+                        && existingWifi != null && currentSsid != null
+                        && currentSsid.equalsIgnoreCase(bmwWifiSsid.trim());
+                    if (onBmwSubnet || alreadyOnSavedCarSsid) {
                         wifiNetwork = existingWifi;
                     } else if (bmwWifiSsid != null && !bmwWifiSsid.trim().isEmpty()) {
                         RequestedNetwork localReq = requestBmwLocalWifi(cm, bmwWifiSsid.trim(), bmwWifiPass, canceled, log);
@@ -453,7 +482,8 @@ public final class WifiEndpointManager {
                 + " local_ip=" + state.localIp + " gateway=" + state.gatewayIp + " local_only=" + usedLocalOnlyWifi);
             String attemptLocalIp = loopbackOverride ? "127.0.0.1" : state.localIp;
 
-            String pairingSlot = loopbackOverride ? "loopback" : "default";
+            String pairingSlot = HeadunitProfileRegistry.resolveHapPairingSlot(loopbackOverride, peerBtAddress, activeProfile.id);
+            log.event("WIFI_PAIR_SLOT", "slot=" + pairingSlot + " profile=" + activeProfile.id);
             HapPairingStore pairingStore = new FileHapPairingStore(context, pairingSlot);
             HapPairingStore.Credential existingCred = pairingStore.load();
             String clientPairingId = (existingCred != null && existingCred.clientPairingId != null && !existingCred.clientPairingId.isEmpty())
@@ -491,8 +521,22 @@ public final class WifiEndpointManager {
             final MdnsCarPlayResponder activeMdns = mdns;
             final Runnable onSessionSetupSuccess = (activeMdns != null && !nsdStarted) ? activeMdns::announceNow : null;
 
+            DiscoveredAirplayEndpoint discoveredAirplay = null;
+            if (!loopbackOverride && (hostOverride == null || hostOverride.trim().isEmpty())
+                    && activeProfile.preferMdnsAirplay && !canceled.getAsBoolean()) {
+                discoveredAirplay = discoverAirplayEndpoint(context, activeProfile.supportsIpv6, 1800L, canceled, log);
+            }
+
             List<String> candidates = resolveTargetCandidates(state, hostOverride);
-            log.event("WIFI_TARGET_CANDIDATES", "候选车机地址列表: " + candidates);
+            if (port <= 0) port = DEFAULT_RTSP_PORT;
+            List<TargetHostSelector.EndpointCandidate> endpointCandidates = TargetHostSelector.buildEndpointCandidates(
+                hostOverride,
+                port,
+                candidates,
+                discoveredAirplay != null ? discoveredAirplay.host : null,
+                discoveredAirplay != null ? discoveredAirplay.port : 0,
+                activeProfile);
+            log.event("WIFI_TARGET_CANDIDATES", "候选车机端点列表: " + endpointCandidates);
             TelephonyCapabilityProbe.logOnce(context, log);
             CarDisplayController.probePstnCallAudioNow(log);
             final Context appCtx = context.getApplicationContext();
@@ -512,13 +556,15 @@ public final class WifiEndpointManager {
                 CarPlayAccessibilityService.setForceLandscape(true, log);
             }
 
-            if (port <= 0) port = DEFAULT_RTSP_PORT;
-
             String lastError = "RTSP_CONNECT_FAILED";
-            for (int i = 0; i < candidates.size(); i++) {
+            for (int i = 0; i < endpointCandidates.size(); i++) {
                 if (canceled.getAsBoolean()) return "CANCELED";
-                String targetHost = candidates.get(i);
-                log.event("RTSP_TCP_CONNECT_BEGIN", "target=" + targetHost + ":" + port + " timeout=" + DEFAULT_TIMEOUT_MS + "ms (候选 " + (i + 1) + "/" + candidates.size() + ")");
+                TargetHostSelector.EndpointCandidate ep = endpointCandidates.get(i);
+                String targetHost = ep.host;
+                int targetPort = ep.port;
+                log.event("RTSP_TCP_CONNECT_BEGIN", "target=" + targetHost + ":" + targetPort
+                    + " source=" + ep.source + " timeout=" + DEFAULT_TIMEOUT_MS
+                    + "ms (候选 " + (i + 1) + "/" + endpointCandidates.size() + ")");
                 if (i == 0 && nsdStarted && !canceled.getAsBoolean()) {
                     try {
                         boolean nsdDone = nsdReady.await(950L, TimeUnit.MILLISECONDS);
@@ -548,64 +594,83 @@ public final class WifiEndpointManager {
 
                 if (canceled.getAsBoolean()) return "CANCELED";
 
-                try {
-                    log.event("WIFI_PAIR_STORE_INIT", existingCred != null
-                        ? ("检测到持久化 HAP 配对凭据: " + existingCred.safeSummary())
-                        : "本地尚无持久化 HAP 配对凭据，Attempt 1 将执行完整 Pair-Setup (M1-M6) -> Pair-Verify");
+                int maxHostAttempts = (i == 0 && !loopbackOverride) ? 2 : 1;
+                for (int hostTry = 0; hostTry < maxHostAttempts; hostTry++) {
+                    if (canceled.getAsBoolean()) return "CANCELED";
+                    try {
+                        log.event("WIFI_PAIR_STORE_INIT", existingCred != null
+                            ? ("检测到持久化 HAP 配对凭据: " + existingCred.safeSummary())
+                            : "本地尚无持久化 HAP 配对凭据，Attempt 1 将执行完整 Pair-Setup (M1-M6) -> Pair-Verify");
 
-                    // Attempt 1 (Plan B): Full persistent HAP Pair-Setup M1-M6 (if unpaired) + Pair-Verify M1-M4 -> Single-display baseline SETUP (no viewAreas, event-driven SETUP /1)
-                    String attemptResult = runSingleRtspAttempt(
-                        wifiNetwork, processBound, targetHost, port, attemptLocalIp, controllerDeviceId, canceled, log,
-                        true, false, true, false, true, true, true, onSessionSetupSuccess, pairingStore,
-                        initDisplayW, initDisplayH);
-                    if (("RTSP_PAIR_AUTH_FAILED".equals(attemptResult) || "RTSP_HAP_HANDSHAKE_FAILED".equals(attemptResult))
-                            && !canceled.getAsBoolean()) {
-                        log.event("RTSP_FALLBACK_STRATEGY",
-                            "首轮 Pair-Verify HAP 加密尝试未通过 (" + attemptResult
-                            + ")；等待 300ms 后复用已保存凭据执行纯 /pair-verify 明文控件对照探测 (allowHapEncryption=false, skipPairSetup=true, useCarPlaySessionSetup=true, forceBaselineSingleDisplay=true)");
-                        try {
-                            Thread.sleep(300L);
-                        } catch (InterruptedException ignored) {}
-                        if (!canceled.getAsBoolean()) {
+                        // Attempt 1 (Plan B): Full persistent HAP Pair-Setup M1-M6 (if unpaired) + Pair-Verify M1-M4 -> Single-display baseline SETUP (no viewAreas, event-driven SETUP /1)
+                        String attemptResult = runSingleRtspAttempt(
+                            wifiNetwork, processBound, targetHost, targetPort, attemptLocalIp, controllerDeviceId, canceled, log,
+                            true, false, true, false, true, true, true, onSessionSetupSuccess, pairingStore,
+                            initDisplayW, initDisplayH);
+                        if (("RTSP_PAIR_AUTH_FAILED".equals(attemptResult) || "RTSP_HAP_HANDSHAKE_FAILED".equals(attemptResult))
+                                && !canceled.getAsBoolean()) {
+                            log.event("RTSP_FALLBACK_STRATEGY",
+                                "首轮 Pair-Verify HAP 加密尝试未通过 (" + attemptResult
+                                + ")；等待 300ms 后复用已保存凭据执行纯 /pair-verify 明文控件对照探测 (allowHapEncryption=false, skipPairSetup=true, useCarPlaySessionSetup=true, forceBaselineSingleDisplay=true)");
                             try {
-                                attemptResult = runSingleRtspAttempt(
-                                    wifiNetwork, processBound, targetHost, port, attemptLocalIp, controllerDeviceId, canceled, log,
-                                    true, false, false, true, true, true, true, onSessionSetupSuccess, pairingStore,
-                                    initDisplayW, initDisplayH);
-                            } catch (IOException fbEx) {
-                                log.event("RTSP_FALLBACK_TCP_FAILED", "二轮 Pair-Verify 明文重连异常 target=" + targetHost + ":" + port
-                                    + " exception=" + fbEx.getClass().getSimpleName());
+                                Thread.sleep(300L);
+                            } catch (InterruptedException ignored) {}
+                            if (!canceled.getAsBoolean()) {
+                                try {
+                                    attemptResult = runSingleRtspAttempt(
+                                        wifiNetwork, processBound, targetHost, targetPort, attemptLocalIp, controllerDeviceId, canceled, log,
+                                        true, false, false, true, true, true, true, onSessionSetupSuccess, pairingStore,
+                                        initDisplayW, initDisplayH);
+                                } catch (IOException fbEx) {
+                                    log.event("RTSP_FALLBACK_TCP_FAILED", "二轮 Pair-Verify 明文重连异常 target=" + targetHost + ":" + targetPort
+                                        + " exception=" + fbEx.getClass().getSimpleName());
+                                }
                             }
                         }
-                    }
-                    if ("RTSP_CONTROL_CLOSED".equals(attemptResult) && !canceled.getAsBoolean()) {
-                        log.event("RTSP_FALLBACK_STRATEGY",
-                            "首轮单屏基线事件驱动会话控制连接关闭 (RTSP_CONTROL_CLOSED)；等待 300ms 后保持 WLAN iAP2/mDNS 在线，切换前置 Stream SETUP 单屏基线参数重试 (preRecordStreamSetup=true, forceBaselineSingleDisplay=true, skipPairSetup=true)");
-                        try {
-                            Thread.sleep(300L);
-                        } catch (InterruptedException ignored) {}
-                        if (!canceled.getAsBoolean()) {
+                        if ("RTSP_CONTROL_CLOSED".equals(attemptResult) && !canceled.getAsBoolean()) {
+                            log.event("RTSP_FALLBACK_STRATEGY",
+                                "首轮单屏基线事件驱动会话控制连接关闭 (RTSP_CONTROL_CLOSED)；等待 300ms 后保持 WLAN iAP2/mDNS 在线，切换前置 Stream SETUP 单屏基线参数重试 (preRecordStreamSetup=true, forceBaselineSingleDisplay=true, skipPairSetup=true)");
                             try {
-                                boolean fallbackHap = existingCred != null || (pairingStore != null && pairingStore.load() != null);
-                                attemptResult = runSingleRtspAttempt(
-                                    wifiNetwork, processBound, targetHost, port, attemptLocalIp, controllerDeviceId, canceled, log,
-                                    false, true, fallbackHap, true, true, true, false, onSessionSetupSuccess, pairingStore,
-                                    initDisplayW, initDisplayH);
-                            } catch (IOException fbEx) {
-                                log.event("RTSP_FALLBACK_TCP_FAILED", "基线单屏回退重连异常 target=" + targetHost + ":" + port
-                                    + " exception=" + fbEx.getClass().getSimpleName());
+                                Thread.sleep(300L);
+                            } catch (InterruptedException ignored) {}
+                            if (!canceled.getAsBoolean()) {
+                                try {
+                                    boolean fallbackHap = existingCred != null || (pairingStore != null && pairingStore.load() != null);
+                                    attemptResult = runSingleRtspAttempt(
+                                        wifiNetwork, processBound, targetHost, targetPort, attemptLocalIp, controllerDeviceId, canceled, log,
+                                        false, true, fallbackHap, true, true, true, false, onSessionSetupSuccess, pairingStore,
+                                        initDisplayW, initDisplayH);
+                                } catch (IOException fbEx) {
+                                    log.event("RTSP_FALLBACK_TCP_FAILED", "基线单屏回退重连异常 target=" + targetHost + ":" + targetPort
+                                        + " exception=" + fbEx.getClass().getSimpleName());
+                                }
                             }
                         }
-                    }
-                    return attemptResult;
-                } catch (IOException e) {
-                    lastError = "RTSP_CONNECT_FAILED";
-                    log.event("RTSP_TCP_FAILED", "target=" + targetHost + ":" + port + " exception=" + e.getClass().getSimpleName());
-                    if (!loopbackOverride && !canceled.getAsBoolean()) {
-                        scanGatewayPorts(targetHost, canceled, log);
-                    }
-                    if (i + 1 < candidates.size() && !canceled.getAsBoolean()) {
-                        log.event("RTSP_TARGET_RETRY", "尝试下一候选地址: " + candidates.get(i + 1));
+                        return attemptResult;
+                    } catch (IOException e) {
+                        lastError = "RTSP_CONNECT_FAILED";
+                        log.event("RTSP_TCP_FAILED", "target=" + targetHost + ":" + targetPort + " exception=" + e.getClass().getSimpleName());
+                        if (e instanceof java.net.SocketTimeoutException
+                                && hostTry + 1 < maxHostAttempts
+                                && !canceled.getAsBoolean()) {
+                            log.event("RTSP_GATEWAY_TIMEOUT_RETRY",
+                                "真实车机网关首包 RTSP 响应超时，等待 500ms 后原地重连 " + targetHost + ":" + targetPort
+                                    + " (尝试 " + (hostTry + 2) + "/" + maxHostAttempts + ")");
+                            try {
+                                Thread.sleep(500L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                return "CANCELED";
+                            }
+                            continue;
+                        }
+                        if (!loopbackOverride && !canceled.getAsBoolean() && i == 0) {
+                            scanGatewayPorts(targetHost, canceled, log);
+                        }
+                        if (i + 1 < endpointCandidates.size() && !canceled.getAsBoolean()) {
+                            log.event("RTSP_TARGET_RETRY", "尝试下一候选端点: " + endpointCandidates.get(i + 1));
+                        }
+                        break;
                     }
                 }
             }
@@ -925,7 +990,152 @@ public final class WifiEndpointManager {
         }
     }
 
-    private static Socket createBoundRtspSocket(Network wifiNetwork, boolean allowNetworkBindSocket, String fallbackLocalIp, ProbeSession.Log log) {
+    private static final class DiscoveredAirplayEndpoint {
+        final String host;
+        final int port;
+        final String serviceName;
+        DiscoveredAirplayEndpoint(String host, int port, String serviceName) {
+            this.host = host;
+            this.port = port;
+            this.serviceName = serviceName;
+        }
+    }
+
+    /**
+     * Bounded active {@code _airplay._tcp.} mDNS/NSD discovery used by non-BMW multi-brand
+     * headunits (Audi MIB3, VW/Porsche, Mercedes MBUX, BMW ID9, GM, Honda, aftermarket boxes)
+     * that announce dynamic AirPlay RTSP ports or IPv6 endpoints.
+     */
+    @SuppressWarnings("deprecation")
+    private static DiscoveredAirplayEndpoint discoverAirplayEndpoint(
+            Context context,
+            boolean allowIpv6,
+            long timeoutMs,
+            BooleanSupplier canceled,
+            ProbeSession.Log log) {
+        NsdManager nsd = null;
+        NsdManager.DiscoveryListener discoveryListener = null;
+        final AtomicBoolean discoveryActive = new AtomicBoolean(false);
+        try {
+            nsd = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
+            if (nsd == null) return null;
+            final NsdManager nsdRef = nsd;
+            final CountDownLatch foundLatch = new CountDownLatch(1);
+            final AtomicReference<DiscoveredAirplayEndpoint> resultRef = new AtomicReference<>();
+            final AtomicBoolean resolving = new AtomicBoolean(false);
+
+            discoveryListener = new NsdManager.DiscoveryListener() {
+                @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                    discoveryActive.set(false);
+                    foundLatch.countDown();
+                }
+                @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+                    discoveryActive.set(false);
+                }
+                @Override public void onDiscoveryStarted(String serviceType) {
+                    discoveryActive.set(true);
+                }
+                @Override public void onDiscoveryStopped(String serviceType) {
+                    discoveryActive.set(false);
+                }
+                @Override public void onServiceLost(NsdServiceInfo serviceInfo) {}
+                @Override public void onServiceFound(NsdServiceInfo serviceInfo) {
+                    if (serviceInfo == null || resultRef.get() != null
+                            || (canceled != null && canceled.getAsBoolean())) {
+                        return;
+                    }
+                    if (!resolving.compareAndSet(false, true)) return;
+                    try {
+                        nsdRef.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+                            @Override public void onResolveFailed(NsdServiceInfo si, int err) {
+                                resolving.set(false);
+                            }
+                            @Override public void onServiceResolved(NsdServiceInfo si) {
+                                try {
+                                    if (si != null && si.getPort() > 0) {
+                                        String resolvedHost = pickResolvedHost(si, allowIpv6);
+                                        if (resolvedHost != null && !resolvedHost.isEmpty()) {
+                                            resultRef.compareAndSet(null,
+                                                new DiscoveredAirplayEndpoint(resolvedHost, si.getPort(), si.getServiceName()));
+                                            foundLatch.countDown();
+                                            return;
+                                        }
+                                    }
+                                } catch (Throwable ignored) {}
+                                resolving.set(false);
+                            }
+                        });
+                    } catch (Throwable t) {
+                        resolving.set(false);
+                    }
+                }
+            };
+
+            long t0 = System.currentTimeMillis();
+            nsd.discoverServices("_airplay._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            long deadline = t0 + Math.max(300L, timeoutMs);
+            while (foundLatch.getCount() > 0L
+                    && (canceled == null || !canceled.getAsBoolean())
+                    && System.currentTimeMillis() < deadline) {
+                try {
+                    foundLatch.await(150L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            DiscoveredAirplayEndpoint ep = resultRef.get();
+            long elapsed = System.currentTimeMillis() - t0;
+            if (ep != null) {
+                log.event("MDNS_AIRPLAY_DISCOVERED",
+                    "host=" + ep.host + " port=" + ep.port
+                        + " service=" + (ep.serviceName != null ? ep.serviceName : "airplay")
+                        + " elapsed_ms=" + elapsed);
+            } else {
+                log.event("MDNS_AIRPLAY_DISCOVERY_EMPTY", "elapsed_ms=" + elapsed + "；将按车型默认端口候选回退探测");
+            }
+            return ep;
+        } catch (Throwable t) {
+            log.event("MDNS_AIRPLAY_DISCOVERY_WARN", "exception=" + t.getClass().getSimpleName());
+            return null;
+        } finally {
+            if (nsd != null && discoveryListener != null && discoveryActive.get()) {
+                try { nsd.stopServiceDiscovery(discoveryListener); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static String pickResolvedHost(NsdServiceInfo si, boolean allowIpv6) {
+        String ipv6Candidate = null;
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                List<InetAddress> addrs = si.getHostAddresses();
+                if (addrs != null) {
+                    for (InetAddress a : addrs) {
+                        if (a == null || a.isLoopbackAddress()) continue;
+                        if (a instanceof Inet4Address) {
+                            return a.getHostAddress();
+                        }
+                        if (allowIpv6 && a instanceof Inet6Address && ipv6Candidate == null) {
+                            ipv6Candidate = a.getHostAddress();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            InetAddress h = si.getHost();
+            if (h != null && !h.isLoopbackAddress()) {
+                if (h instanceof Inet4Address) return h.getHostAddress();
+                if (allowIpv6 && h instanceof Inet6Address && ipv6Candidate == null) {
+                    ipv6Candidate = h.getHostAddress();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return ipv6Candidate;
+    }
+
+    private static Socket createBoundRtspSocket(Network wifiNetwork, boolean allowNetworkBindSocket, String targetHost, String fallbackLocalIp, ProbeSession.Log log) {
         Socket socket = new Socket();
         boolean boundByNet = false;
         if (wifiNetwork != null && allowNetworkBindSocket) {
@@ -936,7 +1146,8 @@ public final class WifiEndpointManager {
                 log.event("WIFI_SOCKET_BIND_WARN", "exception=" + bindErr.getClass().getSimpleName());
             }
         }
-        if (!boundByNet) {
+        boolean targetIsIpv6 = targetHost != null && targetHost.indexOf(':') >= 0;
+        if (!boundByNet && !targetIsIpv6) {
             InetAddress bindAddr = RtspRunState.parseNonLoopbackIpv4(fallbackLocalIp);
             if (bindAddr != null) {
                 try {
@@ -972,7 +1183,7 @@ public final class WifiEndpointManager {
             HapPairingStore pairingStore,
             int initDisplayW,
             int initDisplayH) throws IOException {
-        try (Socket socket = createBoundRtspSocket(wifiNetwork, allowNetworkBindSocket, fallbackLocalIp, log)) {
+        try (Socket socket = createBoundRtspSocket(wifiNetwork, allowNetworkBindSocket, targetHost, fallbackLocalIp, log)) {
             socket.connect(new InetSocketAddress(targetHost, port), DEFAULT_TIMEOUT_MS);
             socket.setSoTimeout(DEFAULT_TIMEOUT_MS);
             try { socket.setTcpNoDelay(true); } catch (Exception ignored) {}
@@ -1031,7 +1242,20 @@ public final class WifiEndpointManager {
                 }
             });
             dev.carbridge.probe.domain.StreamSetupProbe.setNavAudioSourceFactory(
-                MediaCodecAudioSource::createNavAudioSource);
+                new dev.carbridge.probe.domain.AudioFrameSource.Factory() {
+                    @Override
+                    public dev.carbridge.probe.domain.AudioFrameSource create(
+                            dev.carbridge.probe.domain.ProbeSession.Log l) {
+                        return MediaCodecAudioSource.createNavAudioSource(l);
+                    }
+
+                    @Override
+                    public dev.carbridge.probe.domain.AudioFrameSource create(
+                            dev.carbridge.probe.domain.ProbeSession.Log l,
+                            long audioFormatMask) {
+                        return MediaCodecAudioSource.createNavAudioSource(l, audioFormatMask);
+                    }
+                });
             try {
                 return RtspSession.run(socket.getInputStream(), socket.getOutputStream(), targetHost, port,
                     actualLocalIp, canceled, log, frameSource, allowRecordRetry, preRecordStreamSetup,

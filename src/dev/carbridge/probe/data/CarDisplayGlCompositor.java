@@ -14,6 +14,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
@@ -44,6 +45,7 @@ import dev.carbridge.probe.domain.ClusterMapLayout;
 import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.Iap2RouteGuidanceHelper;
 import dev.carbridge.probe.domain.ProbeSession;
+import dev.carbridge.probe.ui.CarUiTokens;
 
 /**
  * EGL14/GLES20 Apple CarPlay single-VirtualDisplay split compositor combining the hardware
@@ -87,14 +89,20 @@ public final class CarDisplayGlCompositor {
             activeVideo);
     }
 
+    private static final Typeface TF_BOLD = Typeface.create(Typeface.SANS_SERIF, 700, false);
+    private static final Typeface TF_SEMIBOLD = Typeface.create(Typeface.SANS_SERIF, 600, false);
+    private static final long FOCUS_ANIM_DURATION_NS = 90_000_000L;
+
     private static final String VERTEX_SHADER =
         "attribute vec2 aPosition;\n"
         + "attribute vec2 aTexCoord;\n"
         + "uniform mat4 uTexMatrix;\n"
         + "uniform float uZoom;\n"
         + "varying vec2 vTexCoord;\n"
+        + "varying vec2 vLocalUv;\n"
         + "void main() {\n"
         + "  gl_Position = vec4(aPosition, 0.0, 1.0);\n"
+        + "  vLocalUv = aTexCoord;\n"
         + "  vec2 zoomedUv = (aTexCoord - 0.5) / max(1.0, uZoom) + 0.5;\n"
         + "  vTexCoord = (uTexMatrix * vec4(zoomedUv, 0.0, 1.0)).xy;\n"
         + "}\n";
@@ -103,9 +111,56 @@ public final class CarDisplayGlCompositor {
         "#extension GL_OES_EGL_image_external : require\n"
         + "precision mediump float;\n"
         + "uniform samplerExternalOES uTexture;\n"
+        + "uniform vec2 uCardSize;\n"
+        + "uniform float uCornerRadius;\n"
+        + "uniform vec3 uOuterBg;\n"
+        + "uniform vec4 uBorderColor;\n"
         + "varying vec2 vTexCoord;\n"
+        + "varying vec2 vLocalUv;\n"
         + "void main() {\n"
-        + "  gl_FragColor = vec4(texture2D(uTexture, vTexCoord).rgb, 1.0);\n"
+        + "  vec3 texColor = texture2D(uTexture, vTexCoord).rgb;\n"
+        + "  if (uCornerRadius <= 0.5) {\n"
+        + "    gl_FragColor = vec4(texColor, 1.0);\n"
+        + "    return;\n"
+        + "  }\n"
+        + "  vec2 pos = vLocalUv * uCardSize;\n"
+        + "  vec2 halfSize = uCardSize * 0.5;\n"
+        + "  vec2 p = abs(pos - halfSize) - (halfSize - vec2(uCornerRadius));\n"
+        + "  float dist = length(max(p, vec2(0.0))) + min(max(p.x, p.y), 0.0) - uCornerRadius;\n"
+        + "  float edgeMask = 1.0 - smoothstep(-0.75, 0.75, dist);\n"
+        + "  float innerStroke = smoothstep(-2.2, -1.0, dist);\n"
+        + "  vec3 bordered = mix(texColor, uBorderColor.rgb, innerStroke * uBorderColor.a);\n"
+        + "  vec3 finalRgb = mix(uOuterBg, bordered, edgeMask);\n"
+        + "  gl_FragColor = vec4(finalRgb, 1.0);\n"
+        + "}\n";
+
+    private static final String FOCUS_VERTEX_SHADER =
+        "attribute vec2 aPosition;\n"
+        + "attribute vec2 aTexCoord;\n"
+        + "varying vec2 vLocalUv;\n"
+        + "void main() {\n"
+        + "  gl_Position = vec4(aPosition, 0.0, 1.0);\n"
+        + "  vLocalUv = aTexCoord;\n"
+        + "}\n";
+
+    private static final String FOCUS_FRAGMENT_SHADER =
+        "precision mediump float;\n"
+        + "uniform vec2 uQuadSize;\n"
+        + "uniform vec2 uRectHalf;\n"
+        + "uniform float uRadius;\n"
+        + "uniform float uNight;\n"
+        + "varying vec2 vLocalUv;\n"
+        + "void main() {\n"
+        + "  vec2 p = abs((vLocalUv - vec2(0.5)) * uQuadSize) - (uRectHalf - vec2(uRadius));\n"
+        + "  float d = length(max(p, vec2(0.0))) + min(max(p.x, p.y), 0.0) - uRadius;\n"
+        + "  float ringAlpha = 1.0 - smoothstep(1.8, 2.7, abs(d));\n"
+        + "  float glowAlpha = (1.0 - smoothstep(0.0, 8.5, max(d, 0.0))) * 0.36;\n"
+        + "  float dayOutline = (1.0 - uNight) * (1.0 - smoothstep(2.0, 3.6, abs(d + 2.4))) * 0.55;\n"
+        + "  vec3 blue = vec3(0.180, 0.722, 1.0);\n"
+        + "  vec3 dark = vec3(0.059, 0.090, 0.165);\n"
+        + "  float alpha = clamp(max(ringAlpha, max(glowAlpha, dayOutline)), 0.0, 1.0);\n"
+        + "  vec3 color = mix(blue, dark, dayOutline * (1.0 - ringAlpha));\n"
+        + "  gl_FragColor = vec4(color, alpha);\n"
         + "}\n";
 
     private static final String DOCK_VERTEX_SHADER =
@@ -167,6 +222,25 @@ public final class CarDisplayGlCompositor {
     private int uTexMatrixLoc = -1;
     private int uZoomLoc = -1;
     private int uTextureLoc = -1;
+    private int uCardSizeLoc = -1;
+    private int uCornerRadiusLoc = -1;
+    private int uOuterBgLoc = -1;
+    private int uBorderColorLoc = -1;
+
+    private int focusProgramId;
+    private int focusPosLoc = -1;
+    private int focusTexLoc = -1;
+    private int focusQuadSizeLoc = -1;
+    private int focusRectHalfLoc = -1;
+    private int focusRadiusLoc = -1;
+    private int focusNightLoc = -1;
+
+    private final float[] focusAnimStart = new float[4];
+    private final float[] focusAnimTarget = new float[4];
+    private long focusAnimStartNs = 0L;
+    private boolean focusAnimActive = false;
+    private int focusAnimLastSlot = -1;
+    private boolean focusAnimScheduled = false;
 
     private int dockProgramId;
     private int dockTexId;
@@ -194,12 +268,15 @@ public final class CarDisplayGlCompositor {
     private volatile long lastInteractionNs = System.nanoTime();
     private volatile boolean nightMode = true;
     private volatile int homeFocusIndex = -1;
+    private volatile int dockKnobFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
     private volatile int knobFocusSlot = -1;
     private volatile float knobFocusLeftNorm = 0f;
     private volatile float knobFocusTopNorm = 0f;
     private volatile float knobFocusRightNorm = 0f;
     private volatile float knobFocusBottomNorm = 0f;
     private volatile boolean mediaSessionVideoPlaying = false;
+    private volatile boolean mediaSessionActive = false;
+    private volatile int pressedMediaAction = CarDisplayLayout.MEDIA_BTN_NONE;
     private boolean throttledRenderScheduled;
     private long lastDockMinuteBucket = -1L;
     private String lastDockStateKey = "";
@@ -235,6 +312,21 @@ public final class CarDisplayGlCompositor {
     private final Runnable mediaRepaintRunnable = () -> {
         if (!released && hasFirstFrame && splitGeo.splitMode && splitGeo.supportsSplit()) {
             scheduleOrRenderLocked();
+        }
+    };
+    private final Runnable clearMediaPressRunnable = () -> {
+        if (released) return;
+        if (pressedMediaAction != CarDisplayLayout.MEDIA_BTN_NONE) {
+            pressedMediaAction = CarDisplayLayout.MEDIA_BTN_NONE;
+            mediaPollerVisualKey = "";
+            forceMediaRepaint = true;
+            scheduleMediaPoll(0L);
+        }
+    };
+    private final Runnable focusAnimRunnable = () -> {
+        focusAnimScheduled = false;
+        if (!released && hasFirstFrame && knobFocusSlot >= 0 && !homeOverlayVisible) {
+            renderCurrentFrameLocked();
         }
     };
 
@@ -531,25 +623,97 @@ public final class CarDisplayGlCompositor {
     public void setKnobFocusNormalized(int slot, float left, float top, float right, float bottom) {
         noteUserInteraction();
         if (released) return;
+        final boolean clearDock = (this.dockKnobFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE);
+        final float cl = Math.max(0f, Math.min(1f, left));
+        final float ct = Math.max(0f, Math.min(1f, top));
+        final float cr = Math.max(0f, Math.min(1f, right));
+        final float cb = Math.max(0f, Math.min(1f, bottom));
+        this.dockKnobFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
         this.knobFocusSlot = slot;
-        this.knobFocusLeftNorm = Math.max(0f, Math.min(1f, left));
-        this.knobFocusTopNorm = Math.max(0f, Math.min(1f, top));
-        this.knobFocusRightNorm = Math.max(0f, Math.min(1f, right));
-        this.knobFocusBottomNorm = Math.max(0f, Math.min(1f, bottom));
-        if (glHandler != null && hasFirstFrame) {
+        this.knobFocusLeftNorm = cl;
+        this.knobFocusTopNorm = ct;
+        this.knobFocusRightNorm = cr;
+        this.knobFocusBottomNorm = cb;
+        if (glHandler != null) {
             glHandler.post(() -> {
-                if (!released && hasFirstFrame) renderCurrentFrameLocked();
+                if (released) return;
+                if (clearDock) {
+                    lastDockStateKey = "";
+                }
+                long nowNs = System.nanoTime();
+                if (focusAnimLastSlot == slot && focusAnimLastSlot >= 0) {
+                    float[] cur = resolveCurrentFocusNormLocked(nowNs);
+                    focusAnimStart[0] = cur[0];
+                    focusAnimStart[1] = cur[1];
+                    focusAnimStart[2] = cur[2];
+                    focusAnimStart[3] = cur[3];
+                    focusAnimTarget[0] = cl;
+                    focusAnimTarget[1] = ct;
+                    focusAnimTarget[2] = cr;
+                    focusAnimTarget[3] = cb;
+                    focusAnimStartNs = nowNs;
+                    focusAnimActive = true;
+                } else {
+                    focusAnimStart[0] = cl;
+                    focusAnimStart[1] = ct;
+                    focusAnimStart[2] = cr;
+                    focusAnimStart[3] = cb;
+                    focusAnimTarget[0] = cl;
+                    focusAnimTarget[1] = ct;
+                    focusAnimTarget[2] = cr;
+                    focusAnimTarget[3] = cb;
+                    focusAnimActive = false;
+                }
+                focusAnimLastSlot = slot;
+                if (hasFirstFrame) renderCurrentFrameLocked();
             });
         }
     }
 
-    /** Clears the iDrive rotary focus ring from the projected app card. */
+    /** Moves the iDrive rotary focus halo onto one of the Left Dock slots (or DOCK_SLOT_NONE). */
+    public void setDockKnobFocusSlot(int slot) {
+        noteUserInteraction();
+        if (released) return;
+        boolean hadAppFocus = (slot != CarDisplayLayout.DOCK_SLOT_NONE && this.knobFocusSlot >= 0);
+        boolean changed = (this.dockKnobFocusSlot != slot) || hadAppFocus;
+        this.dockKnobFocusSlot = slot;
+        if (slot != CarDisplayLayout.DOCK_SLOT_NONE) {
+            this.knobFocusSlot = -1;
+            if (glHandler != null) {
+                glHandler.post(() -> {
+                    focusAnimActive = false;
+                    focusAnimLastSlot = -1;
+                    if (focusAnimScheduled && glHandler != null) {
+                        glHandler.removeCallbacks(focusAnimRunnable);
+                        focusAnimScheduled = false;
+                    }
+                });
+            }
+        }
+        if (!changed) return;
+        invalidateDock();
+    }
+
+    /** Clears both app-card and Left Dock iDrive rotary focus rings. */
     public void clearKnobFocus() {
-        if (this.knobFocusSlot < 0) return;
+        boolean hadApp = (this.knobFocusSlot >= 0);
+        boolean hadDock = (this.dockKnobFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE);
+        if (!hadApp && !hadDock) return;
         this.knobFocusSlot = -1;
-        if (!released && glHandler != null && hasFirstFrame) {
+        this.dockKnobFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
+        if (!released && glHandler != null) {
             glHandler.post(() -> {
-                if (!released && hasFirstFrame) renderCurrentFrameLocked();
+                if (released) return;
+                focusAnimActive = false;
+                focusAnimLastSlot = -1;
+                if (focusAnimScheduled) {
+                    glHandler.removeCallbacks(focusAnimRunnable);
+                    focusAnimScheduled = false;
+                }
+                if (hadDock) {
+                    lastDockStateKey = "";
+                }
+                if (hasFirstFrame) renderCurrentFrameLocked();
             });
         }
     }
@@ -624,6 +788,24 @@ public final class CarDisplayGlCompositor {
         });
     }
 
+    /** Returns true when a live MediaSession is currently displayed on the Right Media Card. */
+    public boolean hasActiveMediaSession() {
+        return mediaSessionActive;
+    }
+
+    /** Flashes 120ms tactile press feedback on the tapped Right Media Card button or pill. */
+    public void flashMediaCardPress(int action) {
+        if (released || action == CarDisplayLayout.MEDIA_BTN_NONE) return;
+        pressedMediaAction = action;
+        mediaPollerVisualKey = "";
+        forceMediaRepaint = true;
+        if (mediaHandler != null) {
+            mediaHandler.removeCallbacks(clearMediaPressRunnable);
+            scheduleMediaPoll(0L);
+            mediaHandler.postDelayed(clearMediaPressRunnable, 120L);
+        }
+    }
+
     /** Refreshes the GL-rendered Right Media Card texture immediately after user controls or screen-off. */
     public void invalidateMediaCard() {
         if (released) return;
@@ -657,6 +839,7 @@ public final class CarDisplayGlCompositor {
         long minuteBucket = nowMs / 60_000L;
         boolean screenOff = CarDisplayController.isPhysicalScreenOff();
         boolean hasSession = snap != null && snap.hasSession;
+        mediaSessionActive = hasSession;
         boolean hasAccess = snap == null || snap.hasAccess;
         boolean isPlaying = snap != null && snap.isPlaying;
         mediaSessionVideoPlaying = isPlaying && DaemonRecoveryPolicy.isVideoPlaybackPackage(snap.packageName);
@@ -667,16 +850,27 @@ public final class CarDisplayGlCompositor {
         long durMs = hasSession ? snap.durationMs : 0L;
         String trackKey = snap != null ? snap.trackKey : "";
         boolean night = nightMode;
+        int pressAction = pressedMediaAction;
+        List<CarDisplayController.AppEntry> quickMusic = !hasSession
+            ? CarDisplayController.getStandbyQuickMusicApps(ctx)
+            : null;
+        StringBuilder quickSig = new StringBuilder();
+        if (quickMusic != null) {
+            for (CarDisplayController.AppEntry e : quickMusic) {
+                quickSig.append(e.packageName).append(',');
+            }
+        }
 
         boolean needRender;
         synchronized (mediaBitmapLock) {
             needRender = (readyMediaIdx < 0);
         }
         String vKey = minuteBucket + "|" + screenOff + "|" + night + "|" + hasSession + "|" + hasAccess + "|"
-            + trackKey + "|" + isPlaying + "|" + progHalfBucket + "|" + durMs + "|" + fiveSecBucket;
+            + trackKey + "|" + isPlaying + "|" + progHalfBucket + "|" + durMs + "|" + fiveSecBucket
+            + "|" + pressAction + "|" + quickSig;
         if (sg.splitMode && sg.supportsSplit() && (needRender || forceMediaRepaint || !vKey.equals(mediaPollerVisualKey))) {
             mediaPollerVisualKey = vKey;
-            renderMediaCardBitmapOnWorker(sg, snap, nowMs, screenOff);
+            renderMediaCardBitmapOnWorker(sg, snap, nowMs, screenOff, quickMusic, pressAction);
             boolean force = forceMediaRepaint;
             forceMediaRepaint = false;
             // Piggyback onto active 60Hz VSync frames when left map/video is animating; only kick GL thread if forced or idle.
@@ -759,6 +953,20 @@ public final class CarDisplayGlCompositor {
         uTexMatrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix");
         uZoomLoc = GLES20.glGetUniformLocation(programId, "uZoom");
         uTextureLoc = GLES20.glGetUniformLocation(programId, "uTexture");
+        uCardSizeLoc = GLES20.glGetUniformLocation(programId, "uCardSize");
+        uCornerRadiusLoc = GLES20.glGetUniformLocation(programId, "uCornerRadius");
+        uOuterBgLoc = GLES20.glGetUniformLocation(programId, "uOuterBg");
+        uBorderColorLoc = GLES20.glGetUniformLocation(programId, "uBorderColor");
+
+        focusProgramId = buildProgram(FOCUS_VERTEX_SHADER, FOCUS_FRAGMENT_SHADER);
+        if (focusProgramId != 0) {
+            focusPosLoc = GLES20.glGetAttribLocation(focusProgramId, "aPosition");
+            focusTexLoc = GLES20.glGetAttribLocation(focusProgramId, "aTexCoord");
+            focusQuadSizeLoc = GLES20.glGetUniformLocation(focusProgramId, "uQuadSize");
+            focusRectHalfLoc = GLES20.glGetUniformLocation(focusProgramId, "uRectHalf");
+            focusRadiusLoc = GLES20.glGetUniformLocation(focusProgramId, "uRadius");
+            focusNightLoc = GLES20.glGetUniformLocation(focusProgramId, "uNight");
+        }
 
         dockProgramId = buildProgram(DOCK_VERTEX_SHADER, DOCK_FRAGMENT_SHADER);
         if (dockProgramId != 0) {
@@ -920,7 +1128,7 @@ public final class CarDisplayGlCompositor {
                     oesTexPrimary, stMatrixPrimary,
                     primaryCard.leftNdc(sg.outW), primaryCard.bottomNdc(sg.outH),
                     primaryCard.rightNdc(sg.outW), primaryCard.topNdc(sg.outH),
-                    primaryCard.width, primaryCard.height, primaryZoom);
+                    primaryCard.width, primaryCard.height, primaryZoom, CarUiTokens.CARD_CORNER_RADIUS_PX);
             }
 
             if (sg.splitMode && sg.supportsSplit() && dockProgramId != 0 && mediaCardTexId != 0) {
@@ -986,7 +1194,7 @@ public final class CarDisplayGlCompositor {
                 drawCardOesLocked(
                     oesTexPrimary, stMatrixPrimary,
                     -ndcHalfW, -ndcHalfH, ndcHalfW, ndcHalfH,
-                    clusterOutW, clusterOutH, 1.0f);
+                    clusterOutW, clusterOutH, 1.0f, 0f);
             }
 
             if (dockProgramId != 0 && clusterOverlayTexId != 0) {
@@ -1123,6 +1331,8 @@ public final class CarDisplayGlCompositor {
         float rightReserve = 0f;
         if (!model.etaText.isEmpty() || !model.remainingText.isEmpty()) {
             p.setTextAlign(Paint.Align.RIGHT);
+            p.setTypeface(TF_SEMIBOLD);
+            p.setFontFeatureSettings("tnum");
             p.setColor(Color.rgb(226, 232, 240));
             p.setTextSize(Math.max(18f, bh * 0.28f));
             if (!model.etaText.isEmpty()) {
@@ -1140,13 +1350,15 @@ public final class CarDisplayGlCompositor {
         float textLeft = barLeft + 34f + iconSize;
         float availW = Math.max(80f, barRight - rightReserve - textLeft - 16f);
         p.setTextAlign(Paint.Align.LEFT);
-        p.setFakeBoldText(true);
+        p.setTypeface(TF_BOLD);
+        p.setFontFeatureSettings("tnum");
         p.setColor(Color.WHITE);
-        p.setTextSize(Math.max(22f, bh * 0.36f));
-        canvas.drawText(model.distanceText, textLeft, top + bh * 0.44f, p);
+        p.setTextSize(Math.max(24f, bh * 0.40f));
+        canvas.drawText(model.distanceText, textLeft, top + bh * 0.45f, p);
         float distW = p.measureText(model.distanceText) + 16f;
 
-        p.setFakeBoldText(false);
+        p.setTypeface(Typeface.SANS_SERIF);
+        p.setFontFeatureSettings(null);
         p.setColor(Color.rgb(203, 213, 225));
         p.setTextSize(Math.max(18f, bh * 0.28f));
         float roadAvail = Math.max(60f, availW - distW);
@@ -1155,22 +1367,60 @@ public final class CarDisplayGlCompositor {
         canvas.drawText(roadEllip.toString(), textLeft + distW, top + bh * 0.44f, p);
 
         if (!model.lanes.isEmpty()) {
-            float laneY = top + bh * 0.76f;
+            float laneCy = top + bh * 0.74f;
             float laneX = textLeft;
-            float laneW = Math.max(18f, bh * 0.24f);
-            float laneGap = 8f;
-            p.setTextAlign(Paint.Align.CENTER);
-            p.setTextSize(Math.max(15f, bh * 0.22f));
-            for (int i = 0; i < model.lanes.size() && (laneX + laneW) < (textLeft + availW); i++) {
+            float laneSize = Math.max(18f, bh * 0.25f);
+            float laneGap = 10f;
+            for (int i = 0; i < model.lanes.size() && (laneX + laneSize) < (textLeft + availW); i++) {
                 Iap2RouteGuidanceHelper.LaneInfo li = model.lanes.get(i);
                 boolean good = li.status == Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED
                     || li.status == Iap2RouteGuidanceHelper.LANE_STATUS_GOOD;
-                p.setColor(good ? Color.rgb(34, 197, 94) : Color.rgb(71, 85, 105));
                 int deg = (li.angles != null && li.angles.length > 0) ? li.angles[0] : 0;
-                String arrow = deg <= -30 ? "↖" : (deg >= 30 ? "↗" : "↑");
-                canvas.drawText(arrow, laneX + laneW * 0.5f, laneY, p);
-                laneX += laneW + laneGap;
+                int color = good ? Color.rgb(48, 209, 88) : Color.argb(98, 203, 213, 225);
+                drawLaneArrowGlyph(canvas, laneX + laneSize * 0.5f, laneCy, laneSize * 0.46f, deg, color);
+                laneX += laneSize + laneGap;
             }
+        }
+    }
+
+    private static void drawLaneArrowGlyph(Canvas canvas, float cx, float cy, float r, int deg, int color) {
+        Paint lp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        lp.setStyle(Paint.Style.STROKE);
+        lp.setStrokeWidth(Math.max(2.8f, r * 0.34f));
+        lp.setStrokeCap(Paint.Cap.ROUND);
+        lp.setStrokeJoin(Paint.Join.ROUND);
+        lp.setColor(color);
+
+        Path path = new Path();
+        if (deg <= -60) {
+            path.moveTo(cx + r * 0.3f, cy + r * 0.9f);
+            path.lineTo(cx + r * 0.3f, cy - r * 0.1f);
+            path.lineTo(cx - r * 0.7f, cy - r * 0.1f);
+            canvas.drawPath(path, lp);
+            drawArrowHead(canvas, lp, cx - r * 0.7f, cy - r * 0.1f, -1f, 0f, r * 0.55f);
+        } else if (deg <= -25) {
+            path.moveTo(cx + r * 0.2f, cy + r * 0.9f);
+            path.lineTo(cx + r * 0.2f, cy + r * 0.1f);
+            path.lineTo(cx - r * 0.55f, cy - r * 0.75f);
+            canvas.drawPath(path, lp);
+            drawArrowHead(canvas, lp, cx - r * 0.55f, cy - r * 0.75f, -0.7f, -0.7f, r * 0.52f);
+        } else if (deg >= 60) {
+            path.moveTo(cx - r * 0.3f, cy + r * 0.9f);
+            path.lineTo(cx - r * 0.3f, cy - r * 0.1f);
+            path.lineTo(cx + r * 0.7f, cy - r * 0.1f);
+            canvas.drawPath(path, lp);
+            drawArrowHead(canvas, lp, cx + r * 0.7f, cy - r * 0.1f, 1f, 0f, r * 0.55f);
+        } else if (deg >= 25) {
+            path.moveTo(cx - r * 0.2f, cy + r * 0.9f);
+            path.lineTo(cx - r * 0.2f, cy + r * 0.1f);
+            path.lineTo(cx + r * 0.55f, cy - r * 0.75f);
+            canvas.drawPath(path, lp);
+            drawArrowHead(canvas, lp, cx + r * 0.55f, cy - r * 0.75f, 0.7f, -0.7f, r * 0.52f);
+        } else {
+            path.moveTo(cx, cy + r * 0.9f);
+            path.lineTo(cx, cy - r * 0.85f);
+            canvas.drawPath(path, lp);
+            drawArrowHead(canvas, lp, cx, cy - r * 0.85f, 0f, -1f, r * 0.55f);
         }
     }
 
@@ -1245,7 +1495,7 @@ public final class CarDisplayGlCompositor {
     private void drawCardOesLocked(
             int texId, float[] matrix,
             float ndcLeft, float ndcBottom, float ndcRight, float ndcTop,
-            int cardWidthPx, int cardHeightPx, float zoom) {
+            int cardWidthPx, int cardHeightPx, float zoom, float cornerRadiusPx) {
         quadScratch[0] = ndcLeft;  quadScratch[1]  = ndcBottom; quadScratch[2]  = 0f; quadScratch[3]  = 0f;
         quadScratch[4] = ndcRight; quadScratch[5]  = ndcBottom; quadScratch[6]  = 1f; quadScratch[7]  = 0f;
         quadScratch[8] = ndcLeft;  quadScratch[9]  = ndcTop;    quadScratch[10] = 0f; quadScratch[11] = 1f;
@@ -1261,6 +1511,26 @@ public final class CarDisplayGlCompositor {
         GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, matrix, 0);
         if (uZoomLoc >= 0) {
             GLES20.glUniform1f(uZoomLoc, Math.max(1.0f, Math.min(1.35f, zoom)));
+        }
+        if (uCardSizeLoc >= 0) {
+            GLES20.glUniform2f(uCardSizeLoc, Math.max(1f, (float) cardWidthPx), Math.max(1f, (float) cardHeightPx));
+        }
+        if (uCornerRadiusLoc >= 0) {
+            GLES20.glUniform1f(uCornerRadiusLoc, Math.max(0f, cornerRadiusPx));
+        }
+        if (uOuterBgLoc >= 0) {
+            if (nightMode) {
+                GLES20.glUniform3f(uOuterBgLoc, CarUiTokens.NIGHT_BG_R, CarUiTokens.NIGHT_BG_G, CarUiTokens.NIGHT_BG_B);
+            } else {
+                GLES20.glUniform3f(uOuterBgLoc, CarUiTokens.DAY_BG_R, CarUiTokens.DAY_BG_G, CarUiTokens.DAY_BG_B);
+            }
+        }
+        if (uBorderColorLoc >= 0) {
+            if (nightMode) {
+                GLES20.glUniform4f(uBorderColorLoc, 1f, 1f, 1f, 0.11f);
+            } else {
+                GLES20.glUniform4f(uBorderColorLoc, 0.059f, 0.090f, 0.165f, 0.10f);
+            }
         }
 
         vertexBuffer.position(0);
@@ -1278,35 +1548,108 @@ public final class CarDisplayGlCompositor {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
     }
 
+    private float[] resolveCurrentFocusNormLocked(long nowNs) {
+        if (!focusAnimActive) {
+            return new float[] { knobFocusLeftNorm, knobFocusTopNorm, knobFocusRightNorm, knobFocusBottomNorm };
+        }
+        float rawT = (nowNs - focusAnimStartNs) / (float) FOCUS_ANIM_DURATION_NS;
+        if (rawT >= 1f) {
+            focusAnimActive = false;
+            return new float[] { focusAnimTarget[0], focusAnimTarget[1], focusAnimTarget[2], focusAnimTarget[3] };
+        }
+        float t = Math.max(0f, rawT);
+        float inv = 1f - t;
+        float ease = 1f - inv * inv * inv;
+        return new float[] {
+            focusAnimStart[0] + (focusAnimTarget[0] - focusAnimStart[0]) * ease,
+            focusAnimStart[1] + (focusAnimTarget[1] - focusAnimStart[1]) * ease,
+            focusAnimStart[2] + (focusAnimTarget[2] - focusAnimStart[2]) * ease,
+            focusAnimStart[3] + (focusAnimTarget[3] - focusAnimStart[3]) * ease
+        };
+    }
+
     private void drawKnobFocusRingLocked(CarDisplayLayout.SplitGeometry sg) {
         int slot = knobFocusSlot;
         CarDisplayLayout.CardRect card = (slot == CarDisplayLayout.SLOT_SECONDARY && sg.splitMode && sg.supportsSplit())
             ? sg.splitSecondaryCard
             : sg.activePrimaryCard();
         if (card == null || card.width <= 0 || card.height <= 0) return;
-        int x1 = card.x + Math.round(knobFocusLeftNorm * card.width);
-        int x2 = card.x + Math.round(knobFocusRightNorm * card.width);
-        int yTop = card.y + Math.round(knobFocusTopNorm * card.height);
-        int yBot = card.y + Math.round(knobFocusBottomNorm * card.height);
-        // Convert top-down screen Y to bottom-up OpenGL viewport Y
-        int glBottom = Math.max(0, sg.outH - yBot);
-        int glTop = Math.min(sg.outH, sg.outH - yTop);
+
+        long nowNs = System.nanoTime();
+        float[] norm = resolveCurrentFocusNormLocked(nowNs);
+        if (focusAnimActive && !focusAnimScheduled && glHandler != null) {
+            focusAnimScheduled = true;
+            glHandler.postDelayed(focusAnimRunnable, 16L);
+        }
+
+        float fx1 = card.x + norm[0] * card.width;
+        float fx2 = card.x + norm[2] * card.width;
+        float fyTop = card.y + norm[1] * card.height;
+        float fyBot = card.y + norm[3] * card.height;
+        float rw = Math.max(16f, Math.min(sg.outW, fx2 - fx1));
+        float rh = Math.max(16f, Math.min(sg.outH, fyBot - fyTop));
+
+        if (focusProgramId != 0 && focusPosLoc >= 0 && focusTexLoc >= 0) {
+            float pad = 10f;
+            float ql = fx1 - pad;
+            float qr = fx1 + rw + pad;
+            float qt = fyTop - pad;
+            float qb = fyTop + rh + pad;
+            float ndcLeft = (ql / sg.outW) * 2f - 1f;
+            float ndcRight = (qr / sg.outW) * 2f - 1f;
+            float ndcTop = 1f - (qt / sg.outH) * 2f;
+            float ndcBottom = 1f - (qb / sg.outH) * 2f;
+
+            quadScratch[0] = ndcLeft;  quadScratch[1]  = ndcBottom; quadScratch[2]  = 0f; quadScratch[3]  = 0f;
+            quadScratch[4] = ndcRight; quadScratch[5]  = ndcBottom; quadScratch[6]  = 1f; quadScratch[7]  = 0f;
+            quadScratch[8] = ndcLeft;  quadScratch[9]  = ndcTop;    quadScratch[10] = 0f; quadScratch[11] = 1f;
+            quadScratch[12] = ndcRight; quadScratch[13] = ndcTop;   quadScratch[14] = 1f; quadScratch[15] = 1f;
+            vertexBuffer.clear();
+            vertexBuffer.put(quadScratch);
+            vertexBuffer.position(0);
+
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+            GLES20.glUseProgram(focusProgramId);
+            if (focusQuadSizeLoc >= 0) GLES20.glUniform2f(focusQuadSizeLoc, rw + pad * 2f, rh + pad * 2f);
+            if (focusRectHalfLoc >= 0) GLES20.glUniform2f(focusRectHalfLoc, rw * 0.5f, rh * 0.5f);
+            if (focusRadiusLoc >= 0) GLES20.glUniform1f(focusRadiusLoc, Math.min(18f, Math.min(rw, rh) * 0.25f));
+            if (focusNightLoc >= 0) GLES20.glUniform1f(focusNightLoc, nightMode ? 1.0f : 0.0f);
+
+            vertexBuffer.position(0);
+            GLES20.glEnableVertexAttribArray(focusPosLoc);
+            GLES20.glVertexAttribPointer(focusPosLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer);
+            vertexBuffer.position(2);
+            GLES20.glEnableVertexAttribArray(focusTexLoc);
+            GLES20.glVertexAttribPointer(focusTexLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer);
+
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+            GLES20.glDisableVertexAttribArray(focusPosLoc);
+            GLES20.glDisableVertexAttribArray(focusTexLoc);
+            GLES20.glDisable(GLES20.GL_BLEND);
+            return;
+        }
+
+        // Fallback scissor focus ring if focusProgramId failed to compile
+        int x1 = Math.round(fx1);
+        int glBottom = Math.max(0, sg.outH - Math.round(fyBot));
+        int glTop = Math.min(sg.outH, sg.outH - Math.round(fyTop));
         int rx = Math.max(0, Math.min(sg.outW - 1, x1));
-        int rw = Math.max(12, Math.min(sg.outW - rx, x2 - x1));
+        int rwi = Math.max(12, Math.min(sg.outW - rx, Math.round(rw)));
         int ry = Math.max(0, Math.min(sg.outH - 1, glBottom));
-        int rh = Math.max(12, Math.min(sg.outH - ry, glTop - glBottom));
+        int rhi = Math.max(12, Math.min(sg.outH - ry, glTop - glBottom));
         int border = Math.max(4, Math.min(8, sg.outH / 120));
 
         GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
-        // High-contrast CarPlay cyan focus border (top, bottom, left, right edges)
         GLES20.glClearColor(0.18f, 0.72f, 1.0f, 1.0f);
-        GLES20.glScissor(rx, ry + rh - border, rw, border);
+        GLES20.glScissor(rx, ry + rhi - border, rwi, border);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-        GLES20.glScissor(rx, ry, rw, border);
+        GLES20.glScissor(rx, ry, rwi, border);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-        GLES20.glScissor(rx, ry, border, rh);
+        GLES20.glScissor(rx, ry, border, rhi);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-        GLES20.glScissor(rx + rw - border, ry, border, rh);
+        GLES20.glScissor(rx + rwi - border, ry, border, rhi);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
     }
@@ -1379,7 +1722,9 @@ public final class CarDisplayGlCompositor {
             CarDisplayLayout.SplitGeometry sg,
             CarMediaSessionTracker.NowPlayingSnapshot snap,
             long nowMs,
-            boolean screenOff) {
+            boolean screenOff,
+            List<CarDisplayController.AppEntry> quickMusic,
+            int pressAction) {
         if (released || sg == null || sg.splitSecondaryCard == null) return;
         int drawIdx = -1;
         Bitmap bmp = null;
@@ -1464,14 +1809,15 @@ public final class CarDisplayGlCompositor {
 
         Paint hdrP = new Paint(Paint.ANTI_ALIAS_FLAG);
         hdrP.setColor(cSecondaryText);
-        hdrP.setFakeBoldText(true);
+        hdrP.setTypeface(TF_SEMIBOLD);
         hdrP.setTextSize(25f);
         String hdrLabel = (hasSession && !snap.appLabel.isEmpty()) ? snap.appLabel : "CarPlay 媒体与控制";
         c.drawText(ellipsize(hdrLabel, 14), w * 0.086f, h * 0.086f, hdrP);
 
         Paint clkSmallP = new Paint(Paint.ANTI_ALIAS_FLAG);
         clkSmallP.setColor(cPrimaryText);
-        clkSmallP.setFakeBoldText(true);
+        clkSmallP.setTypeface(TF_BOLD);
+        clkSmallP.setFontFeatureSettings("tnum");
         clkSmallP.setTextAlign(Paint.Align.RIGHT);
         clkSmallP.setTextSize(28f);
         c.drawText(minute, w * 0.948f, h * 0.088f, clkSmallP);
@@ -1481,6 +1827,11 @@ public final class CarDisplayGlCompositor {
             float artLeft = w * 0.05f;
             float artTop = h * 0.14f;
             RectF artDst = new RectF(artLeft, artTop, artLeft + artSize, artTop + artSize);
+            // Soft elevated shadow under album cover
+            Paint artShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+            artShadow.setColor(cPillBg);
+            artShadow.setShadowLayer(18f, 0f, 8f, night ? Color.argb(135, 0, 0, 0) : Color.argb(54, 15, 23, 42));
+            c.drawRoundRect(artDst, 24f, 24f, artShadow);
             if (snap.albumArt != null && !snap.albumArt.isRecycled()) {
                 c.save();
                 Path clip = new Path();
@@ -1501,18 +1852,18 @@ public final class CarDisplayGlCompositor {
             float textMaxW = w * 0.95f - textLeft;
             Paint titleP = new Paint(Paint.ANTI_ALIAS_FLAG);
             titleP.setColor(cPrimaryText);
-            titleP.setFakeBoldText(true);
+            titleP.setTypeface(TF_BOLD);
             titleP.setTextSize(38f);
             c.drawText(ellipsizeToWidth(snap.title, titleP, textMaxW), textLeft, artTop + artSize * 0.42f, titleP);
 
             Paint artistP = new Paint(Paint.ANTI_ALIAS_FLAG);
             artistP.setColor(cSecondaryText);
-            artistP.setFakeBoldText(true);
+            artistP.setTypeface(TF_SEMIBOLD);
             artistP.setTextSize(27f);
             String sub = snap.artist.isEmpty() ? (snap.album.isEmpty() ? "CarPlay 音频" : snap.album) : snap.artist;
             c.drawText(ellipsizeToWidth(sub, artistP, textMaxW), textLeft, artTop + artSize * 0.77f, artistP);
 
-            // Sleek 4px Apple-style progress bar + times
+            // Sleek Apple-style progress bar + tabular times
             float barLeft = w * 0.05f;
             float barRight = w * 0.95f;
             float barTop = h * 0.438f;
@@ -1529,31 +1880,60 @@ public final class CarDisplayGlCompositor {
 
             Paint timeP = new Paint(Paint.ANTI_ALIAS_FLAG);
             timeP.setColor(cSecondaryText);
-            timeP.setFakeBoldText(true);
+            timeP.setTypeface(TF_SEMIBOLD);
+            timeP.setFontFeatureSettings("tnum");
             timeP.setTextSize(21f);
             c.drawText(elapsedStr, barLeft, h * 0.498f, timeP);
             timeP.setTextAlign(Paint.Align.RIGHT);
             c.drawText(durStr, barRight, h * 0.498f, timeP);
         } else {
+            boolean hasQuick = quickMusic != null && !quickMusic.isEmpty();
             Paint bigClk = new Paint(Paint.ANTI_ALIAS_FLAG);
             bigClk.setColor(cPrimaryText);
-            bigClk.setFakeBoldText(true);
-            bigClk.setTextSize(96f);
-            c.drawText(minute, w * 0.055f, h * 0.305f, bigClk);
+            bigClk.setTypeface(TF_BOLD);
+            bigClk.setFontFeatureSettings("tnum");
+            bigClk.setTextSize(hasQuick ? 86f : 96f);
+            c.drawText(minute, w * 0.055f, h * (hasQuick ? 0.275f : 0.305f), bigClk);
 
             Paint dateP = new Paint(Paint.ANTI_ALIAS_FLAG);
             dateP.setColor(cSecondaryText);
-            dateP.setFakeBoldText(true);
-            dateP.setTextSize(29f);
-            c.drawText(mediaDateFormat.format(new Date(nowMs)), w * 0.055f, h * 0.382f, dateP);
+            dateP.setTypeface(TF_SEMIBOLD);
+            dateP.setTextSize(hasQuick ? 27f : 29f);
+            c.drawText(mediaDateFormat.format(new Date(nowMs)), w * 0.055f, h * (hasQuick ? 0.352f : 0.382f), dateP);
 
-            Paint hintP = new Paint(Paint.ANTI_ALIAS_FLAG);
-            hintP.setColor(cMutedText);
-            hintP.setTextSize(21f);
-            String hint = hasAccess
-                ? "播放 QQ音乐 / 网易云 / Spotify 即可同步封面与歌名"
-                : "在手机【设置 → 媒体卡片通知使用权】开启后显示封面";
-            c.drawText(ellipsizeToWidth(hint, hintP, w * 0.89f), w * 0.055f, h * 0.456f, hintP);
+            if (hasQuick) {
+                Paint pressStroke = makePressStroke(cAccent);
+                int qCount = Math.min(2, quickMusic.size());
+                float qTop = h * 0.415f;
+                float qBot = h * 0.515f;
+                if (qCount == 1) {
+                    boolean p1 = (pressAction == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_1
+                        || pressAction == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_2);
+                    drawMediaIconPillButton(c, w * 0.042f, qTop, w * 0.958f, qBot,
+                        p1 ? applyPressTint(cPillBg, night) : cPillBg,
+                        p1 ? pressStroke : hairline, cPrimaryText, MEDIA_PILL_MUSIC,
+                        "启动 " + ellipsize(quickMusic.get(0).label, 12), 23f);
+                } else {
+                    boolean p1 = (pressAction == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_1);
+                    boolean p2 = (pressAction == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_2);
+                    drawMediaIconPillButton(c, w * 0.042f, qTop, w * 0.482f, qBot,
+                        p1 ? applyPressTint(cPillBg, night) : cPillBg,
+                        p1 ? pressStroke : hairline, cPrimaryText, MEDIA_PILL_MUSIC,
+                        ellipsize(quickMusic.get(0).label, 8), 22f);
+                    drawMediaIconPillButton(c, w * 0.518f, qTop, w * 0.958f, qBot,
+                        p2 ? applyPressTint(cPillBg, night) : cPillBg,
+                        p2 ? pressStroke : hairline, cPrimaryText, MEDIA_PILL_MUSIC,
+                        ellipsize(quickMusic.get(1).label, 8), 22f);
+                }
+            } else {
+                Paint hintP = new Paint(Paint.ANTI_ALIAS_FLAG);
+                hintP.setColor(cMutedText);
+                hintP.setTextSize(21f);
+                String hint = hasAccess
+                    ? "播放 QQ音乐 / 网易云 / Spotify 即可同步封面与歌名"
+                    : "在手机【设置 → 媒体卡片通知使用权】开启后显示封面";
+                c.drawText(ellipsizeToWidth(hint, hintP, w * 0.89f), w * 0.055f, h * 0.456f, hintP);
+            }
         }
 
         // Transport row (ny: 0.54..0.75) matching CarDisplayLayout.mapRightMediaCardTouch
@@ -1563,20 +1943,31 @@ public final class CarDisplayGlCompositor {
         c.drawRoundRect(tBox, 26f, 26f, rowBox);
 
         float cy = h * 0.643f;
-        drawMediaVectorTransport(c, w * 0.19f, cy, 54f, cBtnBg, cPrimaryText, MEDIA_ICON_PREV);
-        drawMediaVectorTransport(c, w * 0.50f, cy, 66f, cAccent, Color.WHITE,
-            (hasSession && isPlaying) ? MEDIA_ICON_PAUSE : MEDIA_ICON_PLAY);
-        drawMediaVectorTransport(c, w * 0.81f, cy, 54f, cBtnBg, cPrimaryText, MEDIA_ICON_NEXT);
+        Paint pressStroke = makePressStroke(cAccent);
+        boolean prevPressed = (pressAction == CarDisplayLayout.MEDIA_BTN_PREV);
+        boolean playPressed = (pressAction == CarDisplayLayout.MEDIA_BTN_PLAY_PAUSE);
+        boolean nextPressed = (pressAction == CarDisplayLayout.MEDIA_BTN_NEXT);
+        drawMediaVectorTransport(c, w * 0.19f, cy, 54f,
+            prevPressed ? applyPressTint(cBtnBg, night) : cBtnBg, cPrimaryText, MEDIA_ICON_PREV, prevPressed ? pressStroke : null);
+        drawMediaVectorTransport(c, w * 0.50f, cy, 66f,
+            playPressed ? applyPressTint(cAccent, night) : cAccent, Color.WHITE,
+            (hasSession && isPlaying) ? MEDIA_ICON_PAUSE : MEDIA_ICON_PLAY,
+            playPressed ? makePressStroke(Color.WHITE) : null);
+        drawMediaVectorTransport(c, w * 0.81f, cy, 54f,
+            nextPressed ? applyPressTint(cBtnBg, night) : cBtnBg, cPrimaryText, MEDIA_ICON_NEXT, nextPressed ? pressStroke : null);
 
         // Bottom action pills (ny: 0.77..0.97) matching CarDisplayLayout.mapRightMediaCardTouch
+        boolean expPressed = (pressAction == CarDisplayLayout.MEDIA_BTN_EXPAND_APP);
+        boolean scrPressed = (pressAction == CarDisplayLayout.MEDIA_BTN_SCREEN_POWER);
         drawMediaIconPillButton(c, w * 0.042f, h * 0.785f, w * 0.482f, h * 0.952f,
-            cPillBg, hairline, cPrimaryText, MEDIA_PILL_EXPAND, "展开完整音乐", 25f);
-        int scrBtnBg = screenOff
-            ? cAccent
-            : cPillBg;
+            expPressed ? applyPressTint(cPillBg, night) : cPillBg,
+            expPressed ? pressStroke : hairline, cPrimaryText, MEDIA_PILL_EXPAND, "展开完整音乐", 25f);
+        int scrBtnBg = screenOff ? cAccent : cPillBg;
         int scrBtnText = screenOff ? Color.WHITE : cPrimaryText;
         drawMediaIconPillButton(c, w * 0.518f, h * 0.785f, w * 0.958f, h * 0.952f,
-            scrBtnBg, screenOff ? null : hairline, scrBtnText,
+            scrPressed ? applyPressTint(scrBtnBg, night) : scrBtnBg,
+            scrPressed ? makePressStroke(screenOff ? Color.WHITE : cAccent) : (screenOff ? null : hairline),
+            scrBtnText,
             screenOff ? MEDIA_PILL_SUN : MEDIA_PILL_MOON,
             screenOff ? "点亮手机屏" : "熄灭手机屏", 25f);
         c.restore();
@@ -1596,6 +1987,32 @@ public final class CarDisplayGlCompositor {
     private static final int MEDIA_PILL_EXPAND = 1;
     private static final int MEDIA_PILL_MOON = 2;
     private static final int MEDIA_PILL_SUN = 3;
+    private static final int MEDIA_PILL_MUSIC = 4;
+
+    private static Paint makePressStroke(int color) {
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(2.4f);
+        p.setColor(color);
+        return p;
+    }
+
+    private static int applyPressTint(int color, boolean night) {
+        int a = Color.alpha(color);
+        int r = Color.red(color);
+        int g = Color.green(color);
+        int b = Color.blue(color);
+        if (night) {
+            r = Math.min(255, r + Math.round((255 - r) * 0.22f));
+            g = Math.min(255, g + Math.round((255 - g) * 0.22f));
+            b = Math.min(255, b + Math.round((255 - b) * 0.22f));
+        } else {
+            r = Math.max(0, Math.round(r * 0.86f));
+            g = Math.max(0, Math.round(g * 0.86f));
+            b = Math.max(0, Math.round(b * 0.86f));
+        }
+        return Color.argb(a, r, g, b);
+    }
 
     private static int extractAmbientAccent(Bitmap art, int fallback) {
         if (art == null || art.isRecycled()) return fallback;
@@ -1651,10 +2068,13 @@ public final class CarDisplayGlCompositor {
     }
 
     private static void drawMediaVectorTransport(
-            Canvas c, float cx, float cy, float r, int bgColor, int fgColor, int iconKind) {
+            Canvas c, float cx, float cy, float r, int bgColor, int fgColor, int iconKind, Paint ringStroke) {
         Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
         bg.setColor(bgColor);
         c.drawCircle(cx, cy, r, bg);
+        if (ringStroke != null) {
+            c.drawCircle(cx, cy, r - 1f, ringStroke);
+        }
 
         Paint fg = new Paint(Paint.ANTI_ALIAS_FLAG);
         fg.setColor(fgColor);
@@ -1782,6 +2202,8 @@ public final class CarDisplayGlCompositor {
                 float y2 = cy + (float) Math.sin(ang) * rad * 1.04f;
                 c.drawLine(x1, y1, x2, y2, p);
             }
+        } else if (kind == MEDIA_PILL_MUSIC) {
+            drawVectorMusicNote(c, cx, cy, rad * 0.95f, color);
         }
     }
 
@@ -2023,7 +2445,9 @@ public final class CarDisplayGlCompositor {
         int focusedSlot = CarDisplayController.getLastFocusedSlot();
         boolean homeOpen = homeOverlayVisible;
         boolean night = nightMode;
-        String stateKey = quick[0] + "|" + quick[1] + "|" + sg.splitMode + "|" + batteryPct + "|" + focusedSlot + "|" + homeOpen + "|" + night;
+        int dockFocus = homeOpen ? CarDisplayLayout.DOCK_SLOT_NONE : dockKnobFocusSlot;
+        String stateKey = quick[0] + "|" + quick[1] + "|" + sg.splitMode + "|" + batteryPct
+            + "|" + focusedSlot + "|" + homeOpen + "|" + night + "|" + dockFocus;
         if (minuteBucket == lastDockMinuteBucket && stateKey.equals(lastDockStateKey)) {
             return;
         }
@@ -2051,11 +2475,12 @@ public final class CarDisplayGlCompositor {
         divider.setStrokeWidth(1.5f);
         canvas.drawLine(dockW - 1f, 0f, dockW - 1f, dockH, divider);
 
-        // 1. Top Status Zone (0.00..0.17): Big CarPlay Clock + Signal Bars + Battery %
+        // 1. Top Status Zone (0.00..0.17): Big CarPlay Clock + Live Status Dot + Battery Capsule
         Paint clockPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         clockPaint.setTextAlign(Paint.Align.CENTER);
         clockPaint.setColor(night ? Color.WHITE : Color.rgb(17, 24, 39));
-        clockPaint.setFakeBoldText(true);
+        clockPaint.setTypeface(TF_BOLD);
+        clockPaint.setFontFeatureSettings("tnum");
         clockPaint.setTextSize(Math.max(32f, dockW * 0.265f));
         canvas.drawText(minute, dockW * 0.5f, dockH * 0.082f, clockPaint);
 
@@ -2064,19 +2489,27 @@ public final class CarDisplayGlCompositor {
         // 2. Quick Slot 1 (Left Map App, 0.17..0.33) & Quick Slot 2 (Right Music App, 0.33..0.49)
         drawDockAppIconSlot(
             canvas, dockW, dockH, 0.25f, appIcons[0], quick[0],
-            Color.rgb(10, 132, 255), focusedSlot == CarDisplayLayout.SLOT_PRIMARY, night);
+            Color.rgb(10, 132, 255), focusedSlot == CarDisplayLayout.SLOT_PRIMARY,
+            dockFocus == CarDisplayLayout.DOCK_SLOT_QUICK_1, night);
         drawDockAppIconSlot(
             canvas, dockW, dockH, 0.41f, appIcons[1], quick[1],
-            Color.rgb(48, 209, 88), sg.splitMode && focusedSlot == CarDisplayLayout.SLOT_SECONDARY, night);
+            Color.rgb(48, 209, 88), sg.splitMode && focusedSlot == CarDisplayLayout.SLOT_SECONDARY,
+            dockFocus == CarDisplayLayout.DOCK_SLOT_QUICK_2, night);
 
         // 3. Split / Fullscreen Toggle (0.49..0.65)
-        drawDockSplitToggleButton(canvas, dockW, dockH, 0.57f, sg.splitMode, night);
+        drawDockSplitToggleButton(
+            canvas, dockW, dockH, 0.57f, sg.splitMode,
+            dockFocus == CarDisplayLayout.DOCK_SLOT_SPLIT_TOGGLE, night);
 
         // 4. Vector Back Button (0.65..0.81)
-        drawDockBackButton(canvas, dockW, dockH, 0.73f, night);
+        drawDockBackButton(
+            canvas, dockW, dockH, 0.73f,
+            dockFocus == CarDisplayLayout.DOCK_SLOT_BACK, night);
 
         // 5. Apple CarPlay 3x3 App Grid Home Button (0.81..0.98)
-        drawDockCarPlayHomeGrid(canvas, dockW, dockH, 0.895f, homeOpen, night);
+        drawDockCarPlayHomeGrid(
+            canvas, dockW, dockH, 0.895f, homeOpen,
+            dockFocus == CarDisplayLayout.DOCK_SLOT_HOME, night);
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, dockTexId);
         if (!dockTexAllocated) {
@@ -2089,33 +2522,85 @@ public final class CarDisplayGlCompositor {
     }
 
     private static void drawStatusSignalAndBattery(Canvas canvas, int dockW, float cy, int batteryPct, boolean night) {
-        Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        float startX = dockW * 0.18f;
-        for (int i = 0; i < 4; i++) {
-            barPaint.setColor(i < 3
-                ? (night ? Color.rgb(48, 209, 88) : Color.rgb(34, 197, 94))
-                : (night ? Color.rgb(120, 136, 160) : Color.rgb(148, 163, 184)));
-            float bw = Math.max(4f, dockW * 0.03f);
-            float bh = (i + 1) * 4.5f;
-            float bx = startX + i * (bw + 3.5f);
-            canvas.drawRoundRect(new RectF(bx, cy + 9f - bh, bx + bw, cy + 9f), 2f, 2f, barPaint);
-        }
+        boolean lowBat = batteryPct >= 0 && batteryPct <= 20;
+        String batText = batteryPct >= 0 ? (batteryPct + "%") : "--";
 
-        String batText = batteryPct >= 0 ? (batteryPct + "%") : "5G";
         Paint batPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         batPaint.setTextAlign(Paint.Align.LEFT);
-        batPaint.setFakeBoldText(true);
-        batPaint.setTextSize(Math.max(18f, dockW * 0.125f));
-        batPaint.setColor(batteryPct >= 0 && batteryPct <= 20
+        batPaint.setTypeface(TF_SEMIBOLD);
+        batPaint.setFontFeatureSettings("tnum");
+        batPaint.setTextSize(Math.max(17f, dockW * 0.118f));
+        batPaint.setColor(lowBat
             ? Color.rgb(255, 149, 0)
             : (night ? Color.rgb(208, 222, 242) : Color.rgb(55, 65, 81)));
-        canvas.drawText(batText, dockW * 0.50f, cy + 8f, batPaint);
+
+        float dotR = 4.5f;
+        float capW = Math.max(24f, dockW * 0.17f);
+        float capH = Math.max(13f, capW * 0.52f);
+        float nubW = 2.8f;
+        float gap = 6f;
+        float textW = batPaint.measureText(batText);
+        float totalW = (dotR * 2f) + gap + capW + nubW + gap + textW;
+        float x = (dockW - totalW) * 0.5f;
+
+        // Live connected status dot (replaces static fake signal bars)
+        Paint dotP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        dotP.setColor(night ? Color.rgb(48, 209, 88) : Color.rgb(22, 163, 74));
+        canvas.drawCircle(x + dotR, cy, dotR, dotP);
+        x += dotR * 2f + gap;
+
+        // Vector battery capsule
+        RectF body = new RectF(x, cy - capH * 0.5f, x + capW, cy + capH * 0.5f);
+        Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+        outline.setStyle(Paint.Style.STROKE);
+        outline.setStrokeWidth(1.8f);
+        outline.setColor(lowBat
+            ? Color.rgb(255, 149, 0)
+            : (night ? Color.argb(175, 208, 222, 242) : Color.argb(175, 55, 65, 81)));
+        canvas.drawRoundRect(body, 3.5f, 3.5f, outline);
+
+        Paint nub = new Paint(Paint.ANTI_ALIAS_FLAG);
+        nub.setColor(outline.getColor());
+        canvas.drawRoundRect(new RectF(body.right + 1f, cy - capH * 0.24f, body.right + 1f + nubW, cy + capH * 0.24f), 1.4f, 1.4f, nub);
+
+        int pct = batteryPct >= 0 ? Math.max(4, Math.min(100, batteryPct)) : 65;
+        float inset = 2.5f;
+        float fillW = Math.max(2f, (capW - inset * 2f) * (pct / 100f));
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setColor(lowBat
+            ? Color.rgb(255, 149, 0)
+            : (night ? Color.rgb(48, 209, 88) : Color.rgb(22, 163, 74)));
+        canvas.drawRoundRect(new RectF(body.left + inset, body.top + inset, body.left + inset + fillW, body.bottom - inset), 1.8f, 1.8f, fill);
+
+        x = body.right + nubW + gap;
+        Paint.FontMetrics fm = batPaint.getFontMetrics();
+        float textY = cy - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(batText, x, textY, batPaint);
+    }
+
+    private static void drawDockKnobFocusHalo(Canvas canvas, int dockW, RectF target, float radius) {
+        RectF halo = new RectF(
+            Math.max(4f, target.left - 5f),
+            Math.max(4f, target.top - 5f),
+            Math.min(dockW - 4f, target.right + 5f),
+            target.bottom + 5f);
+        Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        glow.setStyle(Paint.Style.STROKE);
+        glow.setStrokeWidth(9f);
+        glow.setColor(Color.argb(95, 46, 184, 255));
+        canvas.drawRoundRect(halo, radius + 4f, radius + 4f, glow);
+
+        Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ring.setStyle(Paint.Style.STROKE);
+        ring.setStrokeWidth(4.5f);
+        ring.setColor(Color.rgb(46, 184, 255));
+        canvas.drawRoundRect(halo, radius + 4f, radius + 4f, ring);
     }
 
     private static void drawDockAppIconSlot(
             Canvas canvas, int dockW, int dockH,
             float centerFracY, Bitmap iconBmp, String fallbackLabel,
-            int accentColor, boolean showActiveCapsule, boolean night) {
+            int accentColor, boolean showActiveCapsule, boolean knobFocused, boolean night) {
         float cy = dockH * centerFracY;
         float iconSize = Math.min(dockW * 0.54f, dockH * 0.115f);
         float left = (dockW - iconSize) * 0.5f;
@@ -2156,10 +2641,14 @@ public final class CarDisplayGlCompositor {
             float ty = cy - (fm.ascent + fm.descent) * 0.5f;
             canvas.drawText(fallbackLabel != null ? fallbackLabel : "App", dockW * 0.5f, ty, txt);
         }
+        if (knobFocused) {
+            drawDockKnobFocusHalo(canvas, dockW, dst, radius);
+        }
     }
 
     private static void drawDockSplitToggleButton(
-            Canvas canvas, int dockW, int dockH, float centerFracY, boolean splitMode, boolean night) {
+            Canvas canvas, int dockW, int dockH, float centerFracY,
+            boolean splitMode, boolean knobFocused, boolean night) {
         float cy = dockH * centerFracY;
         float w = dockW * 0.66f;
         float h = dockH * 0.115f;
@@ -2208,9 +2697,13 @@ public final class CarDisplayGlCompositor {
         lbl.setFakeBoldText(true);
         lbl.setTextSize(Math.max(20f, dockW * 0.145f));
         canvas.drawText(splitMode ? "分屏" : "全屏", dockW * 0.5f, cy + h * 0.36f, lbl);
+        if (knobFocused) {
+            drawDockKnobFocusHalo(canvas, dockW, pill, 22f);
+        }
     }
 
-    private static void drawDockBackButton(Canvas canvas, int dockW, int dockH, float centerFracY, boolean night) {
+    private static void drawDockBackButton(
+            Canvas canvas, int dockW, int dockH, float centerFracY, boolean knobFocused, boolean night) {
         float cy = dockH * centerFracY;
         float w = dockW * 0.66f;
         float h = dockH * 0.115f;
@@ -2241,10 +2734,14 @@ public final class CarDisplayGlCompositor {
         lbl.setFakeBoldText(true);
         lbl.setTextSize(Math.max(20f, dockW * 0.145f));
         canvas.drawText("返回", dockW * 0.5f, cy + h * 0.36f, lbl);
+        if (knobFocused) {
+            drawDockKnobFocusHalo(canvas, dockW, pill, 22f);
+        }
     }
 
     private static void drawDockCarPlayHomeGrid(
-            Canvas canvas, int dockW, int dockH, float centerFracY, boolean active, boolean night) {
+            Canvas canvas, int dockW, int dockH, float centerFracY,
+            boolean active, boolean knobFocused, boolean night) {
         float cy = dockH * centerFracY;
         float w = dockW * 0.66f;
         float h = dockH * 0.12f;
@@ -2272,6 +2769,9 @@ public final class CarDisplayGlCompositor {
                 float y = startY + r * (dotSize + gap);
                 canvas.drawRoundRect(new RectF(x, y, x + dotSize, y + dotSize), 3.5f, 3.5f, dot);
             }
+        }
+        if (knobFocused) {
+            drawDockKnobFocusHalo(canvas, dockW, pill, 24f);
         }
     }
 
@@ -2369,7 +2869,10 @@ public final class CarDisplayGlCompositor {
             glHandler.removeCallbacks(throttledRenderRunnable);
             glHandler.removeCallbacks(staticRepaintRunnable);
             glHandler.removeCallbacks(mediaRepaintRunnable);
+            glHandler.removeCallbacks(focusAnimRunnable);
         }
+        focusAnimActive = false;
+        focusAnimScheduled = false;
         if (virtualDisplaySurface != null) {
             try { virtualDisplaySurface.release(); } catch (Throwable ignored) {}
             virtualDisplaySurface = null;
@@ -2412,6 +2915,10 @@ public final class CarDisplayGlCompositor {
             if (dockProgramId != 0) {
                 GLES20.glDeleteProgram(dockProgramId);
                 dockProgramId = 0;
+            }
+            if (focusProgramId != 0) {
+                GLES20.glDeleteProgram(focusProgramId);
+                focusProgramId = 0;
             }
             EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
             if (eglSurface != EGL14.EGL_NO_SURFACE) {

@@ -4690,6 +4690,23 @@ public final class ProbeTests {
         // Round 156 (v0.4.26): UID 2000 daemon self-upgrade APK path validation & detached respawn shell script
         runRound156Tests();
         runRound157Tests();
+        // Round 158 (v0.4.28): Telephony media handoff, modesChanged phoneCall, RTCP Sync PT=84, controlPort
+        runRound158Tests();
+        // Round 159 (v0.4.29): PCM soft-knee peak limiter & telephony start-block diagnostics
+        runRound159Tests();
+        // Round 160 (v0.4.30): 48kHz->16kHz telephony uplink resampler & comm voice overlay mixer
+        runRound160Tests();
+        // Round 161 (v0.4.31): Samsung MODE_CALL_REDIRECT guard policy
+        runRound161Tests();
+        runRound162Tests();
+        // Round 163 (v0.4.33): -12 dB WeChat->nav ducking, CarPlay duckAudio/unduckAudio, iDrive Dock focus & 35% area cap
+        runRound163Tests();
+        // Round 164 (v0.4.34): Mode-aware onboarding evaluator & Right Media Card standby quick-music touch map
+        runRound164Tests();
+        // Round 165 (v0.5.0): Multi-brand headunit profile matrix, per-vehicle HAP slot isolation & mDNS endpoint candidate ordering
+        runRound165Tests();
+        runRound166Tests();
+        runRound167Tests();
     }
 
     private static String bytesToHex(byte[] data) {
@@ -15940,6 +15957,678 @@ public final class ProbeTests {
             "R157: KnobFocusNavigator traverses rotary CW and directional right/down tilts accurately");
         ok(nav.currentNode(1400L + dev.carbridge.probe.domain.KnobFocusNavigator.DEFAULT_TIMEOUT_MS + 1L) == null,
             "R157: KnobFocusNavigator expires focus ring cleanly after inactivity timeout");
+    }
+
+    private static void runRound158Tests() throws Exception {
+        // 1. modesChanged phoneCallActive (appStateID=2 entity=1 vs entity=0)
+        byte[] callOnPlist = RtspMessage.buildModesChangedPlist(true, true, true);
+        java.util.Map<String, Object> callOnRoot = BinaryPlistReader.parseRootDict(callOnPlist);
+        ok(callOnRoot != null && "modesChanged".equals(callOnRoot.get("type")),
+            "R158: buildModesChangedPlist(true, true, true) produces modesChanged bplist");
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> callOnParams = (java.util.Map<String, Object>) callOnRoot.get("params");
+        @SuppressWarnings("unchecked")
+        java.util.List<java.util.Map<String, Object>> callOnStates =
+            (java.util.List<java.util.Map<String, Object>>) callOnParams.get("appStates");
+        Long phoneEntityOn = null;
+        for (java.util.Map<String, Object> st : callOnStates) {
+            if (Long.valueOf(2L).equals(BinaryPlistReader.getLong(st, "appStateID"))) {
+                phoneEntityOn = BinaryPlistReader.getLong(st, "entity");
+            }
+        }
+        ok(Long.valueOf(1L).equals(phoneEntityOn),
+            "R158: modesChanged with phoneCallActive=true sets appStateID=2 entity=1 (Controller)");
+
+        byte[] callOffPlist = RtspMessage.buildModesChangedPlist(true, true, false);
+        java.util.Map<String, Object> callOffRoot = BinaryPlistReader.parseRootDict(callOffPlist);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> callOffParams = (java.util.Map<String, Object>) callOffRoot.get("params");
+        @SuppressWarnings("unchecked")
+        java.util.List<java.util.Map<String, Object>> callOffStates =
+            (java.util.List<java.util.Map<String, Object>>) callOffParams.get("appStates");
+        Long phoneEntityOff = null;
+        for (java.util.Map<String, Object> st : callOffStates) {
+            if (Long.valueOf(2L).equals(BinaryPlistReader.getLong(st, "appStateID"))) {
+                phoneEntityOff = BinaryPlistReader.getLong(st, "entity");
+            }
+        }
+        ok(Long.valueOf(0L).equals(phoneEntityOff),
+            "R158: modesChanged with phoneCallActive=false clears appStateID=2 entity=0");
+
+        // 2. MainHighAudio (type=102) stream-scoped TEARDOWN plist for telephony handoff
+        byte[] tdMain = RtspMessage.buildMainAudioTeardownPlist(102L);
+        java.util.Map<String, Object> tdMainRoot = BinaryPlistReader.parseRootDict(tdMain);
+        @SuppressWarnings("unchecked")
+        java.util.List<java.util.Map<String, Object>> tdMainStreams =
+            (java.util.List<java.util.Map<String, Object>>) tdMainRoot.get("streams");
+        ok(tdMainStreams != null && tdMainStreams.size() == 1
+                && Long.valueOf(102L).equals(BinaryPlistReader.getLong(tdMainStreams.get(0), "type"))
+                && Long.valueOf(102L).equals(BinaryPlistReader.getLong(tdMainStreams.get(0), "streamConnectionID")),
+            "R158: buildMainAudioTeardownPlist encodes type=102 with streamConnectionID");
+        byte[] tdMainNoConn = RtspMessage.buildMainAudioTeardownPlist(0L);
+        @SuppressWarnings("unchecked")
+        java.util.List<java.util.Map<String, Object>> tdMainNoConnStreams =
+            (java.util.List<java.util.Map<String, Object>>) BinaryPlistReader.parseRootDict(tdMainNoConn).get("streams");
+        ok(tdMainNoConnStreams != null && tdMainNoConnStreams.size() == 1
+                && !tdMainNoConnStreams.get(0).containsKey("streamConnectionID"),
+            "R158 Negative invariant: buildMainAudioTeardownPlist(0) omits streamConnectionID");
+
+        // 3. Telephony latency samples & RTCP Sync PT=84 packet
+        ok(dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeLatencySamples(16000) == 1600
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeLatencySamples(24000) == 2400
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeLatencySamples(0) == 1600,
+            "R158: computeLatencySamples returns 100ms sample count for 16kHz/24kHz and safe fallback");
+        byte[] syncFirst = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.buildTelephonyRtcpSyncPacket(
+            true, 65536L, 0x0102030405060708L, 65536L + 1600L);
+        byte[] syncNext = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.buildTelephonyRtcpSyncPacket(
+            false, 65536L + 16000L, 0x0102030405060708L, 65536L + 17600L);
+        ok(syncFirst != null && syncFirst.length == 20
+                && syncFirst[0] == (byte) 0x90 && syncFirst[1] == (byte) 0xD4
+                && syncNext != null && syncNext.length == 20
+                && syncNext[0] == (byte) 0x80 && syncNext[1] == (byte) 0xD4,
+            "R158: buildTelephonyRtcpSyncPacket builds 20-byte AirPlay RTCP Sync PT=84 (0x90 first / 0x80 periodic)");
+
+        // 4. Telephony SETUP plist controlPort inclusion vs omission
+        dev.carbridge.probe.domain.CarPlayTelephonyProtocol.TelephonyStreamSpec spec16 =
+            new dev.carbridge.probe.domain.CarPlayTelephonyProtocol.TelephonyStreamSpec(
+                100, dev.carbridge.probe.domain.CarPlayMicProtocol.MicFormat.OPUS_16);
+        byte[] setupWithCtrl = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.buildTelephonySetupPlist(
+            spec16, 504L, 48123, 44100);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> sWithCtrl =
+            (java.util.Map<String, Object>) ((java.util.List<?>) BinaryPlistReader.parseRootDict(setupWithCtrl).get("streams")).get(0);
+        byte[] setupNoCtrl = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.buildTelephonySetupPlist(
+            spec16, 504L, 48123, 0);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> sNoCtrl =
+            (java.util.Map<String, Object>) ((java.util.List<?>) BinaryPlistReader.parseRootDict(setupNoCtrl).get("streams")).get(0);
+        ok(Long.valueOf(44100L).equals(BinaryPlistReader.getLong(sWithCtrl, "controlPort"))
+                && !sNoCtrl.containsKey("controlPort"),
+            "R158: buildTelephonySetupPlist includes controlPort when > 0 and omits it when 0");
+    }
+
+    private static void runRound159Tests() {
+        // 1. AudioPcmProcessor soft-knee peak limiter: bit-exact pass-through below -6 dBFS, smooth tame on 0 dBFS peaks
+        short[] input = new short[] { 0, 5000, -5000, 16384, -16384, 24000, 32767, -32768 };
+        byte[] pcm = new byte[input.length * 2];
+        for (int i = 0; i < input.length; i++) {
+            pcm[i * 2] = (byte) (input[i] & 0xFF);
+            pcm[i * 2 + 1] = (byte) ((input[i] >>> 8) & 0xFF);
+        }
+        AudioPcmProcessor.applySoftPeakLimiterPcm16Le(pcm, 0, pcm.length);
+        short[] out = new short[input.length];
+        for (int i = 0; i < input.length; i++) {
+            out[i] = (short) ((pcm[i * 2] & 0xFF) | (pcm[i * 2 + 1] << 8));
+        }
+        ok(out[0] == 0 && out[1] == 5000 && out[2] == -5000
+                && out[3] == 16384 && out[4] == -16384,
+            "R159: soft-knee peak limiter leaves samples at or below -6 dBFS (16384) bit-for-bit untouched");
+        ok(out[5] > 16384 && out[5] < 24000
+                && out[6] > out[5] && out[6] >= 22000 && out[6] <= 26500
+                && out[7] <= -22000 && out[7] >= -26500,
+            "R159: soft-knee peak limiter smoothly tames 0 dBFS navigation peaks while preserving sign and monotonicity");
+
+        // 2. StreamSetupProbe telephony start-block diagnostics
+        String reason = StreamSetupProbe.describeTelephonyStartBlockReason();
+        ok(reason != null && !reason.isEmpty() && !"ready".equals(reason),
+            "R159: describeTelephonyStartBlockReason reports non-empty reason when no RTSP session is active");
+    }
+
+    private static void runRound160Tests() {
+        // 1. 48 kHz -> 16 kHz (3:1) mono decimation: 1920 bytes (20 ms @ 48 kHz) -> 640 bytes (20 ms @ 16 kHz)
+        int srcSamples = 960;
+        byte[] sine48k = new byte[srcSamples * 2];
+        for (int i = 0; i < srcSamples; i++) {
+            short s = (short) Math.round(16000.0 * Math.sin(2.0 * Math.PI * 1000.0 * i / 48000.0));
+            sine48k[i * 2] = (byte) (s & 0xFF);
+            sine48k[i * 2 + 1] = (byte) ((s >>> 8) & 0xFF);
+        }
+        byte[] down16k = AudioPcmProcessor.resamplePcm16LeToMono(sine48k, sine48k.length, 48000, 1, 16000);
+        ok(down16k.length == 640,
+            "R160: 48 kHz -> 16 kHz mono decimation converts 1920 bytes to exact 640 bytes (20 ms @ 16 kHz)");
+        int peak16k = 0;
+        int zeroCrossings = 0;
+        int prevSample = 0;
+        for (int i = 0; i + 1 < down16k.length; i += 2) {
+            short s = (short) ((down16k[i] & 0xFF) | (down16k[i + 1] << 8));
+            int abs = Math.abs((int) s);
+            if (abs > peak16k) peak16k = abs;
+            if (i > 0 && ((prevSample <= 0 && s > 0) || (prevSample >= 0 && s < 0))) {
+                zeroCrossings++;
+            }
+            prevSample = s;
+        }
+        ok(peak16k >= 14000 && peak16k <= 16500 && zeroCrossings >= 38 && zeroCrossings <= 42,
+            "R160: 1 kHz sine wave preserves amplitude and 1 kHz pitch (40 zero-crossings/20ms) after 48k->16k decimation");
+
+        // 2. Passthrough & 48 kHz -> 8 kHz & stereo downmix
+        byte[] pass16k = AudioPcmProcessor.resamplePcm16LeToMono(down16k, down16k.length, 16000, 1, 16000);
+        ok(pass16k == down16k, "R160: 16 kHz mono passthrough is zero-copy");
+        byte[] down8k = AudioPcmProcessor.resamplePcm16LeToMono(sine48k, sine48k.length, 48000, 1, 8000);
+        ok(down8k.length == 320, "R160: 48 kHz -> 8 kHz mono decimation produces exact 320 bytes");
+        byte[] stereo = new byte[] {
+            (byte) (1000 & 0xFF), (byte) (1000 >>> 8),
+            (byte) (3000 & 0xFF), (byte) (3000 >>> 8)
+        };
+        byte[] monoFromStereo = AudioPcmProcessor.resamplePcm16LeToMono(stereo, stereo.length, 16000, 2, 16000);
+        short avgSample = (short) ((monoFromStereo[0] & 0xFF) | (monoFromStereo[1] << 8));
+        ok(monoFromStereo.length == 2 && avgSample == 2000,
+            "R160: stereo-to-mono downmix averages L/R channels cleanly");
+
+        // 3. Comm overlay audibility check & 6 dB ducking + int16 saturation mixer
+        byte[] silent = new byte[16];
+        ok(!AudioPcmProcessor.hasAudiblePcm16Le(silent, 0, silent.length, 8),
+            "R160: silent buffer reports hasAudiblePcm16Le=false");
+        byte[] bg = new byte[6];
+        byte[] fg = new byte[6];
+        short[] bgVals = new short[] { 10000, 30000, -30000 };
+        short[] fgVals = new short[] { 4000, 25000, -25000 };
+        for (int i = 0; i < 3; i++) {
+            bg[i * 2] = (byte) (bgVals[i] & 0xFF);
+            bg[i * 2 + 1] = (byte) ((bgVals[i] >>> 8) & 0xFF);
+            fg[i * 2] = (byte) (fgVals[i] & 0xFF);
+            fg[i * 2 + 1] = (byte) ((fgVals[i] >>> 8) & 0xFF);
+        }
+        ok(AudioPcmProcessor.hasAudiblePcm16Le(fg, 0, fg.length, 8),
+            "R160: active comm buffer reports hasAudiblePcm16Le=true");
+        AudioPcmProcessor.mixCommOverlayPcm16Le(bg, fg, bg.length);
+        short m0 = (short) ((bg[0] & 0xFF) | (bg[1] << 8));
+        short m1 = (short) ((bg[2] & 0xFF) | (bg[3] << 8));
+        short m2 = (short) ((bg[4] & 0xFF) | (bg[5] << 8));
+        ok(m0 == 9000 && m1 == Short.MAX_VALUE && m2 == Short.MIN_VALUE,
+            "R160: comm overlay mixer ducks background by 0.5x and saturates cleanly at int16 bounds");
+    }
+
+    private static void runRound161Tests() {
+        ok(!dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectMode("samsung")
+                && !dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectMode("Samsung")
+                && !dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectMode(" SAMSUNG "),
+            "R161: Samsung devices skip MODE_CALL_REDIRECT to keep local microphone active when HAL drops TYPE_TELEPHONY TX");
+        ok(dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectMode("Google")
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectMode("Xiaomi")
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectMode(null),
+            "R161: non-Samsung devices keep MODE_CALL_REDIRECT enabled");
+    }
+
+    private static void runRound162Tests() {
+        // 1. type=101 AltAudio codec resolution: BMW OPUS/48000/1 (0x40000000), AAC-LC fallback, unsupported rejection
+        CarPlayAudioStreamer.NavAudioFormatSpec opusSpec =
+            CarPlayAudioStreamer.resolveNavAudioSpec(0x40000000L);
+        ok(opusSpec != null && opusSpec.opus
+                && opusSpec.formatMask == CarPlayAudioStreamer.AUDIO_FORMAT_OPUS_48K_MONO
+                && opusSpec.compressionType == CarPlayAudioStreamer.COMPRESSION_TYPE_OPUS
+                && opusSpec.sampleRateHz == 48_000
+                && opusSpec.channelCount == 1
+                && opusSpec.samplesPerFrame == 960,
+            "R162: 0x40000000 resolves to OPUS/48000/1 (ct=8, spf=960) for BMW MGU AltAudio");
+
+        CarPlayAudioStreamer.NavAudioFormatSpec aacSpec =
+            CarPlayAudioStreamer.resolveNavAudioSpec(0x00800000L);
+        ok(aacSpec != null && !aacSpec.opus
+                && aacSpec.compressionType == CarPlayAudioStreamer.COMPRESSION_TYPE_AAC_LC
+                && aacSpec.channelCount == 2
+                && aacSpec.samplesPerFrame == 1024,
+            "R162: 0x00800000 resolves to AAC-LC/48000/2 (ct=4, spf=1024)");
+
+        ok(CarPlayAudioStreamer.resolveNavAudioSpec(0x00000010L) == null
+                && CarPlayAudioStreamer.resolveNavAudioSpec(0L) == null,
+            "R162: unsupported nav audio format masks return null to stay on type=102");
+
+        // 2. buildNavAudioSetupPlist emits ct=8, spf=960, sr=48000, controlPort for 0x40000000
+        byte[] opusPlist = CarPlayAudioStreamer.buildNavAudioSetupPlist(153L, new byte[32], 0x40000000L, 51234);
+        java.util.Map<String, Object> opusDict = BinaryPlistReader.parseRootDict(opusPlist);
+        java.util.Map<?, ?> opusS0 = (java.util.Map<?, ?>) ((List<?>) opusDict.get("streams")).get(0);
+        ok(((Number) opusS0.get("type")).intValue() == 101
+                && "default".equals(opusS0.get("audioType"))
+                && ((Number) opusS0.get("audioFormat")).longValue() == 0x40000000L
+                && ((Number) opusS0.get("ct")).intValue() == 8
+                && ((Number) opusS0.get("spf")).intValue() == 960
+                && ((Number) opusS0.get("sr")).intValue() == 48_000
+                && ((Number) opusS0.get("controlPort")).intValue() == 51234,
+            "R162: buildNavAudioSetupPlist encodes OPUS/48000/1 ct=8 spf=960 sr=48000 controlPort");
+
+        // 3. Stereo-to-mono PCM16 downmix (960 stereo frames = 3840B -> 960 mono frames = 1920B)
+        byte[] stereo = new byte[3840];
+        for (int i = 0; i < 960; i++) {
+            short l = (short) ((i % 2 == 0) ? 10000 : -6000);
+            short r = (short) ((i % 2 == 0) ? 2000 : -2000);
+            stereo[i * 4] = (byte) (l & 0xFF);
+            stereo[i * 4 + 1] = (byte) ((l >>> 8) & 0xFF);
+            stereo[i * 4 + 2] = (byte) (r & 0xFF);
+            stereo[i * 4 + 3] = (byte) ((r >>> 8) & 0xFF);
+        }
+        byte[] monoOut = new byte[1920];
+        int monoBytes = AudioPcmProcessor.downmixStereoToMonoPcm16Le(stereo, 0, stereo.length, monoOut);
+        short s0 = (short) ((monoOut[0] & 0xFF) | (monoOut[1] << 8));
+        short s1 = (short) ((monoOut[2] & 0xFF) | (monoOut[3] << 8));
+        ok(monoBytes == 1920 && s0 == 6000 && s1 == -4000,
+            "R162: downmixStereoToMonoPcm16Le converts 3840B stereo to 1920B mono accurately");
+    }
+
+    private static void runRound163Tests() {
+        // 1. -12 dB attenuation (shiftBits=2 -> 0.25x) and 4-arg comm overlay mixer
+        byte[] navPcm = new byte[4];
+        short n0 = 16000;
+        short n1 = -12000;
+        navPcm[0] = (byte) (n0 & 0xFF);
+        navPcm[1] = (byte) ((n0 >>> 8) & 0xFF);
+        navPcm[2] = (byte) (n1 & 0xFF);
+        navPcm[3] = (byte) ((n1 >>> 8) & 0xFF);
+        AudioPcmProcessor.attenuatePcm16Le(navPcm, 0, navPcm.length, 2);
+        short a0 = (short) ((navPcm[0] & 0xFF) | (navPcm[1] << 8));
+        short a1 = (short) ((navPcm[2] & 0xFF) | (navPcm[3] << 8));
+        ok(a0 == 4000 && a1 == -3000,
+            "R163: attenuatePcm16Le(shift=2) ducks nav PCM by -12 dB (0.25x)");
+
+        byte[] bg = new byte[4];
+        byte[] fg = new byte[4];
+        short bg0 = 16000;
+        short fg0 = 5000;
+        bg[0] = (byte) (bg0 & 0xFF);
+        bg[1] = (byte) ((bg0 >>> 8) & 0xFF);
+        fg[0] = (byte) (fg0 & 0xFF);
+        fg[1] = (byte) ((fg0 >>> 8) & 0xFF);
+        AudioPcmProcessor.mixCommOverlayPcm16Le(bg, fg, 4, 2);
+        short mixed0 = (short) ((bg[0] & 0xFF) | (bg[1] << 8));
+        ok(mixed0 == 9000,
+            "R163: 4-arg mixCommOverlayPcm16Le(..., 2) ducks bg to 0.25x (-12 dB) + fg (4000+5000=9000)");
+
+        // 2. CarPlay POST /command duckAudio / unduckAudio binary plist
+        byte[] duckPlist = RtspMessage.buildDuckAudioCommandPlist(true, 300);
+        java.util.Map<String, Object> duckDict = BinaryPlistReader.parseRootDict(duckPlist);
+        java.util.Map<?, ?> duckParams = (java.util.Map<?, ?>) duckDict.get("params");
+        ok("duckAudio".equals(duckDict.get("type"))
+                && duckParams != null
+                && ((Number) duckParams.get("durationMs")).intValue() == 300,
+            "R163: buildDuckAudioCommandPlist(true, 300) encodes type=duckAudio + params.durationMs=300");
+
+        byte[] unduckPlist = RtspMessage.buildDuckAudioCommandPlist(false, 500);
+        java.util.Map<String, Object> unduckDict = BinaryPlistReader.parseRootDict(unduckPlist);
+        java.util.Map<?, ?> unduckParams = (java.util.Map<?, ?>) unduckDict.get("params");
+        ok("unduckAudio".equals(unduckDict.get("type"))
+                && unduckParams != null
+                && ((Number) unduckParams.get("durationMs")).intValue() == 500,
+            "R163: buildDuckAudioCommandPlist(false, 500) encodes type=unduckAudio + params.durationMs=500");
+
+        // 3. Left Dock iDrive rotary focus sequence & wrap-around
+        int sInitCw = CarDisplayLayout.advanceDockFocusSlot(
+            CarDisplayLayout.DOCK_SLOT_NONE, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN);
+        int sInitCcw = CarDisplayLayout.advanceDockFocusSlot(
+            CarDisplayLayout.DOCK_SLOT_NONE, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP);
+        int sStep2 = CarDisplayLayout.advanceDockFocusSlot(
+            sInitCw, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN);
+        int sStep3 = CarDisplayLayout.advanceDockFocusSlot(
+            sStep2, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN);
+        int sStep4 = CarDisplayLayout.advanceDockFocusSlot(
+            sStep3, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN);
+        int sStep5 = CarDisplayLayout.advanceDockFocusSlot(
+            sStep4, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN);
+        int sWrap = CarDisplayLayout.advanceDockFocusSlot(
+            sStep5, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN);
+        ok(sInitCw == CarDisplayLayout.DOCK_SLOT_QUICK_1
+                && sInitCcw == CarDisplayLayout.DOCK_SLOT_HOME
+                && sStep2 == CarDisplayLayout.DOCK_SLOT_QUICK_2
+                && sStep3 == CarDisplayLayout.DOCK_SLOT_SPLIT_TOGGLE
+                && sStep4 == CarDisplayLayout.DOCK_SLOT_BACK
+                && sStep5 == CarDisplayLayout.DOCK_SLOT_HOME
+                && sWrap == CarDisplayLayout.DOCK_SLOT_QUICK_1,
+            "R163: advanceDockFocusSlot cycles QUICK_1->QUICK_2->SPLIT->BACK->HOME and wraps cleanly");
+
+        // 4. KnobFocusNavigator 35% area cap rejects giant 50% map containers while keeping real buttons
+        List<dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode> rawNodes = new ArrayList<>();
+        rawNodes.add(new dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode(0, 0, 1000, 500, "map_container")); // 50% area -> excluded
+        rawNodes.add(new dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode(40, 40, 200, 140, "search_btn"));  // 1.6% area -> kept
+        List<dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode> filtered =
+            dev.carbridge.probe.domain.KnobFocusNavigator.sortAndFilterNodes(rawNodes, 1000, 1000);
+        ok(filtered.size() == 1 && "search_btn".equals(filtered.get(0).label),
+            "R163: KnobFocusNavigator excludes >35% background containers and keeps real clickable buttons");
+    }
+
+    private static void runRound164Tests() {
+        // 1. Virtual Display mode enforces Wireless Debugging as Step 1 before any other setup
+        dev.carbridge.probe.domain.OnboardingEvaluator.ModeEnvReport vdStep1 =
+            dev.carbridge.probe.domain.OnboardingEvaluator.evaluateModeEnvironment(
+                true, false, false, false, false, false, false, false);
+        ok(vdStep1.mode == dev.carbridge.probe.domain.OnboardingEvaluator.ProjectionMode.VIRTUAL_DISPLAY
+                && vdStep1.requiresWirelessAdbFirst
+                && !vdStep1.oneClickGrantAvailable
+                && !vdStep1.canSwitchToVirtualDirectly
+                && vdStep1.nextStepNumber == 1
+                && vdStep1.readyCount == 0
+                && vdStep1.totalCount == 6,
+            "R164: Virtual Display requires Wireless ADB first when daemon not ready");
+
+        // 2. Virtual Display mode unlocks one-click silent grant once daemon is active
+        dev.carbridge.probe.domain.OnboardingEvaluator.ModeEnvReport vdStep2 =
+            dev.carbridge.probe.domain.OnboardingEvaluator.evaluateModeEnvironment(
+                true, true, false, true, false, false, false, false);
+        ok(!vdStep2.requiresWirelessAdbFirst
+                && vdStep2.oneClickGrantAvailable
+                && vdStep2.canSwitchToVirtualDirectly
+                && vdStep2.nextStepNumber == 2
+                && vdStep2.readyCount == 2
+                && vdStep2.totalCount == 6,
+            "R164: Virtual Display offers one-click silent grant when daemon is connected and items remain");
+
+        // 3. Virtual Display fully ready
+        dev.carbridge.probe.domain.OnboardingEvaluator.ModeEnvReport vdReady =
+            dev.carbridge.probe.domain.OnboardingEvaluator.evaluateModeEnvironment(
+                true, true, true, true, true, true, true, true);
+        ok(!vdReady.requiresWirelessAdbFirst
+                && !vdReady.oneClickGrantAvailable
+                && vdReady.nextStepNumber == 0
+                && vdReady.readyCount == 6,
+            "R164: Virtual Display reports 6/6 ready with no remaining steps");
+
+        // 4. Pure Mirroring skips Wireless Debugging completely and guards Virtual switch when daemon absent
+        dev.carbridge.probe.domain.OnboardingEvaluator.ModeEnvReport pmNoDaemon =
+            dev.carbridge.probe.domain.OnboardingEvaluator.evaluateModeEnvironment(
+                false, false, false, true, true, false, true, true);
+        ok(pmNoDaemon.mode == dev.carbridge.probe.domain.OnboardingEvaluator.ProjectionMode.PURE_MIRROR
+                && !pmNoDaemon.requiresWirelessAdbFirst
+                && !pmNoDaemon.oneClickGrantAvailable
+                && !pmNoDaemon.canSwitchToVirtualDirectly
+                && pmNoDaemon.nextStepNumber == 0
+                && pmNoDaemon.readyCount == 4
+                && pmNoDaemon.totalCount == 4,
+            "R164: Pure Mirroring is 4/4 ready without Wireless ADB and guards switch to Virtual Display");
+
+        // 5. Pure Mirroring allows direct switch when daemon is already active
+        dev.carbridge.probe.domain.OnboardingEvaluator.ModeEnvReport pmWithDaemon =
+            dev.carbridge.probe.domain.OnboardingEvaluator.evaluateModeEnvironment(
+                false, true, false, false, false, false, false, false);
+        ok(!pmWithDaemon.requiresWirelessAdbFirst
+                && pmWithDaemon.canSwitchToVirtualDirectly
+                && pmWithDaemon.nextStepNumber == 1
+                && pmWithDaemon.readyCount == 0,
+            "R164: Pure Mirroring allows direct Virtual Display switch when daemon is already running");
+
+        // 6. Right Media Card standby quick-music pills touch mapping vs active session layout
+        int q1 = CarDisplayLayout.mapRightMediaCardTouch(250f, 360f, 960, 765, true);
+        int q2 = CarDisplayLayout.mapRightMediaCardTouch(700f, 360f, 960, 765, true);
+        int nonStandby = CarDisplayLayout.mapRightMediaCardTouch(250f, 360f, 960, 765, false);
+        int legacy4Arg = CarDisplayLayout.mapRightMediaCardTouch(250f, 360f, 960, 765);
+        int playBtn = CarDisplayLayout.mapRightMediaCardTouch(480f, 490f, 960, 765, true);
+        int screenBtn = CarDisplayLayout.mapRightMediaCardTouch(720f, 670f, 960, 765, true);
+        ok(q1 == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_1
+                && q2 == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_2
+                && nonStandby == CarDisplayLayout.MEDIA_BTN_NONE
+                && legacy4Arg == CarDisplayLayout.MEDIA_BTN_NONE
+                && playBtn == CarDisplayLayout.MEDIA_BTN_PLAY_PAUSE
+                && screenBtn == CarDisplayLayout.MEDIA_BTN_SCREEN_POWER,
+            "R164: mapRightMediaCardTouch exposes 2 standby quick-music pills only in standby mode");
+    }
+
+    private static void runRound165Tests() {
+        // 1. Multi-brand built-in profile catalog completeness and verified badge truthfulness
+        List<HeadunitProfileRegistry.HeadunitProfile> catalog = HeadunitProfileRegistry.loadBuiltInProfiles();
+        ok(catalog.size() >= 13, "R165: built-in headunit profile catalog has at least 13 profiles");
+        int verifiedCount = 0;
+        for (HeadunitProfileRegistry.HeadunitProfile p : catalog) {
+            if (p.verified) verifiedCount++;
+        }
+        HeadunitProfileRegistry.HeadunitProfile bmw = HeadunitProfileRegistry.byId("bmw_mgu");
+        HeadunitProfileRegistry.HeadunitProfile audi = HeadunitProfileRegistry.byId("audi_mib");
+        HeadunitProfileRegistry.HeadunitProfile mbux = HeadunitProfileRegistry.byId("mercedes_mbux");
+        HeadunitProfileRegistry.HeadunitProfile sync4 = HeadunitProfileRegistry.byId("lincoln_sync4");
+        HeadunitProfileRegistry.HeadunitProfile vw = HeadunitProfileRegistry.byId("vw_porsche_mib");
+        HeadunitProfileRegistry.HeadunitProfile gm = HeadunitProfileRegistry.byId("gm_cadillac");
+        HeadunitProfileRegistry.HeadunitProfile generic = HeadunitProfileRegistry.byId("generic_carplay");
+        ok(bmw != null && bmw.verified && verifiedCount == 1
+                && bmw.usesBmwVerifiedChannel4 && bmw.allowOutboundIap2
+                && !bmw.preferMdnsAirplay && !bmw.registerCarPlayMarkerUuid
+                && bmw.fallbackAirplayPorts.size() == 1 && bmw.fallbackAirplayPorts.get(0) == 7000,
+            "R165: bmw_mgu preserves verified real-vehicle baseline with zero regression");
+        ok(audi != null && vw != null && mbux != null && sync4 != null && gm != null && generic != null
+                && !mbux.allowOutboundIap2 && !sync4.allowOutboundIap2
+                && audi.preferMdnsAirplay && audi.registerCarPlayMarkerUuid && audi.supportsIpv6
+                && audi.fallbackAirplayPorts.contains(7001) && audi.fallbackAirplayPorts.contains(17000),
+            "R165: multi-brand strategy flags match Audi/VW/MBUX/SYNC4/GM/Generic quirks");
+
+        // 2. Auto-detect resolution via Bluetooth MAC/name and explicit user override
+        HeadunitProfileRegistry.HeadunitProfile rBmw = HeadunitProfileRegistry.resolveForSelection(
+            HeadunitProfileRegistry.PROFILE_AUTO, "BMW 95989", "AA:BB:CC:DD:62:36");
+        HeadunitProfileRegistry.HeadunitProfile rAudi = HeadunitProfileRegistry.resolveForSelection(
+            HeadunitProfileRegistry.PROFILE_AUTO, "Audi MMI 6318", "11:22:33:44:55:66");
+        HeadunitProfileRegistry.HeadunitProfile rMbux = HeadunitProfileRegistry.resolveForSelection(
+            HeadunitProfileRegistry.PROFILE_AUTO, "MBUX 12345", "11:22:33:44:55:77");
+        HeadunitProfileRegistry.HeadunitProfile rHonda = HeadunitProfileRegistry.resolveForSelection(
+            HeadunitProfileRegistry.PROFILE_AUTO, "HandsFreeLink", "11:22:33:44:55:88");
+        HeadunitProfileRegistry.HeadunitProfile rUnknown = HeadunitProfileRegistry.resolveForSelection(
+            HeadunitProfileRegistry.PROFILE_AUTO, "MyRandomBT", "11:22:33:44:55:99");
+        HeadunitProfileRegistry.HeadunitProfile rExplicit = HeadunitProfileRegistry.resolveForSelection(
+            "toyota_entune", "BMW 95989", "AA:BB:CC:DD:62:36");
+        ok("bmw_mgu".equals(rBmw.id)
+                && "audi_mib".equals(rAudi.id)
+                && "mercedes_mbux".equals(rMbux.id)
+                && "honda_connect".equals(rHonda.id)
+                && "generic_carplay".equals(rUnknown.id)
+                && "toyota_entune".equals(rExplicit.id),
+            "R165: resolveForSelection matches Bluetooth peers accurately and honors explicit overrides");
+
+        // 3. Per-vehicle HAP credential slot isolation (legacy BMW stays "default")
+        String slotLoopback = HeadunitProfileRegistry.resolveHapPairingSlot(true, "11:22:33:44:55:66", "audi_mib");
+        String slotBmw = HeadunitProfileRegistry.resolveHapPairingSlot(false, "AA:BB:CC:DD:62:36", "bmw_mgu");
+        String slotNull = HeadunitProfileRegistry.resolveHapPairingSlot(false, null, "generic_carplay");
+        String slotAudi = HeadunitProfileRegistry.resolveHapPairingSlot(false, "11:22:33:44:55:66", "audi_mib");
+        String slotVw = HeadunitProfileRegistry.resolveHapPairingSlot(false, "AA:BB:CC:DD:EE:FF", "vw_porsche_mib");
+        ok("loopback".equals(slotLoopback)
+                && "default".equals(slotBmw)
+                && "default".equals(slotNull)
+                && "car_112233445566".equals(slotAudi)
+                && "car_aabbccddeeff".equals(slotVw)
+                && !slotAudi.equals(slotVw),
+            "R165: resolveHapPairingSlot preserves default for BMW 62:36 while isolating other vehicles by MAC");
+
+        // 4. Multi-brand car hotspot recognition & endpoint candidate ordering
+        ok(TargetHostSelector.isLikelyCarHotspot("DIRECT-BMW 95989", "172.16.222.105", "172.16.222.97", null)
+                && TargetHostSelector.isLikelyCarHotspot("Audi_MMI_5G", "192.168.10.2", "192.168.10.1", null)
+                && TargetHostSelector.isLikelyCarHotspot("CustomCarAP", "192.168.43.2", "192.168.43.1", "CustomCarAP")
+                && TargetHostSelector.isLikelyCarHotspot("未知", "192.168.50.10", "192.168.50.2", null)
+                && !TargetHostSelector.isLikelyCarHotspot("Home-WiFi-5G", "192.168.1.50", "192.168.1.1", "DIRECT-BMW"),
+            "R165: isLikelyCarHotspot detects multi-brand car APs and saved SSIDs while rejecting home Wi-Fi");
+
+        List<String> audiHosts = TargetHostSelector.resolveCandidates(null, false, "192.168.10.2", "192.168.10.1");
+        List<TargetHostSelector.EndpointCandidate> audiEps = TargetHostSelector.buildEndpointCandidates(
+            null, 7000, audiHosts, "192.168.10.1", 17000, audi);
+        ok(!audiEps.isEmpty()
+                && "192.168.10.1".equals(audiEps.get(0).host)
+                && audiEps.get(0).port == 17000
+                && "mdns".equals(audiEps.get(0).source)
+                && audiEps.size() >= 4,
+            "R165: buildEndpointCandidates prioritizes live mDNS endpoint then primary & profile fallback ports");
+
+        List<String> bmwHosts = TargetHostSelector.resolveCandidates(null, true, "172.16.222.105", "172.16.222.97");
+        List<TargetHostSelector.EndpointCandidate> bmwEps = TargetHostSelector.buildEndpointCandidates(
+            null, 7000, bmwHosts, null, 0, bmw);
+        ok(!bmwEps.isEmpty()
+                && TargetHostSelector.BMW_HEAD_UNIT_IP.equals(bmwEps.get(0).host)
+                && bmwEps.get(0).port == 7000
+                && bmwEps.size() == bmwHosts.size(),
+            "R165: BMW MGU profile keeps 172.16.222.97:7000 strictly #1 without extra port bloat");
+
+        List<TargetHostSelector.EndpointCandidate> overrideEps = TargetHostSelector.buildEndpointCandidates(
+            "127.0.0.1", 7000, audiHosts, "192.168.10.1", 17000, audi);
+        ok(overrideEps.size() == 1 && "127.0.0.1".equals(overrideEps.get(0).host) && overrideEps.get(0).port == 7000,
+            "R165: explicit hostOverride takes strict precedence over mDNS and fallback ports");
+    }
+
+    private static void runRound166Tests() {
+        // 1. MediaControlPolicy: Apple Music & AndroidX Media3 detection vs legacy MediaSessionCompat
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.prefersNotificationOrSystemKey(
+                "com.apple.android.music", "androidx.media3.session.id.com.apple.android.music"),
+            "R166: Apple Music Media3 session routes through notification PendingIntent / system media key");
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.prefersNotificationOrSystemKey(
+                "com.apple.android.music.classical", ""),
+            "R166: Apple Music Classical is recognized even with empty session tag");
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.prefersNotificationOrSystemKey(
+                "com.example.media3player", "androidx.media3.session.id.player"),
+            "R166: Generic AndroidX Media3 session tag triggers notification/system routing");
+        ok(!dev.carbridge.probe.domain.MediaControlPolicy.prefersNotificationOrSystemKey(
+                "app.morphe.android.apps.youtube.music", "YouTubeMusic"),
+            "R166: Legacy YouTube Music session keeps direct TransportControls without double-triggering");
+
+        // 2. MediaControlPolicy: real Apple Music CN notification actions (excluding 随机播放/重复播放/自动播放)
+        String[] applePausedActions = {
+            "跳转到上一项", "播放", "跳转到下一项", "喜爱",
+            "随机播放", "重复播放", "自动播放", "添加到资料库", "创建电台"
+        };
+        int[] compact3 = {0, 1, 2};
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                applePausedActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PREVIOUS) == 0,
+            "R166: Apple Music CN notification resolves PREVIOUS -> index 0");
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                applePausedActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PLAY_PAUSE) == 1,
+            "R166: Apple Music CN notification resolves PLAY_PAUSE -> index 1 (播放)");
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                applePausedActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PLAY) == 1,
+            "R166: Apple Music CN notification resolves explicit PLAY -> index 1");
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                applePausedActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.NEXT) == 2,
+            "R166: Apple Music CN notification resolves NEXT -> index 2");
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                applePausedActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PAUSE) == -1,
+            "R166: Apple Music paused notification rejects explicit PAUSE instead of falsely toggling 播放/随机播放");
+
+        String[] applePlayingActions = {
+            "跳转到上一项", "暂停", "跳转到下一项", "随机播放", "重复播放"
+        };
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                applePlayingActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PAUSE) == 1
+                && dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                    applePlayingActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PLAY_PAUSE) == 1
+                && dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                    applePlayingActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PLAY) == -1,
+            "R166: Apple Music playing notification resolves PAUSE/PLAY_PAUSE -> index 1 and excludes 随机播放 for PLAY");
+
+        String[] unknownLocaleActions = {"BtnA", "BtnB", "BtnC", "Shuffle"};
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                unknownLocaleActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PREVIOUS) == 0
+                && dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                    unknownLocaleActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.PLAY_PAUSE) == 1
+                && dev.carbridge.probe.domain.MediaControlPolicy.resolveNotificationActionIndex(
+                    unknownLocaleActions, compact3, dev.carbridge.probe.domain.MediaControlPolicy.Command.NEXT) == 2,
+            "R166: Unrecognized locale safely falls back to EXTRA_COMPACT_ACTIONS [0,1,2]");
+
+        // 3. KnobFocusNavigator: SWIPE_LEFT never wraps around and exits cleanly back to Left Dock
+        List<dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode> appNodes =
+            dev.carbridge.probe.domain.KnobFocusNavigator.sortAndFilterNodes(
+                java.util.Arrays.asList(
+                    new dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode(150, 60, 350, 140, "topLeft"),
+                    new dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode(500, 60, 700, 140, "topRight"),
+                    new dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode(20, 640, 100, 720, "farBottomEdge"),
+                    new dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode(500, 640, 700, 720, "bottomRight")),
+                1764, 768);
+        dev.carbridge.probe.domain.KnobFocusNavigator nav = new dev.carbridge.probe.domain.KnobFocusNavigator();
+        dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode start = nav.move(
+            157, appNodes, CarPlayTouchMapper.HardKeyAction.Type.SWIPE_RIGHT, 1, 1000L);
+        dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode right = nav.move(
+            157, appNodes, CarPlayTouchMapper.HardKeyAction.Type.SWIPE_RIGHT, 1, 1100L);
+        dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode backLeft = nav.move(
+            157, appNodes, CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT, 1, 1200L);
+        dev.carbridge.probe.domain.KnobFocusNavigator.FocusNode exitToDock = nav.move(
+            157, appNodes, CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT, 1, 1300L);
+        ok(start != null && "topLeft".equals(start.label)
+                && right != null && "topRight".equals(right.label)
+                && backLeft != null && "topLeft".equals(backLeft.label)
+                && exitToDock == null && nav.currentNode(1350L) == null,
+            "R166: SWIPE_LEFT traverses left within row then returns null at left edge (never wraps or jumps 600px down)");
+
+        // 4. KnobFocusNavigator: SCROLL_UP from index 0 exits cleanly to Left Dock
+        ok(dev.carbridge.probe.domain.KnobFocusNavigator.shouldExitToLeftDockOnScrollUp(
+                0, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP),
+            "R166: SCROLL_UP at index 0 triggers APP_TO_DOCK return");
+        ok(!dev.carbridge.probe.domain.KnobFocusNavigator.shouldExitToLeftDockOnScrollUp(
+                1, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP)
+                && !dev.carbridge.probe.domain.KnobFocusNavigator.shouldExitToLeftDockOnScrollUp(
+                    0, CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN),
+            "R166: SCROLL_UP at index > 0 and SCROLL_DOWN at index 0 stay inside app content");
+    }
+
+    private static void runRound167Tests() {
+        // 1. Author & repository metadata guard
+        ok("yuangr".equals(dev.carbridge.probe.domain.UpdateCheckerPolicy.AUTHOR_NAME),
+            "R167: Author name is strictly yuangr");
+        ok("https://github.com/yuangr/carbridge".equals(
+                dev.carbridge.probe.domain.UpdateCheckerPolicy.REPO_WEB_URL),
+            "R167: Public repository URL points to yuangr/carbridge");
+
+        // 2. Semantic version normalization & comparison
+        ok("0.6.0".equals(dev.carbridge.probe.domain.UpdateCheckerPolicy.normalizeVersion(" v0.6.0 "))
+                && "1.2.3".equals(dev.carbridge.probe.domain.UpdateCheckerPolicy.normalizeVersion("V1.2.3"))
+                && "".equals(dev.carbridge.probe.domain.UpdateCheckerPolicy.normalizeVersion(null)),
+            "R167: normalizeVersion strips v/V prefixes and whitespace cleanly");
+        ok(dev.carbridge.probe.domain.UpdateCheckerPolicy.isNewerVersion("v0.6.1", "0.6.0")
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.isNewerVersion("0.10.0", "0.6.9")
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.isNewerVersion("1.0.0", "0.99.9")
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.isNewerVersion("0.6.0", "0.6.0-rc1"),
+            "R167: isNewerVersion orders patch/minor/major/prerelease versions accurately");
+        ok(!dev.carbridge.probe.domain.UpdateCheckerPolicy.isNewerVersion("v0.6.0", "0.6.0")
+                && !dev.carbridge.probe.domain.UpdateCheckerPolicy.isNewerVersion("0.5.1", "0.6.0")
+                && !dev.carbridge.probe.domain.UpdateCheckerPolicy.isNewerVersion("", "0.6.0"),
+            "R167: Equal, older, or empty remote versions are never flagged as newer");
+
+        // 3. GitHub Releases JSON parser (top-level vs nested keys, escaped body, .apk asset preference)
+        String sampleReleaseJson = "{\n"
+            + "  \"url\": \"https://api.github.com/repos/yuangr/carbridge-probe/releases/1\",\n"
+            + "  \"author\": { \"login\": \"yuangr\", \"html_url\": \"https://github.com/yuangr\" },\n"
+            + "  \"tag_name\": \"v0.6.1\",\n"
+            + "  \"name\": \"CarBridge v0.6.1\",\n"
+            + "  \"draft\": false,\n"
+            + "  \"prerelease\": false,\n"
+            + "  \"html_url\": \"https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.1\",\n"
+            + "  \"published_at\": \"2026-12-17T08:00:00Z\",\n"
+            + "  \"assets\": [\n"
+            + "    { \"name\": \"SHA256SUMS.txt\", \"browser_download_url\": \"https://example.invalid/SHA256SUMS.txt\" },\n"
+            + "    { \"name\": \"carbridge-probe-0.6.1.apk\", \"browser_download_url\": \"https://github.com/yuangr/carbridge-probe/releases/download/v0.6.1/carbridge-probe-0.6.1.apk\" }\n"
+            + "  ],\n"
+            + "  \"body\": \"## 本次更新\\r\\n- **界面更清爽**：全新 Material 3 排版\\r\\n- 新增 `检查更新` 弹窗\"\n"
+            + "}";
+        dev.carbridge.probe.domain.UpdateCheckerPolicy.ReleaseInfo parsed =
+            dev.carbridge.probe.domain.UpdateCheckerPolicy.parseLatestReleaseJson(sampleReleaseJson);
+        ok(parsed != null
+                && "v0.6.1".equals(parsed.tagName)
+                && "0.6.1".equals(parsed.version)
+                && "https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.1".equals(parsed.htmlUrl),
+            "R167: parseLatestReleaseJson reads top-level tag_name and html_url without being shadowed by author.html_url");
+        ok(parsed.hasDirectApkAsset()
+                && parsed.preferredDownloadUrl().endsWith("carbridge-probe-0.6.1.apk"),
+            "R167: parseLatestReleaseJson prefers .apk asset over SHA256SUMS.txt");
+
+        String noApkJson = "{\"tag_name\":\"v0.6.2\",\"html_url\":\"https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.2\",\"assets\":[]}";
+        dev.carbridge.probe.domain.UpdateCheckerPolicy.ReleaseInfo noApk =
+            dev.carbridge.probe.domain.UpdateCheckerPolicy.parseLatestReleaseJson(noApkJson);
+        ok(noApk != null && !noApk.hasDirectApkAsset()
+                && "https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.2".equals(noApk.preferredDownloadUrl()),
+            "R167: Release without .apk asset cleanly falls back to html_url");
+
+        ok(dev.carbridge.probe.domain.UpdateCheckerPolicy.parseLatestReleaseJson(
+                "{\"tag_name\":\"v0.7.0\",\"draft\":true}") == null
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.parseLatestReleaseJson(
+                    "{\"tag_name\":\"v0.7.0-beta1\",\"prerelease\":true}") == null,
+            "R167: Draft and prerelease GitHub payloads are ignored");
+
+        // 4. Release notes markdown cleanup
+        String notesPreview = dev.carbridge.probe.domain.UpdateCheckerPolicy.formatReleaseNotesPreview(
+            parsed.releaseNotes, 6, 300);
+        ok(notesPreview.contains("本次更新")
+                && notesPreview.contains("• 界面更清爽：全新 Material 3 排版")
+                && notesPreview.contains("• 新增 检查更新 弹窗")
+                && !notesPreview.contains("**") && !notesPreview.contains("`"),
+            "R167: formatReleaseNotesPreview strips markdown tokens cleanly for M3 dialog");
+
+        // 5. Auto-check cooldown and dismissed-version policy
+        long t0 = 1_700_000_000_000L;
+        ok(dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldRunAutoCheck(t0, 0L, false)
+                && !dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldRunAutoCheck(t0 + 60_000L, t0, false)
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldRunAutoCheck(
+                    t0 + dev.carbridge.probe.domain.UpdateCheckerPolicy.AUTO_CHECK_COOLDOWN_MS, t0, false)
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldRunAutoCheck(t0 + 1000L, t0, true),
+            "R167: Auto-check respects 6h cooldown while manual check runs immediately");
+        ok(!dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldPromptUpdate("0.6.1", "0.6.0", "0.6.1", false)
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldPromptUpdate("0.6.2", "0.6.0", "0.6.1", false)
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.shouldPromptUpdate("0.6.1", "0.6.0", "0.6.1", true),
+            "R167: Dismissed version suppresses auto-popup until newer version arrives or user checks manually");
     }
 
     private static byte[] buildLocInfoControl(String nmea) {

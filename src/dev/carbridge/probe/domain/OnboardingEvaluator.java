@@ -307,4 +307,136 @@ public final class OnboardingEvaluator {
                 return "准备就绪 · 镜像回退（引擎未启）";
         }
     }
+
+    public enum ProjectionMode {
+        VIRTUAL_DISPLAY,
+        PURE_MIRROR
+    }
+
+    public static final class ModeEnvReport {
+        public final ProjectionMode mode;
+        public final int readyCount;
+        public final int totalCount;
+        public final int nextStepNumber;
+        public final String nextStepTitle;
+        public final String nextStepSubtitle;
+        public final boolean requiresWirelessAdbFirst;
+        public final boolean oneClickGrantAvailable;
+        public final boolean canSwitchToVirtualDirectly;
+
+        public ModeEnvReport(
+                ProjectionMode mode,
+                int readyCount,
+                int totalCount,
+                int nextStepNumber,
+                String nextStepTitle,
+                String nextStepSubtitle,
+                boolean requiresWirelessAdbFirst,
+                boolean oneClickGrantAvailable,
+                boolean canSwitchToVirtualDirectly) {
+            this.mode = mode;
+            this.readyCount = readyCount;
+            this.totalCount = totalCount;
+            this.nextStepNumber = nextStepNumber;
+            this.nextStepTitle = nextStepTitle;
+            this.nextStepSubtitle = nextStepSubtitle;
+            this.requiresWirelessAdbFirst = requiresWirelessAdbFirst;
+            this.oneClickGrantAvailable = oneClickGrantAvailable;
+            this.canSwitchToVirtualDirectly = canSwitchToVirtualDirectly;
+        }
+    }
+
+    /**
+     * Evaluates mode-aware environment readiness:
+     * - Virtual Display: Step 1 MUST be Wi-Fi + Wireless Debugging daemon ready; once ready,
+     *   one-click silent grant can complete BT MAC, base permissions, battery, media &amp; accessibility.
+     * - Pure Mirroring: Never requires Wireless Debugging; only evaluates base permissions,
+     *   recommended battery/accessibility, and paired car. Switching to Virtual Display requires
+     *   daemonReady or pops up mandatory wireless debugging authorization.
+     */
+    public static ModeEnvReport evaluateModeEnvironment(
+            boolean virtualDisplayEnabled,
+            boolean daemonReady,
+            boolean btMacReady,
+            boolean basePermReady,
+            boolean batteryReady,
+            boolean mediaAccessReady,
+            boolean accessibilityReady,
+            boolean btCarReady) {
+        if (virtualDisplayEnabled) {
+            int ready = 0;
+            if (daemonReady) ready++;
+            if (btMacReady) ready++;
+            if (basePermReady) ready++;
+            if (batteryReady) ready++;
+            if (mediaAccessReady) ready++;
+            if (accessibilityReady) ready++;
+
+            int total = 6;
+            boolean needsWirelessFirst = !daemonReady;
+            boolean oneClickAvail = daemonReady && ready < total;
+            int nextStep = 0;
+            String title = "运行环境已全部就绪";
+            String sub = btCarReady
+                ? "所有核心授权与蓝牙 MAC 已就绪，上车即可连接"
+                : "环境已就绪，请点击下方「目标车机」配对宝马";
+            if (!daemonReady) {
+                nextStep = 1;
+                title = "第 1 步：连接 Wi-Fi 完成无线调试授权";
+                sub = "激活虚拟屏引擎后，后续权限与本机蓝牙 MAC 均可一键全自动完成";
+            } else if (ready < total) {
+                nextStep = 2;
+                title = "第 2 步：一键静默授权全部运行环境";
+                sub = "1 秒自动补齐防杀、媒体卡片、无障碍并自动识别本机蓝牙 MAC";
+            }
+            return new ModeEnvReport(
+                ProjectionMode.VIRTUAL_DISPLAY,
+                ready,
+                total,
+                nextStep,
+                title,
+                sub,
+                needsWirelessFirst,
+                oneClickAvail,
+                daemonReady);
+        }
+
+        int ready = 0;
+        if (basePermReady) ready++;
+        if (batteryReady) ready++;
+        if (accessibilityReady) ready++;
+        if (btCarReady) ready++;
+
+        int total = 4;
+        int nextStep = 0;
+        String title = "纯投屏运行环境已就绪";
+        String sub = "免无线调试，随时可在「投屏方案」中升级独立虚拟屏";
+        if (!basePermReady) {
+            nextStep = 1;
+            title = "第 1 步：授予蓝牙与状态栏通知权限";
+            sub = "纯投屏免无线调试，授权基础权限即可连接宝马";
+        } else if (!batteryReady) {
+            nextStep = 2;
+            title = "第 2 步：关闭电池优化（后台防杀）";
+            sub = "防止锁屏或后台切换时投屏断开";
+        } else if (!accessibilityReady) {
+            nextStep = 3;
+            title = "第 3 步：开启无障碍触控反控（推荐）";
+            sub = "支持车机触摸屏反向操作手机画面";
+        } else if (!btCarReady) {
+            nextStep = 4;
+            title = "第 4 步：配对并选择目标宝马车机";
+            sub = "点击「目标车机」开启 CarPlay 蓝牙配对";
+        }
+        return new ModeEnvReport(
+            ProjectionMode.PURE_MIRROR,
+            ready,
+            total,
+            nextStep,
+            title,
+            sub,
+            false,
+            false,
+            daemonReady);
+    }
 }

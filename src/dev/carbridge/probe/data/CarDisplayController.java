@@ -91,7 +91,7 @@ public final class CarDisplayController {
     private static final String PREF_VDISPLAY_DPI = "carplay_vdisplay_dpi";
     private static final String PREF_WHITELIST_PKGS = "carplay_whitelist_pkgs";
     private static final String PREF_WHITELIST_SEEDED = "carplay_whitelist_seeded";
-    private static final int MAX_HID_LOGS = 24;
+    private static final int MAX_HID_LOGS = 64;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final CopyOnWriteArrayList<StateListener> LISTENERS = new CopyOnWriteArrayList<>();
@@ -516,8 +516,28 @@ public final class CarDisplayController {
             });
         } else {
             grantWriteSecureSettingsIfNeeded(appContext);
+            autoDetectBtMacIfNeeded(appContext);
         }
         notifyListeners();
+    }
+
+    public static void autoDetectBtMacIfNeeded(Context ctx) {
+        final Context target = ctx != null ? ctx.getApplicationContext() : appContext;
+        if (target == null || !isDaemonConnected()
+                || daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_ONE_CLICK_GRANT) {
+            return;
+        }
+        if (!AppPreferences.loadControllerBtMac(target).trim().isEmpty()) {
+            return;
+        }
+        HID_ACTION_EXECUTOR.execute(() -> {
+            String mac = fetchLocalBtMacBlocking();
+            if (mac != null && !mac.isEmpty()
+                    && AppPreferences.loadControllerBtMac(target).trim().isEmpty()) {
+                AppPreferences.saveAutoDetectedControllerBtMac(target, mac);
+                notifyListeners();
+            }
+        });
     }
 
     public static void grantWriteSecureSettingsIfNeeded(Context ctx) {
@@ -1561,6 +1581,107 @@ public final class CarDisplayController {
         return transactBoolean(CarDisplayProtocol.TX_GRANT_MOCK_LOCATION, 0, false);
     }
 
+    public static final class OneClickGrantResult {
+        public final boolean supported;
+        public final int mask;
+        public final boolean writeSecureOk;
+        public final boolean runtimePermsOk;
+        public final boolean batteryOk;
+        public final boolean notificationListenerOk;
+        public final boolean accessibilityOk;
+        public final String detectedBtMac;
+
+        public OneClickGrantResult(boolean supported, int mask, String detectedBtMac) {
+            this.supported = supported;
+            this.mask = mask;
+            this.writeSecureOk = (mask & (1 << 0)) != 0;
+            this.runtimePermsOk = (mask & (1 << 1)) != 0;
+            this.batteryOk = (mask & (1 << 2)) != 0;
+            this.notificationListenerOk = (mask & (1 << 3)) != 0;
+            this.accessibilityOk = (mask & (1 << 4)) != 0;
+            this.detectedBtMac = detectedBtMac != null ? detectedBtMac : "";
+        }
+
+        public int grantedCount() {
+            int c = 0;
+            if (writeSecureOk) c++;
+            if (runtimePermsOk) c++;
+            if (batteryOk) c++;
+            if (notificationListenerOk) c++;
+            if (accessibilityOk) c++;
+            return c;
+        }
+    }
+
+    public static boolean supportsOneClickGrant() {
+        return isDaemonConnected()
+            && daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_ONE_CLICK_GRANT;
+    }
+
+    public static String fetchLocalBtMacBlocking() {
+        IBinder b = daemonBinder;
+        if (b == null || !b.pingBinder()
+                || daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_ONE_CLICK_GRANT) {
+            return "";
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            b.transact(CarDisplayProtocol.TX_GET_LOCAL_BT_MAC, data, reply, 0);
+            reply.readException();
+            String mac = reply.readString();
+            return mac != null ? mac.trim() : "";
+        } catch (Throwable t) {
+            return "";
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    public static OneClickGrantResult grantAllAppPermissionsAndDetectMacBlocking(Context ctx) {
+        IBinder b = daemonBinder;
+        if (b == null || !b.pingBinder()
+                || daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_ONE_CLICK_GRANT) {
+            return new OneClickGrantResult(false, 0, "");
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            b.transact(CarDisplayProtocol.TX_GRANT_ALL_APP_PERMS, data, reply, 0);
+            reply.readException();
+            int mask = reply.readInt();
+            String mac = reply.readString();
+            if (mac == null) mac = "";
+            mac = mac.trim();
+            Context target = ctx != null ? ctx.getApplicationContext() : appContext;
+            if (target != null && !mac.isEmpty()
+                    && AppPreferences.loadControllerBtMac(target).trim().isEmpty()) {
+                AppPreferences.saveAutoDetectedControllerBtMac(target, mac);
+            }
+            return new OneClickGrantResult(true, mask, mac);
+        } catch (Throwable t) {
+            return new OneClickGrantResult(false, 0, "");
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    public static void grantAllAppPermissionsAndDetectMacAsync(
+            Context ctx, Consumer<OneClickGrantResult> onComplete) {
+        final Context target = ctx != null ? ctx.getApplicationContext() : appContext;
+        HID_ACTION_EXECUTOR.execute(() -> {
+            OneClickGrantResult res = grantAllAppPermissionsAndDetectMacBlocking(target);
+            notifyListeners();
+            if (onComplete != null) {
+                MAIN.post(() -> onComplete.accept(res));
+            }
+        });
+    }
+
     /** Triggers the UID 2000 read-only PSTN call audio capability probe against the active daemon. */
     /** Holds daemon-side UID 2000 PSTN downlink/uplink PCM pipe descriptors. */
     public static final class PstnCallAudioSession {
@@ -1780,6 +1901,20 @@ public final class CarDisplayController {
             log.event("VDISPLAY_RELEASED", "displayId=" + prevId + " secDisplayId=" + prevSecId);
         }
         notifyListeners();
+    }
+
+    /**
+     * Dispatches a global media transport KeyEvent via the UID-2000 {@link CarDisplayDaemon}
+     * ({@code InputManager.injectInputEvent}), so Android routes it as a system hardware media key
+     * ({@code asSystem=true}) accepted by strict AndroidX Media3 sessions such as Apple Music.
+     */
+    public static boolean dispatchSystemMediaKey(int keyCode) {
+        if (keyCode <= 0) return false;
+        IBinder b = daemonBinder;
+        if (b == null || !b.pingBinder()) return false;
+        boolean okDown = sendKeyLocked(b, 0, KeyEvent.ACTION_DOWN, keyCode);
+        boolean okUp = sendKeyLocked(b, 0, KeyEvent.ACTION_UP, keyCode);
+        return okDown && okUp;
     }
 
     /** Dispatches universal media transport KeyEvents (Play/Pause/Next/Previous). */
@@ -2098,6 +2233,12 @@ public final class CarDisplayController {
         return cached;
     }
 
+    private static volatile String lastDaemonCommPolicyStatus = "unknown";
+
+    public static String getLastDaemonCommPolicyStatus() {
+        return lastDaemonCommPolicyStatus;
+    }
+
     /** Starts exclusive UID 2000 {@code REMOTE_SUBMIX} audio capture returning the PCM read pipe. */
     public static ParcelFileDescriptor startExclusiveAudioCapture(
             int sampleRate,
@@ -2115,12 +2256,17 @@ public final class CarDisplayController {
             reply.readException();
             int hasPfd = reply.readInt();
             if (hasPfd == 0) {
+                String commStatus = reply.dataAvail() > 0 ? reply.readString() : "legacy";
+                lastDaemonCommPolicyStatus = commStatus != null ? commStatus : "unknown";
                 if (log != null) {
-                    log.event("AUDIO_DAEMON_SUBMIX_UNAVAILABLE", "reason=daemon_returned_null");
+                    log.event("AUDIO_DAEMON_SUBMIX_UNAVAILABLE", "reason=daemon_returned_null commPolicy=" + lastDaemonCommPolicyStatus);
                 }
                 return null;
             }
-            return ParcelFileDescriptor.CREATOR.createFromParcel(reply);
+            ParcelFileDescriptor pfd = ParcelFileDescriptor.CREATOR.createFromParcel(reply);
+            String commStatus = reply.dataAvail() > 0 ? reply.readString() : "legacy";
+            lastDaemonCommPolicyStatus = commStatus != null ? commStatus : "unknown";
+            return pfd;
         } catch (Throwable t) {
             if (log != null) {
                 log.event("AUDIO_DAEMON_SUBMIX_WARN", "class=" + t.getClass().getSimpleName());
@@ -2165,6 +2311,10 @@ public final class CarDisplayController {
             reply.readException();
             int hasPfd = reply.readInt();
             if (hasPfd == 0) {
+                String navStatus = reply.dataAvail() > 0 ? reply.readString() : "legacy";
+                if (log != null) {
+                    log.event("AUDIO_NAV_POLICY_STATUS", "status=" + (navStatus != null ? navStatus : "null"));
+                }
                 return null;
             }
             return ParcelFileDescriptor.CREATOR.createFromParcel(reply);
@@ -2196,9 +2346,14 @@ public final class CarDisplayController {
     }
 
     private static final KnobFocusNavigator KNOB_FOCUS = new KnobFocusNavigator();
+    private static volatile int activeDockFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
+    private static volatile int lastDockFocusSlot = CarDisplayLayout.DOCK_SLOT_QUICK_1;
+    private static volatile long lastDockFocusMs = 0L;
 
     private static void clearKnobFocusState() {
         KNOB_FOCUS.clear();
+        activeDockFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
+        lastDockFocusMs = 0L;
         CarDisplayGlCompositor comp = activeCompositor;
         if (comp != null) {
             comp.clearKnobFocus();
@@ -2594,10 +2749,11 @@ public final class CarDisplayController {
                 targetSlotHit = st.displaySlot;
                 vxHit = st.virtualX;
                 vyHit = st.virtualY;
+                boolean mediaStandby = activeCompositor == null || !activeCompositor.hasActiveMediaSession();
                 mediaBtnHit = (!isDockHit && targetSlotHit == CarDisplayLayout.SLOT_SECONDARY
                         && secId <= 0 && sg.splitSecondaryCard != null)
                     ? CarDisplayLayout.mapRightMediaCardTouch(
-                        vxHit, vyHit, sg.splitSecondaryCard.width, sg.splitSecondaryCard.height)
+                        vxHit, vyHit, sg.splitSecondaryCard.width, sg.splitSecondaryCard.height, mediaStandby)
                     : CarDisplayLayout.MEDIA_BTN_NONE;
             } else {
                 CarDisplayLayout.TouchTarget lt = CarDisplayLayout.mapCarTouch(
@@ -2679,6 +2835,9 @@ public final class CarDisplayController {
                 if (report.touchDown && !mediaCardGestureActive) {
                     mediaCardGestureActive = true;
                     pendingMediaCardBtn = mediaBtnHit;
+                    if (mediaBtnHit != CarDisplayLayout.MEDIA_BTN_NONE && activeCompositor != null) {
+                        activeCompositor.flashMediaCardPress(mediaBtnHit);
+                    }
                     return;
                 }
                 if (!report.touchDown && mediaCardGestureActive) {
@@ -2852,46 +3011,220 @@ public final class CarDisplayController {
             ? secId : primaryId;
         int focusedSlot = (focusedDisplayId == secId && secId > 0)
             ? CarDisplayLayout.SLOT_SECONDARY : CarDisplayLayout.SLOT_PRIMARY;
-        CarDisplayLayout.Geometry geo = activeGeometry;
-        int surfW = geo != null ? geo.virtualWidth : 0;
-        int surfH = geo != null ? geo.virtualHeight : 0;
+        int surfW = 0;
+        int surfH = 0;
+        CarDisplayLayout.SplitGeometry sg = activeSplitGeometry;
+        if (focusedSlot == CarDisplayLayout.SLOT_SECONDARY) {
+            if (sg != null && sg.splitSecondaryCard != null) {
+                surfW = sg.splitSecondaryCard.width;
+                surfH = sg.splitSecondaryCard.height;
+            }
+        } else {
+            DaemonRecoveryPolicy.VirtualSurfaceSpec spec = activePrimarySurfaceSpec;
+            if (spec != null && spec.width > 0 && spec.height > 0) {
+                surfW = spec.width;
+                surfH = spec.height;
+            } else if (sg != null) {
+                CarDisplayLayout.CardRect primaryCard = sg.activePrimaryCard();
+                surfW = primaryCard.width;
+                surfH = primaryCard.height;
+            }
+        }
+        if (surfW <= 0 || surfH <= 0) {
+            CarDisplayLayout.Geometry geo = activeGeometry;
+            surfW = geo != null ? geo.virtualWidth : 0;
+            surfH = geo != null ? geo.virtualHeight : 0;
+        }
+
+        long nowMs = SystemClock.elapsedRealtime();
+        if (activeDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE
+                && lastDockFocusMs > 0L
+                && (nowMs - lastDockFocusMs) > KnobFocusNavigator.DEFAULT_TIMEOUT_MS) {
+            activeDockFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
+            lastDockFocusMs = 0L;
+            if (comp != null) {
+                comp.setDockKnobFocusSlot(CarDisplayLayout.DOCK_SLOT_NONE);
+            }
+        }
 
         for (CarPlayTouchMapper.HardKeyAction action : actions) {
             if (action.type == CarPlayTouchMapper.HardKeyAction.Type.BACK) {
-                clearKnobFocusState();
-            } else if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
-                KnobFocusNavigator.FocusNode focusedNode = KNOB_FOCUS.currentNode(SystemClock.elapsedRealtime());
-                if (focusedNode != null && KNOB_FOCUS.getActiveDisplayId() == focusedDisplayId) {
-                    boolean clicked = CarPlayAccessibilityService.performClickOnNode(focusedDisplayId, focusedNode);
+                boolean hadFocus = (activeDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE)
+                    || (KNOB_FOCUS.currentNode(nowMs) != null);
+                if (hadFocus) {
+                    clearKnobFocusState();
+                    logBounded(log, "kind=knob_focus action=DISMISS");
+                    continue;
+                }
+                boolean okDown = sendKeyLocked(b, focusedDisplayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK);
+                boolean okUp = sendKeyLocked(b, focusedDisplayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK);
+                logBounded(log, "kind=hardkey display=" + focusedDisplayId
+                    + " type=BACK keyCode=4 ok=" + (okDown && okUp));
+                continue;
+            }
+
+            if (activeDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE) {
+                if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
+                    final int chosenSlot = activeDockFocusSlot;
+                    clearKnobFocusState();
+                    if (chosenSlot == CarDisplayLayout.DOCK_SLOT_HOME && comp != null) {
+                        comp.setHomeFocusIndex(0);
+                        comp.setHomeOverlayVisible(true);
+                        logBounded(log, "kind=dock_focus action=SELECT slot=HOME open_overlay=true");
+                    } else {
+                        HID_ACTION_EXECUTOR.execute(() -> performDockAction(chosenSlot, log));
+                        logBounded(log, "kind=dock_focus action=SELECT slot=" + chosenSlot);
+                    }
+                    continue;
+                }
+                if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_UP
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_DOWN) {
+                    int nextSlot = CarDisplayLayout.advanceDockFocusSlot(activeDockFocusSlot, action.type);
+                    activeDockFocusSlot = nextSlot;
+                    lastDockFocusMs = nowMs;
+                    if (comp != null) {
+                        comp.setDockKnobFocusSlot(nextSlot);
+                    }
+                    logBounded(log, "kind=dock_focus action=" + action.type + " slot=" + nextSlot);
+                    continue;
+                }
+                if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_RIGHT) {
+                    if (surfW > 0 && surfH > 0 && CarPlayAccessibilityService.isServiceEnabled()) {
+                        List<KnobFocusNavigator.FocusNode> nodes =
+                            CarPlayAccessibilityService.collectFocusableNodesOnDisplay(focusedDisplayId, surfW, surfH);
+                        if (!nodes.isEmpty()) {
+                            lastDockFocusSlot = activeDockFocusSlot;
+                            activeDockFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
+                            lastDockFocusMs = 0L;
+                            KnobFocusNavigator.FocusNode target = KNOB_FOCUS.move(
+                                focusedDisplayId, nodes, CarPlayTouchMapper.HardKeyAction.Type.SWIPE_RIGHT, 1, nowMs);
+                            if (target != null && comp != null) {
+                                comp.setKnobFocusNormalized(
+                                    focusedSlot,
+                                    target.left / (float) surfW,
+                                    target.top / (float) surfH,
+                                    target.right / (float) surfW,
+                                    target.bottom / (float) surfH);
+                                logBounded(log, "kind=knob_focus action=DOCK_TO_APP display=" + focusedDisplayId
+                                    + " idx=" + KNOB_FOCUS.getActiveIndex() + "/" + KNOB_FOCUS.getNodeCount()
+                                    + " surf=" + surfW + "x" + surfH);
+                                continue;
+                            }
+                        }
+                    }
+                    lastDockFocusMs = nowMs;
+                    continue;
+                }
+                if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT) {
+                    lastDockFocusMs = nowMs;
+                    continue;
+                }
+                continue;
+            }
+
+            KnobFocusNavigator.FocusNode activeAppNode = KNOB_FOCUS.currentNode(nowMs);
+            if (activeAppNode != null && KNOB_FOCUS.getActiveDisplayId() == focusedDisplayId) {
+                if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
+                    boolean clicked = CarPlayAccessibilityService.performClickOnNode(focusedDisplayId, activeAppNode);
                     if (!clicked) {
                         long downTs = SystemClock.uptimeMillis();
-                        float cx = focusedNode.centerX();
-                        float cy = focusedNode.centerY();
+                        float cx = activeAppNode.centerX();
+                        float cy = activeAppNode.centerY();
                         boolean dOk = sendMotionLocked(b, focusedDisplayId, downTs, MotionEvent.ACTION_DOWN, cx, cy);
                         boolean uOk = sendMotionLocked(b, focusedDisplayId, downTs, MotionEvent.ACTION_UP, cx, cy);
                         clicked = dOk && uOk;
                     }
                     logBounded(log, "kind=knob_focus action=SELECT display=" + focusedDisplayId
-                        + " x=" + Math.round(focusedNode.centerX()) + " y=" + Math.round(focusedNode.centerY())
+                        + " x=" + Math.round(activeAppNode.centerX()) + " y=" + Math.round(activeAppNode.centerY())
                         + " ok=" + clicked);
                     continue;
                 }
-            } else if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_RIGHT
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_UP
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_DOWN) {
+                if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_RIGHT
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_UP
+                        || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_DOWN) {
+                    int prevAppIdx = KNOB_FOCUS.getActiveIndex();
+                    if (KnobFocusNavigator.shouldExitToLeftDockOnScrollUp(prevAppIdx, action.type)) {
+                        int returnSlot = (lastDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE)
+                            ? lastDockFocusSlot : CarDisplayLayout.DOCK_SLOT_QUICK_1;
+                        KNOB_FOCUS.clear();
+                        activeDockFocusSlot = returnSlot;
+                        lastDockFocusMs = nowMs;
+                        if (comp != null) {
+                            comp.setDockKnobFocusSlot(activeDockFocusSlot);
+                        }
+                        logBounded(log, "kind=dock_focus action=APP_TO_DOCK reason=scroll_up_start slot=" + activeDockFocusSlot);
+                        continue;
+                    }
+                    if (surfW > 0 && surfH > 0 && CarPlayAccessibilityService.isServiceEnabled()) {
+                        List<KnobFocusNavigator.FocusNode> nodes =
+                            CarPlayAccessibilityService.collectFocusableNodesOnDisplay(focusedDisplayId, surfW, surfH);
+                        if (!nodes.isEmpty()) {
+                            int steps = (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
+                                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN)
+                                ? Math.max(1, Math.min(4, action.magnitude))
+                                : 1;
+                            KnobFocusNavigator.FocusNode target = KNOB_FOCUS.move(
+                                focusedDisplayId, nodes, action.type, steps, nowMs);
+                            if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT
+                                    && (target == null || target.nearlySameBounds(activeAppNode))) {
+                                int returnSlot = (lastDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE)
+                                    ? lastDockFocusSlot : CarDisplayLayout.DOCK_SLOT_QUICK_1;
+                                KNOB_FOCUS.clear();
+                                activeDockFocusSlot = returnSlot;
+                                lastDockFocusMs = nowMs;
+                                if (comp != null) {
+                                    comp.setDockKnobFocusSlot(activeDockFocusSlot);
+                                }
+                                logBounded(log, "kind=dock_focus action=APP_TO_DOCK reason=swipe_left_edge slot=" + activeDockFocusSlot);
+                                continue;
+                            }
+                            if (target != null && comp != null) {
+                                comp.setKnobFocusNormalized(
+                                    focusedSlot,
+                                    target.left / (float) surfW,
+                                    target.top / (float) surfH,
+                                    target.right / (float) surfW,
+                                    target.bottom / (float) surfH);
+                                logBounded(log, "kind=knob_focus action=" + action.type
+                                    + " display=" + focusedDisplayId
+                                    + " idx=" + KNOB_FOCUS.getActiveIndex() + "/" + KNOB_FOCUS.getNodeCount()
+                                    + " bounds=" + target.left + "," + target.top + "-" + target.right + "," + target.bottom);
+                                continue;
+                            }
+                        }
+                    }
+                    // If app nodes disappeared on SWIPE_LEFT, jump straight to Left Dock.
+                    if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT) {
+                        int returnSlot = (lastDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE)
+                            ? lastDockFocusSlot : CarDisplayLayout.DOCK_SLOT_QUICK_1;
+                        KNOB_FOCUS.clear();
+                        activeDockFocusSlot = returnSlot;
+                        lastDockFocusMs = nowMs;
+                        if (comp != null) {
+                            comp.setDockKnobFocusSlot(activeDockFocusSlot);
+                        }
+                        logBounded(log, "kind=dock_focus action=APP_TO_DOCK reason=no_nodes slot=" + activeDockFocusSlot);
+                    }
+                    continue;
+                }
+                continue;
+            }
+
+            // No focus active yet: never inject raw TAB/DPAD keys (which paint ugly Android
+            // native focus rectangles across every container). Enter clean Left Dock focus by
+            // default, or enter App Content focus when tilting RIGHT.
+            if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_RIGHT) {
                 if (surfW > 0 && surfH > 0 && CarPlayAccessibilityService.isServiceEnabled()) {
                     List<KnobFocusNavigator.FocusNode> nodes =
                         CarPlayAccessibilityService.collectFocusableNodesOnDisplay(focusedDisplayId, surfW, surfH);
                     if (!nodes.isEmpty()) {
-                        int steps = (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
-                                || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN)
-                            ? Math.max(1, Math.min(4, action.magnitude))
-                            : 1;
                         KnobFocusNavigator.FocusNode target = KNOB_FOCUS.move(
-                            focusedDisplayId, nodes, action.type, steps, SystemClock.elapsedRealtime());
+                            focusedDisplayId, nodes, action.type, 1, nowMs);
                         if (target != null && comp != null) {
                             comp.setKnobFocusNormalized(
                                 focusedSlot,
@@ -2899,32 +3232,38 @@ public final class CarDisplayController {
                                 target.top / (float) surfH,
                                 target.right / (float) surfW,
                                 target.bottom / (float) surfH);
-                            logBounded(log, "kind=knob_focus action=" + action.type
-                                + " display=" + focusedDisplayId
+                            logBounded(log, "kind=knob_focus action=ENTER_APP display=" + focusedDisplayId
                                 + " idx=" + KNOB_FOCUS.getActiveIndex() + "/" + KNOB_FOCUS.getNodeCount()
-                                + " bounds=" + target.left + "," + target.top + "-" + target.right + "," + target.bottom);
+                                + " surf=" + surfW + "x" + surfH);
                             continue;
                         }
                     }
                 }
+                activeDockFocusSlot = CarDisplayLayout.DOCK_SLOT_QUICK_1;
+                lastDockFocusMs = nowMs;
+                if (comp != null) {
+                    comp.setDockKnobFocusSlot(activeDockFocusSlot);
+                }
+                logBounded(log, "kind=dock_focus action=ENTER_DOCK_FALLBACK slot=" + activeDockFocusSlot);
+                continue;
             }
 
-            CarDisplayLayout.HardKeyEventSpec spec = CarDisplayLayout.mapHardKeyToAndroidEvent(action.type);
-            if (spec.keyCode <= 0) continue;
-            int repeat = (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN)
-                ? Math.max(1, Math.min(4, action.magnitude))
-                : 1;
-            boolean allOk = true;
-            for (int i = 0; i < repeat; i++) {
-                boolean okDown = sendKeyWithMetaLocked(
-                    b, focusedDisplayId, KeyEvent.ACTION_DOWN, spec.keyCode, spec.metaState);
-                boolean okUp = sendKeyWithMetaLocked(
-                    b, focusedDisplayId, KeyEvent.ACTION_UP, spec.keyCode, spec.metaState);
-                if (!okDown || !okUp) allOk = false;
+            if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
+                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN
+                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT
+                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_UP
+                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_DOWN
+                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
+                int initSlot = (action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT)
+                    ? CarDisplayLayout.DOCK_SLOT_HOME
+                    : CarDisplayLayout.advanceDockFocusSlot(CarDisplayLayout.DOCK_SLOT_NONE, action.type);
+                activeDockFocusSlot = initSlot;
+                lastDockFocusMs = nowMs;
+                if (comp != null) {
+                    comp.setDockKnobFocusSlot(initSlot);
+                }
+                logBounded(log, "kind=dock_focus action=ENTER_" + action.type + " slot=" + initSlot);
             }
-            logBounded(log, "kind=hardkey display=" + focusedDisplayId + " type=" + action.type
-                + " keyCode=" + spec.keyCode + " meta=" + spec.metaState + " repeat=" + repeat + " ok=" + allOk);
         }
     }
 
@@ -2985,20 +3324,47 @@ public final class CarDisplayController {
         }
     }
 
+    /** Returns up to 2 installed whitelisted audio/music apps for standby Right Media Card quick launch. */
+    public static List<AppEntry> getStandbyQuickMusicApps(Context context) {
+        List<AppEntry> result = new ArrayList<>();
+        Context ctx = context != null ? context.getApplicationContext() : appContext;
+        if (ctx == null) return result;
+        List<AppEntry> entries = getWhitelistAppEntries(ctx);
+        for (AppEntry e : entries) {
+            if (CarDisplayLayout.classifyAppSlot(e.packageName) == CarDisplayLayout.SLOT_SECONDARY) {
+                result.add(e);
+                if (result.size() >= 2) break;
+            }
+        }
+        return result;
+    }
+
     private static void performMediaCardAction(int btn, ProbeSession.Log log) {
         Context ctx = appContext;
+        if (btn == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_1
+                || btn == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_2) {
+            List<AppEntry> quick = getStandbyQuickMusicApps(ctx);
+            int idx = (btn == CarDisplayLayout.MEDIA_BTN_QUICK_MUSIC_2 && quick.size() >= 2) ? 1 : 0;
+            if (idx < quick.size()) {
+                String pkg = quick.get(idx).packageName;
+                setHomeOverlayVisible(false);
+                launchPackageOnSlot(pkg, CarDisplayLayout.SLOT_PRIMARY, log);
+                logBounded(log, "kind=media_card action=QUICK_MUSIC pkg=" + pkg);
+            }
+            return;
+        }
         if (btn == CarDisplayLayout.MEDIA_BTN_PREV) {
-            CarMediaSessionTracker.skipPrevious(ctx);
+            String route = CarMediaSessionTracker.skipPreviousWithRoute(ctx);
             if (activeCompositor != null) activeCompositor.invalidateMediaCard();
-            logBounded(log, "kind=media_card action=PREV");
+            logBounded(log, "kind=media_card action=PREV route=" + route);
         } else if (btn == CarDisplayLayout.MEDIA_BTN_PLAY_PAUSE) {
-            CarMediaSessionTracker.playPause(ctx);
+            String route = CarMediaSessionTracker.playPauseWithRoute(ctx);
             if (activeCompositor != null) activeCompositor.invalidateMediaCard();
-            logBounded(log, "kind=media_card action=PLAY_PAUSE");
+            logBounded(log, "kind=media_card action=PLAY_PAUSE route=" + route);
         } else if (btn == CarDisplayLayout.MEDIA_BTN_NEXT) {
-            CarMediaSessionTracker.skipNext(ctx);
+            String route = CarMediaSessionTracker.skipNextWithRoute(ctx);
             if (activeCompositor != null) activeCompositor.invalidateMediaCard();
-            logBounded(log, "kind=media_card action=NEXT");
+            logBounded(log, "kind=media_card action=NEXT route=" + route);
         } else if (btn == CarDisplayLayout.MEDIA_BTN_SCREEN_POWER) {
             long nowMs = SystemClock.elapsedRealtime();
             if (nowMs - lastMediaScreenPowerToggleMs < DaemonRecoveryPolicy.MEDIA_SCREEN_POWER_DEBOUNCE_MS) {

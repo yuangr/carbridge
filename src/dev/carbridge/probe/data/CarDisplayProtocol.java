@@ -24,7 +24,13 @@ public final class CarDisplayProtocol {
     public static final int PROTOCOL_VERSION_V7 = 7;
     public static final int PROTOCOL_VERSION_SELF_UPGRADE = 8;
     public static final int PROTOCOL_VERSION_TELEPHONY_IPC = 9;
-    public static final int PROTOCOL_VERSION = 9;
+    public static final int PROTOCOL_VERSION_TELEPHONY_REDIRECT = 10;
+    public static final int PROTOCOL_VERSION_IAUDIO_REDIRECT = 11;
+    public static final int PROTOCOL_VERSION_COMM_AUDIO_MIX = 12;
+    public static final int PROTOCOL_VERSION_CONTEXT_POLICY_SINK = 13;
+    public static final int PROTOCOL_VERSION_COMM_NAV_DUCK = 14;
+    public static final int PROTOCOL_VERSION_ONE_CLICK_GRANT = 15;
+    public static final int PROTOCOL_VERSION = 15;
 
     public static final int WAKE_MODE_FAILED = 0;
     public static final int WAKE_MODE_INDEPENDENT_GROUP = 1;
@@ -58,6 +64,8 @@ public final class CarDisplayProtocol {
     public static final int TX_SELF_UPGRADE = IBinder.FIRST_CALL_TRANSACTION + 25;
     public static final int TX_START_PSTN_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 26;
     public static final int TX_STOP_PSTN_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 27;
+    public static final int TX_GRANT_ALL_APP_PERMS = IBinder.FIRST_CALL_TRANSACTION + 28;
+    public static final int TX_GET_LOCAL_BT_MAC = IBinder.FIRST_CALL_TRANSACTION + 29;
 
     private CarDisplayProtocol() {}
 }

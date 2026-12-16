@@ -27,14 +27,77 @@ public final class CarPlayAudioStreamer {
     public static final int STREAM_TYPE_ALT_AUDIO = 101;
     public static final int STREAM_TYPE_MAIN_HIGH_AUDIO = 102;
     public static final long AUDIO_FORMAT_ALT_DEFAULT_MASK = 0x40000000L;
+    public static final long AUDIO_FORMAT_OPUS_48K_MONO = 0x40000000L;
     public static final long AUDIO_FORMAT_AAC_LC_48K_STEREO = 0x00800000L;
     public static final int COMPRESSION_TYPE_AAC_LC = 4;
+    public static final int COMPRESSION_TYPE_OPUS = 8;
     public static final int SAMPLES_PER_FRAME = 1024;
+    public static final int OPUS_48K_SAMPLES_PER_FRAME = 960;
     public static final int RTP_PT_REALTIME_AUDIO = 96;
     public static final int RTP_PT_BUFFERED_AAC = 103;
     // BMW /info reports ~191ms (9168 samples) DAC output latency; 21600 samples = 450ms total
     // target latency gives a ~259ms network/decode jitter-buffer margin instead of 0.0ms.
     public static final int DEFAULT_AUDIO_LATENCY_SAMPLES = 21600;
+    // BMW /info reports ~96ms (4608 samples) AltAudio (type=101) DAC latency; 9600 samples = 200ms.
+    public static final int DEFAULT_NAV_AUDIO_LATENCY_SAMPLES = 9600;
+
+    /** Negotiated codec parameters for independent navigation {@code AltAudio (type=101)}. */
+    public static final class NavAudioFormatSpec {
+        public final boolean opus;
+        public final long formatMask;
+        public final int compressionType;
+        public final int sampleRateHz;
+        public final int channelCount;
+        public final int samplesPerFrame;
+
+        public NavAudioFormatSpec(
+                boolean opus,
+                long formatMask,
+                int compressionType,
+                int sampleRateHz,
+                int channelCount,
+                int samplesPerFrame) {
+            this.opus = opus;
+            this.formatMask = formatMask;
+            this.compressionType = compressionType;
+            this.sampleRateHz = sampleRateHz;
+            this.channelCount = channelCount;
+            this.samplesPerFrame = samplesPerFrame;
+        }
+
+        public String codecLabel() {
+            return opus ? "OPUS" : "AAC-LC";
+        }
+
+        public String summary() {
+            return codecLabel() + "/" + sampleRateHz + "/" + channelCount
+                + " mask=0x" + Long.toHexString(formatMask)
+                + " ct=" + compressionType
+                + " spf=" + samplesPerFrame;
+        }
+    }
+
+    public static final NavAudioFormatSpec NAV_FORMAT_OPUS_48K_MONO = new NavAudioFormatSpec(
+        true, AUDIO_FORMAT_OPUS_48K_MONO, COMPRESSION_TYPE_OPUS, 48_000, 1, OPUS_48K_SAMPLES_PER_FRAME);
+
+    public static final NavAudioFormatSpec NAV_FORMAT_AAC_LC_48K_STEREO = new NavAudioFormatSpec(
+        false, AUDIO_FORMAT_AAC_LC_48K_STEREO, COMPRESSION_TYPE_AAC_LC, 48_000, 2, SAMPLES_PER_FRAME);
+
+    /**
+     * Resolves a supported {@code type=101} navigation audio codec from the head unit's
+     * {@code audioOutputFormats} bitmask. Prefers {@code OPUS/48000/1 (0x40000000)} (used by BMW
+     * MGU), then {@code AAC-LC/48000/2 (0x00800000)}, returning {@code null} for unsupported masks
+     * so callers fall back cleanly to {@code MainHighAudio (type=102)}.
+     */
+    public static NavAudioFormatSpec resolveNavAudioSpec(long audioFormatMask) {
+        if ((audioFormatMask & AUDIO_FORMAT_OPUS_48K_MONO) != 0L) {
+            return NAV_FORMAT_OPUS_48K_MONO;
+        }
+        if ((audioFormatMask & AUDIO_FORMAT_AAC_LC_48K_STEREO) != 0L) {
+            return NAV_FORMAT_AAC_LC_48K_STEREO;
+        }
+        return null;
+    }
     public static final int RTCP_SYNC_PACKET_BYTES = 20;
     public static final int RTCP_SYNC_INTERVAL_FRAMES = 48;
     public static final int RTCP_PT_RETRANSMIT_REQ = 85;
@@ -194,12 +257,17 @@ public final class CarPlayAudioStreamer {
             throw new IllegalArgumentException("Audio shared key must be 32 bytes");
         }
         long effMask = audioFormatMask != 0L ? audioFormatMask : AUDIO_FORMAT_ALT_DEFAULT_MASK;
+        NavAudioFormatSpec spec = resolveNavAudioSpec(effMask);
+        if (spec == null) {
+            spec = NAV_FORMAT_OPUS_48K_MONO;
+        }
         Map<String, Object> stream = new LinkedHashMap<>();
         stream.put("type", Integer.valueOf(STREAM_TYPE_ALT_AUDIO));
         stream.put("audioType", "default");
-        stream.put("audioFormat", Long.valueOf(effMask));
-        stream.put("ct", Integer.valueOf(COMPRESSION_TYPE_AAC_LC));
-        stream.put("spf", Integer.valueOf(SAMPLES_PER_FRAME));
+        stream.put("audioFormat", Long.valueOf(spec.formatMask));
+        stream.put("ct", Integer.valueOf(spec.compressionType));
+        stream.put("spf", Integer.valueOf(spec.samplesPerFrame));
+        stream.put("sr", Integer.valueOf(spec.sampleRateHz));
         stream.put("shk", sharedKey32.clone());
         stream.put("streamConnectionID", Long.valueOf(streamConnectionId != 0L ? streamConnectionId : 3L));
         if (localControlPort > 0) {
@@ -638,15 +706,17 @@ public final class CarPlayAudioStreamer {
             final int ssrc = 0x43415250; // "CARP"
             final SecretKeySpec keySpec = new SecretKeySpec(keyCopy, "ChaCha20");
             final Cipher reusableCipher = createReusableCipherOrNull();
+            final int streamType = source.streamType();
+            final int spf = Math.max(1, source.samplesPerFrame());
+            final String fmtLabel = source.codecLabel() + "/" + source.sampleRate() + "/" + source.channelCount();
             try {
                 if (log != null) {
                     log.event("AUDIO_STREAM_STARTED",
-                        "type=102 transport=" + transportName + " pt=" + payloadType
-                        + " format=AAC-LC/48000/2 spf=" + SAMPLES_PER_FRAME
+                        "type=" + streamType + " transport=" + transportName + " pt=" + payloadType
+                        + " format=" + fmtLabel + " spf=" + spf
                         + " source=" + source.describe()
                         + " " + endpointDetail);
                 }
-                final int spf = Math.max(1, source.samplesPerFrame());
                 final boolean paceUdp = "udp".equals(transportName) && !isMock;
                 final long antiBurstMinNs = 8_000_000L;
                 long lastUdpSendNs = 0L;
@@ -680,18 +750,19 @@ public final class CarPlayAudioStreamer {
                     if ((framesSent == 1L || framesSent % 500L == 0L) && log != null) {
                         String levelSummary = source.drainLevelSummary();
                         log.event("AUDIO_STREAM_PUMPING",
-                            "transport=" + transportName + " frames=" + framesSent
+                            "type=" + streamType + " transport=" + transportName + " frames=" + framesSent
                             + " lastFrameBytes=" + aac.length + " pt=" + payloadType
                             + (levelSummary != null ? " " + levelSummary : ""));
                     }
                 }
                 if (log != null) {
-                    log.event("AUDIO_STREAM_STOPPED", "transport=" + transportName + " frames=" + framesSent);
+                    log.event("AUDIO_STREAM_STOPPED",
+                        "type=" + streamType + " transport=" + transportName + " frames=" + framesSent);
                 }
             } catch (Exception ex) {
                 if (log != null) {
                     log.event("AUDIO_STREAM_WARN",
-                        "transport=" + transportName + " class=" + ex.getClass().getSimpleName()
+                        "type=" + streamType + " transport=" + transportName + " class=" + ex.getClass().getSimpleName()
                         + " frames=" + framesSent);
                 }
             }

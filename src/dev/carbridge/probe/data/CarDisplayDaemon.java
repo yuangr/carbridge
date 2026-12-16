@@ -15,6 +15,7 @@ import android.content.pm.ApplicationInfo;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -49,14 +50,19 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import dev.carbridge.probe.domain.AudioPcmProcessor;
 import dev.carbridge.probe.domain.CarDisplayLayout;
+import dev.carbridge.probe.domain.CarPlayTelephonyProtocol;
 import dev.carbridge.probe.domain.AdbPairingParser;
 import dev.carbridge.probe.domain.HeadlessScreenState;
 import dev.carbridge.probe.domain.IpcSecurityPolicy;
@@ -113,6 +119,13 @@ public final class CarDisplayDaemon {
     private ParcelFileDescriptor audioPipeWriteEnd;
     private Thread audioCaptureThread;
     private volatile boolean audioStopRequested;
+    private Object activeCommAudioPolicy;
+    private AudioRecord activeCommAudioRecord;
+    private Thread commAudioCaptureThread;
+    private final Object commQueueLock = new Object();
+    private final ArrayDeque<byte[]> commPcmQueue = new ArrayDeque<>();
+    private volatile long lastCommAudioActiveMs = 0L;
+    private volatile String lastCommPolicyStatus = "uninit";
 
     private final Object navAudioLock = new Object();
     private AudioRecord activeNavAudioRecord;
@@ -120,6 +133,7 @@ public final class CarDisplayDaemon {
     private ParcelFileDescriptor navAudioPipeWriteEnd;
     private Thread navAudioCaptureThread;
     private volatile boolean navAudioStopRequested;
+    private volatile String lastNavCaptureStatus = "uninit";
 
     private final Object pstnLock = new Object();
     private AudioRecord activePstnDownlinkRecord;
@@ -128,7 +142,13 @@ public final class CarDisplayDaemon {
     private ParcelFileDescriptor pstnUlReadEnd;
     private Thread pstnDlThread;
     private Thread pstnUlThread;
+    private Thread pstnWatchdogThread;
+    private final IBinder pstnModeToken = new Binder();
     private volatile boolean pstnStopRequested;
+    private volatile boolean pstnModeRedirectApplied;
+    private volatile boolean pstnModeSetViaBinder;
+    private volatile int savedVoiceCallVolume = -1;
+    private volatile boolean incallMusicParamApplied;
 
     public static void main(String[] args) {
         String auth = (args != null && args.length > 0 && args[0] != null && !args[0].trim().isEmpty())
@@ -284,14 +304,28 @@ public final class CarDisplayDaemon {
             Object svc = super.getSystemService(name);
             if (svc != null && (Context.CLIPBOARD_SERVICE.equals(name)
                     || "semclipboard".equals(name)
-                    || Context.ACTIVITY_SERVICE.equals(name))) {
-                try {
-                    Field f = svc.getClass().getDeclaredField("mContext");
-                    f.setAccessible(true);
-                    f.set(svc, this);
-                } catch (Throwable ignored) {}
+                    || Context.ACTIVITY_SERVICE.equals(name)
+                    || Context.AUDIO_SERVICE.equals(name)
+                    || Context.TELEPHONY_SERVICE.equals(name)
+                    || Context.TELECOM_SERVICE.equals(name))) {
+                patchServiceContextFields(svc, this);
             }
             return svc;
+        }
+
+        private static void patchServiceContextFields(Object svc, Context target) {
+            String[] fieldNames = new String[] { "mContext", "mApplicationContext", "mOriginalContext" };
+            for (Class<?> cls = svc.getClass(); cls != null && cls != Object.class; cls = cls.getSuperclass()) {
+                for (String fname : fieldNames) {
+                    try {
+                        Field f = cls.getDeclaredField(fname);
+                        if (Context.class.isAssignableFrom(f.getType())) {
+                            f.setAccessible(true);
+                            f.set(svc, target);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
         }
     }
 
@@ -797,6 +831,7 @@ public final class CarDisplayDaemon {
                 activeAudioRecord = record;
                 audioPipeWriteEnd = writeEnd;
                 audioStopRequested = false;
+                startCommOverlayCaptureLocked(rate, ch, frameBytes);
 
                 final AudioRecord capturedRec = record;
                 Thread t = new Thread(() -> {
@@ -823,6 +858,18 @@ public final class CarDisplayDaemon {
                                 break;
                             }
                             if (filled == frameBytes) {
+                                byte[] commFrame;
+                                synchronized (commQueueLock) {
+                                    commFrame = commPcmQueue.pollFirst();
+                                }
+                                if (commFrame != null) {
+                                    AudioPcmProcessor.mixCommOverlayPcm16Le(pcm, commFrame, frameBytes, 2);
+                                } else {
+                                    long commTs = lastCommAudioActiveMs;
+                                    if (commTs > 0L && (SystemClock.elapsedRealtime() - commTs) < 350L) {
+                                        AudioPcmProcessor.attenuatePcm16Le(pcm, 0, frameBytes, 2);
+                                    }
+                                }
                                 fos.write(pcm, 0, frameBytes);
                             }
                         }
@@ -849,11 +896,257 @@ public final class CarDisplayDaemon {
         }
     }
 
+    private void startCommOverlayCaptureLocked(int sampleRate, int channels, int frameBytes) {
+        stopCommOverlayCaptureLocked();
+        Object audioPolicy = null;
+        AudioRecord commRecord = null;
+        try {
+            Class<?> apClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+            Class<?> apBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+            Class<?> mixClass = Class.forName("android.media.audiopolicy.AudioMix");
+            Class<?> mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+            Class<?> ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
+            Class<?> ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+
+            Object ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance();
+            try {
+                ruleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, 0);
+            } catch (Throwable ignored) {}
+            try {
+                ruleBuilderClass.getMethod("voiceCommunicationCaptureAllowed", boolean.class)
+                    .invoke(ruleBuilder, Boolean.TRUE);
+            } catch (Throwable ignored) {}
+            try {
+                ruleBuilderClass.getMethod("allowPrivilegedMediaPlaybackCapture", boolean.class)
+                    .invoke(ruleBuilder, Boolean.TRUE);
+            } catch (Throwable ignored) {}
+
+            Method addRule = ruleBuilderClass.getMethod("addRule", AudioAttributes.class, int.class);
+            AudioAttributes voiceComm = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .build();
+            AudioAttributes voiceSig = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+                .build();
+            addRule.invoke(ruleBuilder, voiceComm, 1 /* RULE_MATCH_ATTRIBUTE_USAGE */);
+            addRule.invoke(ruleBuilder, voiceSig, 1 /* RULE_MATCH_ATTRIBUTE_USAGE */);
+            Object mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder);
+
+            AudioFormat mixFmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO)
+                .build();
+            Object mixBuilder = mixBuilderClass.getDeclaredConstructor(ruleClass).newInstance(mixingRule);
+            mixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, mixFmt);
+            mixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, 2 /* ROUTE_FLAG_LOOP_BACK */);
+            Object audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder);
+
+            Object apBuilder = apBuilderClass.getDeclaredConstructor(Context.class).newInstance(shellContext);
+            try {
+                apBuilderClass.getMethod("setLooper", Looper.class).invoke(apBuilder, Looper.getMainLooper());
+            } catch (Throwable ignored) {}
+            apBuilderClass.getMethod("addMix", mixClass).invoke(apBuilder, audioMix);
+            audioPolicy = apBuilderClass.getMethod("build").invoke(apBuilder);
+
+            Object audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE);
+            if (audioManager == null) {
+                lastCommPolicyStatus = "no_am";
+                return;
+            }
+            int regRes = (Integer) audioManager.getClass()
+                .getMethod("registerAudioPolicy", apClass)
+                .invoke(audioManager, audioPolicy);
+            if (regRes != 0) {
+                lastCommPolicyStatus = "reg_err_" + regRes;
+                return;
+            }
+            StringBuilder sinkStatus = new StringBuilder();
+            commRecord = createContextBoundAudioRecordSink(audioPolicy, audioMix, sampleRate, channels, sinkStatus);
+            if (commRecord == null || commRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+                unregisterAudioPolicyQuiet(audioPolicy);
+                if (commRecord != null) {
+                    try { commRecord.release(); } catch (Throwable ignored) {}
+                }
+                lastCommPolicyStatus = sinkStatus.length() > 0 ? sinkStatus.toString() : "sink_uninit";
+                return;
+            }
+            activeCommAudioPolicy = audioPolicy;
+            activeCommAudioRecord = commRecord;
+            final AudioRecord commRecRef = commRecord;
+            commRecRef.startRecording();
+            lastCommPolicyStatus = sinkStatus.length() > 0 ? ("ok:" + sinkStatus) : "ok";
+
+            Thread ct = new Thread(() -> {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+                } catch (Throwable ignored) {}
+                byte[] buf = new byte[frameBytes];
+                try {
+                    while (!audioStopRequested && activeCommAudioRecord == commRecRef) {
+                        int filled = 0;
+                        while (!audioStopRequested && filled < frameBytes && activeCommAudioRecord == commRecRef) {
+                            int n = commRecRef.read(buf, filled, frameBytes - filled, AudioRecord.READ_BLOCKING);
+                            if (n < 0) {
+                                filled = -1;
+                                break;
+                            }
+                            if (n == 0) continue;
+                            filled += n;
+                        }
+                        if (filled < 0) break;
+                        if (filled == frameBytes && AudioPcmProcessor.hasAudiblePcm16Le(buf, 0, frameBytes, 8)) {
+                            lastCommAudioActiveMs = SystemClock.elapsedRealtime();
+                            byte[] copy = new byte[frameBytes];
+                            System.arraycopy(buf, 0, copy, 0, frameBytes);
+                            synchronized (commQueueLock) {
+                                while (commPcmQueue.size() >= 4) {
+                                    commPcmQueue.pollFirst();
+                                }
+                                commPcmQueue.addLast(copy);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "CarBridge-Audio-Comm");
+            ct.setDaemon(true);
+            commAudioCaptureThread = ct;
+            ct.start();
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            String msg = cause.getMessage();
+            String cleaned = (msg != null && !msg.isEmpty()) ? msg.replaceAll("[^A-Za-z0-9_.:/-]", "_") : "";
+            String safeMsg = cleaned.isEmpty() ? "" : cleaned.substring(0, Math.min(cleaned.length(), 48));
+            lastCommPolicyStatus = "err_" + cause.getClass().getSimpleName()
+                + (safeMsg.isEmpty() ? "" : (":" + safeMsg));
+            unregisterAudioPolicyQuiet(audioPolicy);
+            if (commRecord != null) {
+                try { commRecord.release(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Creates an {@link AudioRecord} sink bound to a registered {@code AudioPolicy} loopback
+     * {@code AudioMix} WITH {@link AudioRecord.Builder#setContext(Context)} set to
+     * {@link #shellContext}.
+     *
+     * <p>The framework's {@code AudioPolicy.createAudioRecordSink(mix)} calls the legacy
+     * {@code new AudioRecord(attrs, fmt, ...)} constructor without a context, which fails with
+     * {@code STATE_UNINITIALIZED} inside bare {@code app_process} because AudioFlinger rejects
+     * a null {@code AttributionSource} package name. Building directly via {@code mix.getRegistration()}
+     * and {@code setContext(shellContext)} supplies {@code com.android.shell} attribution.
+     */
+    private AudioRecord createContextBoundAudioRecordSink(
+            Object audioPolicy,
+            Object audioMix,
+            int sampleRate,
+            int channels,
+            StringBuilder statusOut) {
+        try {
+            String reg = (String) audioMix.getClass().getMethod("getRegistration").invoke(audioMix);
+            if (reg != null && !reg.isEmpty()) {
+                AudioAttributes.Builder ab = new AudioAttributes.Builder();
+                AudioAttributes.Builder.class
+                    .getMethod("setInternalCapturePreset", int.class)
+                    .invoke(ab, MediaRecorder.AudioSource.REMOTE_SUBMIX);
+                Method addTag = AudioAttributes.Builder.class.getMethod("addTag", String.class);
+                addTag.invoke(ab, "addr=" + reg);
+                try {
+                    addTag.invoke(ab, "fixedVolume");
+                } catch (Throwable ignored) {}
+                AudioAttributes attrs = ab.build();
+
+                int chInMask = (channels == 1) ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
+                int frameBytes = 1024 * Math.max(1, channels) * 2;
+                int minBuf = AudioRecord.getMinBufferSize(sampleRate, chInMask, AudioFormat.ENCODING_PCM_16BIT);
+                int bufSize = Math.max(Math.max(minBuf, 8192), frameBytes * 8);
+                AudioFormat recFmt = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(chInMask)
+                    .build();
+                AudioRecord.Builder rb = new AudioRecord.Builder()
+                    .setContext(shellContext)
+                    .setAudioFormat(recFmt)
+                    .setBufferSizeInBytes(bufSize);
+                AudioRecord.Builder.class
+                    .getMethod("setAudioAttributes", AudioAttributes.class)
+                    .invoke(rb, attrs);
+                AudioRecord rec = rb.build();
+                if (rec != null && rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                    if (statusOut != null) statusOut.append("ctx_sink");
+                    return rec;
+                }
+                if (rec != null) {
+                    try { rec.release(); } catch (Throwable ignored) {}
+                }
+                if (statusOut != null) statusOut.append("ctx_uninit");
+            } else if (statusOut != null) {
+                statusOut.append("empty_reg");
+            }
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            if (statusOut != null) {
+                statusOut.append("ctx_err_").append(cause.getClass().getSimpleName());
+            }
+        }
+        try {
+            Object fallback = audioPolicy.getClass()
+                .getMethod("createAudioRecordSink", audioMix.getClass())
+                .invoke(audioPolicy, audioMix);
+            if (fallback instanceof AudioRecord && ((AudioRecord) fallback).getState() == AudioRecord.STATE_INITIALIZED) {
+                if (statusOut != null) {
+                    statusOut.setLength(0);
+                    statusOut.append("fw_sink");
+                }
+                return (AudioRecord) fallback;
+            }
+            if (fallback instanceof AudioRecord) {
+                try { ((AudioRecord) fallback).release(); } catch (Throwable ignored) {}
+            }
+            if (statusOut != null && statusOut.length() == 0) {
+                statusOut.append("sink_uninit");
+            }
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            if (statusOut != null && statusOut.length() == 0) {
+                statusOut.append("fw_err_").append(cause.getClass().getSimpleName());
+            }
+        }
+        return null;
+    }
+
+    private void stopCommOverlayCaptureLocked() {
+        if (activeCommAudioRecord != null) {
+            try {
+                if (activeCommAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    activeCommAudioRecord.stop();
+                }
+            } catch (Throwable ignored) {}
+            try { activeCommAudioRecord.release(); } catch (Throwable ignored) {}
+            activeCommAudioRecord = null;
+        }
+        if (activeCommAudioPolicy != null) {
+            unregisterAudioPolicyQuiet(activeCommAudioPolicy);
+            activeCommAudioPolicy = null;
+        }
+        if (commAudioCaptureThread != null) {
+            commAudioCaptureThread.interrupt();
+            commAudioCaptureThread = null;
+        }
+        synchronized (commQueueLock) {
+            commPcmQueue.clear();
+        }
+        lastCommAudioActiveMs = 0L;
+    }
+
     private void stopAudioCaptureIfMatches(AudioRecord rec, ParcelFileDescriptor writeEnd) {
         synchronized (audioLock) {
             if (activeAudioRecord == rec) {
                 activeAudioRecord = null;
                 audioStopRequested = true;
+                stopCommOverlayCaptureLocked();
                 try {
                     if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
                         rec.stop();
@@ -885,6 +1178,7 @@ public final class CarDisplayDaemon {
 
     private void stopAudioCaptureLocked() {
         audioStopRequested = true;
+        stopCommOverlayCaptureLocked();
         if (activeAudioRecord != null) {
             try {
                 if (activeAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
@@ -911,6 +1205,7 @@ public final class CarDisplayDaemon {
             stopNavAudioCapture();
             int[] navUids = resolveInstalledPackageUids("com.autonavi.minimap", "com.autonavi.amapauto");
             if (navUids.length == 0) {
+                lastNavCaptureStatus = "no_nav_uids";
                 return null;
             }
             Object audioPolicy = null;
@@ -925,6 +1220,13 @@ public final class CarDisplayDaemon {
                 Class<?> ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
 
                 Object ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance();
+                try {
+                    ruleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, 0);
+                } catch (Throwable ignored) {}
+                try {
+                    ruleBuilderClass.getMethod("allowPrivilegedMediaPlaybackCapture", boolean.class)
+                        .invoke(ruleBuilder, Boolean.TRUE);
+                } catch (Throwable ignored) {}
                 final int ruleMatchUid = 4; // AudioMixingRule.RULE_MATCH_UID
                 Method addMixRule = ruleBuilderClass.getMethod("addMixRule", int.class, Object.class);
                 for (int uid : navUids) {
@@ -935,7 +1237,7 @@ public final class CarDisplayDaemon {
                 AudioFormat mixFmt = new AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(sampleRate)
-                    .setChannelMask(channels == 1 ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO)
+                    .setChannelMask(channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO)
                     .build();
 
                 Object mixBuilder = mixBuilderClass.getDeclaredConstructor(ruleClass).newInstance(mixingRule);
@@ -944,22 +1246,30 @@ public final class CarDisplayDaemon {
                 Object audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder);
 
                 Object apBuilder = apBuilderClass.getDeclaredConstructor(Context.class).newInstance(shellContext);
+                try {
+                    apBuilderClass.getMethod("setLooper", Looper.class).invoke(apBuilder, Looper.getMainLooper());
+                } catch (Throwable ignored) {}
                 apBuilderClass.getMethod("addMix", mixClass).invoke(apBuilder, audioMix);
                 audioPolicy = apBuilderClass.getMethod("build").invoke(apBuilder);
 
                 Object audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE);
-                if (audioManager == null) return null;
+                if (audioManager == null) {
+                    lastNavCaptureStatus = "no_am";
+                    return null;
+                }
                 int regRes = (Integer) audioManager.getClass()
                     .getMethod("registerAudioPolicy", apClass)
                     .invoke(audioManager, audioPolicy);
                 if (regRes != 0) {
+                    lastNavCaptureStatus = "reg_err_" + regRes;
                     return null;
                 }
-                record = (AudioRecord) apClass.getMethod("createAudioRecordSink", mixClass)
-                    .invoke(audioPolicy, audioMix);
+                StringBuilder sinkStatus = new StringBuilder();
+                record = createContextBoundAudioRecordSink(audioPolicy, audioMix, sampleRate, channels, sinkStatus);
                 if (record == null || record.getState() != AudioRecord.STATE_INITIALIZED) {
                     unregisterAudioPolicyQuiet(audioPolicy);
                     if (record != null) record.release();
+                    lastNavCaptureStatus = sinkStatus.length() > 0 ? sinkStatus.toString() : "sink_uninit";
                     return null;
                 }
 
@@ -973,6 +1283,7 @@ public final class CarDisplayDaemon {
                 navAudioPipeWriteEnd = writeEnd;
                 navAudioStopRequested = false;
                 capturedRec.startRecording();
+                lastNavCaptureStatus = sinkStatus.length() > 0 ? ("ok:" + sinkStatus) : "ok";
 
                 Thread t = new Thread(() -> {
                     byte[] pcm = new byte[frameBytes];
@@ -986,7 +1297,13 @@ public final class CarDisplayDaemon {
                                 filled += n;
                             }
                             if (filled < 0) break;
-                            if (filled == frameBytes) fos.write(pcm, 0, frameBytes);
+                            if (filled == frameBytes) {
+                                long commTs = lastCommAudioActiveMs;
+                                if (commTs > 0L && (SystemClock.elapsedRealtime() - commTs) < 600L) {
+                                    AudioPcmProcessor.attenuatePcm16Le(pcm, 0, frameBytes, 2);
+                                }
+                                fos.write(pcm, 0, frameBytes);
+                            }
                         }
                     } catch (Throwable ignored) {
                     } finally {
@@ -997,7 +1314,13 @@ public final class CarDisplayDaemon {
                 navAudioCaptureThread = t;
                 t.start();
                 return readEnd;
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                String msg = cause.getMessage();
+                String cleaned = (msg != null && !msg.isEmpty()) ? msg.replaceAll("[^A-Za-z0-9_.:/-]", "_") : "";
+                String safeMsg = cleaned.isEmpty() ? "" : cleaned.substring(0, Math.min(cleaned.length(), 48));
+                lastNavCaptureStatus = "err_" + cause.getClass().getSimpleName()
+                    + (safeMsg.isEmpty() ? "" : (":" + safeMsg));
                 unregisterAudioPolicyQuiet(audioPolicy);
                 if (record != null) { try { record.release(); } catch (Throwable ignored2) {} }
                 if (pipe != null) {
@@ -1252,6 +1575,107 @@ public final class CarDisplayDaemon {
         }
     }
 
+    private static final Pattern BT_MAC_PATTERN = Pattern.compile(
+        "(?i)\\b([0-9a-f]{2}(?::[0-9a-f]{2}){5})\\b");
+
+    private static String extractValidBtMac(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        Matcher m = BT_MAC_PATTERN.matcher(raw);
+        while (m.find()) {
+            String candidate = m.group(1).toUpperCase(Locale.US);
+            if (!"02:00:00:00:00:00".equals(candidate)
+                    && !"00:00:00:00:00:00".equals(candidate)
+                    && !"FF:FF:FF:FF:FF:FF".equals(candidate)) {
+                return candidate;
+            }
+        }
+        return "";
+    }
+
+    private static String readLocalBluetoothMac() {
+        String direct = readShellOutput(1500L, "/system/bin/settings", "get", "secure", "bluetooth_address");
+        String mac = extractValidBtMac(direct);
+        if (!mac.isEmpty()) {
+            return mac;
+        }
+        String dump = readShellOutput(2500L, "/system/bin/dumpsys", "bluetooth_manager");
+        if (dump != null && !dump.isEmpty()) {
+            String[] lines = dump.split("\\r?\\n");
+            for (String line : lines) {
+                String lower = line.toLowerCase(Locale.US);
+                if (lower.contains("address:") && !lower.contains("bonded") && !lower.contains("connected")) {
+                    String found = extractValidBtMac(line);
+                    if (!found.isEmpty()) {
+                        return found;
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    private static int grantAllAppPermissions() {
+        final String pkg = "dev.carbridge.probe";
+        int mask = 0;
+
+        // Unlock Android 13-16 restricted settings first so notification listener & accessibility succeed.
+        runShellCmd(2000L, "/system/bin/appops", "set", pkg, "ACCESS_RESTRICTED_SETTINGS", "allow");
+
+        // Bit 0: WRITE_SECURE_SETTINGS (enables reboot-persistent auto-rebind & wireless ADB auto-enable)
+        if (runShellCmd(2500L, "/system/bin/pm", "grant", pkg, "android.permission.WRITE_SECURE_SETTINGS")) {
+            mask |= (1 << 0);
+        }
+
+        // Bit 1: Runtime Bluetooth / Notification / Mic permissions
+        String[] runtimePerms = new String[] {
+            "android.permission.BLUETOOTH_CONNECT",
+            "android.permission.BLUETOOTH_SCAN",
+            "android.permission.BLUETOOTH_ADVERTISE",
+            "android.permission.POST_NOTIFICATIONS",
+            "android.permission.RECORD_AUDIO"
+        };
+        int grantedRuntime = 0;
+        for (String perm : runtimePerms) {
+            if (runShellCmd(2000L, "/system/bin/pm", "grant", pkg, perm)) {
+                grantedRuntime++;
+            }
+        }
+        if (grantedRuntime >= 3) {
+            mask |= (1 << 1);
+        }
+
+        // Bit 2: Battery optimization whitelist + unrestricted background execution
+        boolean idleOk = runShellCmd(2500L, "/system/bin/cmd", "deviceidle", "whitelist", "+" + pkg);
+        boolean bgOk = runShellCmd(2000L, "/system/bin/appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow");
+        if (idleOk || bgOk) {
+            mask |= (1 << 2);
+        }
+
+        // Bit 3: Notification listener for right-card media cover & navigation card sync
+        String listenerComp = pkg + "/dev.carbridge.probe.data.CarMediaNotificationListener";
+        if (runShellCmd(2500L, "/system/bin/cmd", "notification", "allow_listener", listenerComp)) {
+            mask |= (1 << 3);
+        }
+
+        // Bit 4: Accessibility service (preserve all existing enabled services)
+        String accComp = pkg + "/dev.carbridge.probe.data.CarPlayAccessibilityService";
+        String existing = readShellOutput(1500L, "/system/bin/settings", "get", "secure", "enabled_accessibility_services");
+        String nextVal;
+        if (existing == null || existing.isEmpty() || "null".equalsIgnoreCase(existing)) {
+            nextVal = accComp;
+        } else if (existing.contains(accComp)) {
+            nextVal = existing;
+        } else {
+            nextVal = existing + ":" + accComp;
+        }
+        boolean accPut = runShellCmd(2000L, "/system/bin/settings", "put", "secure", "enabled_accessibility_services", nextVal);
+        boolean accOn = runShellCmd(1500L, "/system/bin/settings", "put", "secure", "accessibility_enabled", "1");
+        if (accPut && accOn) {
+            mask |= (1 << 4);
+        }
+        return mask;
+    }
+
     private static String readShellOutput(long timeoutMs, String... cmd) {
         java.lang.Process p = null;
         try {
@@ -1314,12 +1738,22 @@ public final class CarDisplayDaemon {
         }
     }
 
+    private static boolean isGlobalMediaKeyCode(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY
+            || keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
+            || keyCode == KeyEvent.KEYCODE_MEDIA_NEXT
+            || keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            || keyCode == KeyEvent.KEYCODE_MEDIA_STOP;
+    }
+
     private boolean injectKey(int displayId, int action, int keyCode, int metaState) {
         if (inputInjector == null || injectInputEventMethod == null || setDisplayIdMethod == null || keyCode <= 0) {
             return false;
         }
+        boolean globalMediaKey = isGlobalMediaKeyCode(keyCode) && displayId <= 0;
         int targetDisplay = displayId > 0 ? displayId : activeDisplayId;
-        if (targetDisplay <= 0) return false;
+        if (!globalMediaKey && targetDisplay <= 0) return false;
         int effMeta = metaState;
         if ((effMeta & KeyEvent.META_SHIFT_ON) != 0) {
             effMeta |= KeyEvent.META_SHIFT_LEFT_ON;
@@ -1330,7 +1764,9 @@ public final class CarDisplayDaemon {
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
             KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
         try {
-            setDisplayIdMethod.invoke(ev, targetDisplay);
+            if (!globalMediaKey) {
+                setDisplayIdMethod.invoke(ev, targetDisplay);
+            }
             return (Boolean) injectInputEventMethod.invoke(inputInjector, ev, INJECT_INPUT_EVENT_MODE_ASYNC);
         } catch (Throwable t) {
             return false;
@@ -1360,9 +1796,11 @@ public final class CarDisplayDaemon {
         StringBuilder detail = new StringBuilder("rate=" + rate);
         synchronized (pstnLock) {
             pstnStopRequested = false;
+            tryEnterCallRedirectMode(detail);
             AudioRecord dlRecord = openPstnDownlinkRecord(rate, detail);
             AudioTrack ulTrack = openPstnUplinkTrack(rate, detail);
             if (dlRecord == null && ulTrack == null) {
+                restoreCallRedirectMode();
                 return new PstnBridgeResult(false, false, null, null, detail.toString());
             }
             ParcelFileDescriptor dlReadReturn = null;
@@ -1378,6 +1816,9 @@ public final class CarDisplayDaemon {
                     final int frameBytes = Math.max(640, (rate / 50) * 2);
                     recRef.startRecording();
                     pstnDlThread = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+                        } catch (Throwable ignored) {}
                         byte[] buf = new byte[frameBytes];
                         try (FileOutputStream fos = new FileOutputStream(writeRef.getFileDescriptor())) {
                             while (!pstnStopRequested) {
@@ -1402,14 +1843,28 @@ public final class CarDisplayDaemon {
                     final AudioTrack trkRef = ulTrack;
                     final ParcelFileDescriptor readRef = pipe[0];
                     final int frameBytes = Math.max(640, (rate / 50) * 2);
+                    try { trkRef.setVolume(AudioTrack.getMaxVolume()); } catch (Throwable ignored) {}
                     trkRef.play();
+                    try {
+                        detail.append(" ulRate=").append(trkRef.getSampleRate());
+                        AudioDeviceInfo routed = trkRef.getRoutedDevice();
+                        if (routed != null) {
+                            detail.append(" ulDev=").append(routed.getType());
+                        }
+                    } catch (Throwable ignored) {}
                     pstnUlThread = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+                        } catch (Throwable ignored) {}
                         byte[] buf = new byte[frameBytes];
                         try (FileInputStream fis = new FileInputStream(readRef.getFileDescriptor())) {
                             while (!pstnStopRequested) {
                                 int n = fis.read(buf, 0, buf.length);
                                 if (n > 0) {
-                                    trkRef.write(buf, 0, n);
+                                    int even = n & ~1;
+                                    if (even > 0) {
+                                        trkRef.write(buf, 0, even, AudioTrack.WRITE_BLOCKING);
+                                    }
                                 } else if (n < 0) {
                                     break;
                                 }
@@ -1419,6 +1874,9 @@ public final class CarDisplayDaemon {
                     }, "CarBridge-PSTN-UL");
                     pstnUlThread.setDaemon(true);
                     pstnUlThread.start();
+                }
+                if (pstnModeRedirectApplied || savedVoiceCallVolume >= 0 || incallMusicParamApplied) {
+                    startPstnCallEndWatchdogLocked();
                 }
                 return new PstnBridgeResult(
                     dlRecord != null, ulTrack != null, dlReadReturn, ulWriteReturn, detail.toString());
@@ -1432,6 +1890,189 @@ public final class CarDisplayDaemon {
         }
     }
 
+    private boolean invokeIAudioSetMode(int mode, StringBuilder detail) {
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder b = (IBinder) smClass.getMethod("getService", String.class)
+                .invoke(null, Context.AUDIO_SERVICE);
+            if (b == null) {
+                return false;
+            }
+            Class<?> stubClass = Class.forName("android.media.IAudioService$Stub");
+            Object svc = stubClass.getMethod("asInterface", IBinder.class).invoke(null, b);
+            if (svc == null) {
+                return false;
+            }
+            Method setMode3 = null;
+            for (Method m : svc.getClass().getMethods()) {
+                if (!"setMode".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 3 && p[0] == int.class && IBinder.class.isAssignableFrom(p[1]) && p[2] == String.class) {
+                    setMode3 = m;
+                    break;
+                }
+            }
+            if (setMode3 != null) {
+                setMode3.invoke(svc, mode, pstnModeToken, SHELL_PACKAGE);
+                return true;
+            }
+            if (detail != null) {
+                detail.append(" iaudioSetMode=missing");
+            }
+        } catch (Throwable t) {
+            if (detail != null) {
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                detail.append(" iaudioErr=").append(cause.getClass().getSimpleName());
+            }
+        }
+        return false;
+    }
+
+    private void tryEnterCallRedirectMode(StringBuilder detail) {
+        pstnModeRedirectApplied = false;
+        pstnModeSetViaBinder = false;
+        savedVoiceCallVolume = -1;
+        incallMusicParamApplied = false;
+        try {
+            AudioManager am = (AudioManager) shellContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) {
+                detail.append(" modeRedir=no_am");
+                return;
+            }
+            int modeBefore = am.getMode();
+            if (!CarPlayTelephonyProtocol.shouldUseCallRedirectMode(Build.MANUFACTURER)) {
+                // Samsung Qualcomm Audio HAL accepts TYPE_TELEPHONY uplink writes but drops them
+                // before the cellular modem TX mixer; forcing MODE_CALL_REDIRECT kills the local
+                // microphone and makes two-way conversation impossible. Keep MODE_IN_CALL so the
+                // phone mic stays active, minimize earpiece volume during the call, and also try
+                // Qualcomm's incall_music parameter in case TX mixing activates in MODE_IN_CALL.
+                int curVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL);
+                int minVol = 0;
+                try {
+                    minVol = am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL);
+                } catch (Throwable ignored) {}
+                savedVoiceCallVolume = curVol;
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVol, 0);
+                } catch (Throwable ignored) {}
+                try {
+                    am.setParameters("incall_music_enabled=true");
+                    incallMusicParamApplied = true;
+                } catch (Throwable ignored) {}
+                int afterVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL);
+                detail.append(" modeBefore=").append(modeBefore)
+                    .append(" modeAfter=").append(am.getMode())
+                    .append(" modeRedir=skip_samsung_vol_")
+                    .append(curVol).append("to").append(afterVol);
+                return;
+            }
+            int redirectMode = AudioManager.class.getField("MODE_CALL_REDIRECT").getInt(null);
+            boolean viaBinder = invokeIAudioSetMode(redirectMode, detail);
+            int modeAfter = am.getMode();
+            if (viaBinder && modeAfter == redirectMode) {
+                pstnModeRedirectApplied = true;
+                pstnModeSetViaBinder = true;
+                detail.append(" modeBefore=").append(modeBefore)
+                    .append(" modeAfter=").append(modeAfter)
+                    .append(" modeRedir=iaudio_ok");
+                return;
+            }
+            am.setMode(redirectMode);
+            modeAfter = am.getMode();
+            pstnModeRedirectApplied = (modeAfter == redirectMode);
+            pstnModeSetViaBinder = false;
+            detail.append(" modeBefore=").append(modeBefore)
+                .append(" modeAfter=").append(modeAfter)
+                .append(" modeRedir=").append(pstnModeRedirectApplied ? "am_ok" : "ignored");
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            pstnModeRedirectApplied = false;
+            pstnModeSetViaBinder = false;
+            detail.append(" modeRedirErr=").append(cause.getClass().getSimpleName());
+        }
+    }
+
+    private boolean querySystemInCall() {
+        try {
+            Object tm = shellContext.getSystemService(Context.TELEPHONY_SERVICE);
+            if (tm != null) {
+                Method getCallState = tm.getClass().getMethod("getCallState");
+                int callState = ((Number) getCallState.invoke(tm)).intValue();
+                return callState != 0; // RINGING (1) or OFFHOOK (2)
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object telecom = shellContext.getSystemService(Context.TELECOM_SERVICE);
+            if (telecom != null) {
+                Method isInCall = telecom.getClass().getMethod("isInCall");
+                Object res = isInCall.invoke(telecom);
+                if (res instanceof Boolean) {
+                    return ((Boolean) res).booleanValue();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void startPstnCallEndWatchdogLocked() {
+        Thread w = new Thread(() -> {
+            long startMs = SystemClock.elapsedRealtime();
+            boolean seenActive = false;
+            int consecutiveIdle = 0;
+            try {
+                while (!pstnStopRequested && (pstnModeRedirectApplied || savedVoiceCallVolume >= 0 || incallMusicParamApplied)) {
+                    try { Thread.sleep(250L); } catch (InterruptedException ie) { break; }
+                    if (pstnStopRequested) break;
+                    if (querySystemInCall()) {
+                        seenActive = true;
+                        consecutiveIdle = 0;
+                    } else {
+                        consecutiveIdle++;
+                        long elapsed = SystemClock.elapsedRealtime() - startMs;
+                        if ((seenActive && consecutiveIdle >= 2) || (!seenActive && elapsed >= 3000L && consecutiveIdle >= 4)) {
+                            stopPstnCallAudio();
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }, "CarBridge-PSTN-Watchdog");
+        w.setDaemon(true);
+        pstnWatchdogThread = w;
+        w.start();
+    }
+
+    private void restoreCallRedirectMode() {
+        int restoreVol = savedVoiceCallVolume;
+        savedVoiceCallVolume = -1;
+        boolean clearIncallMusic = incallMusicParamApplied;
+        incallMusicParamApplied = false;
+        boolean restoreMode = pstnModeRedirectApplied;
+        boolean wasBinder = pstnModeSetViaBinder;
+        pstnModeRedirectApplied = false;
+        pstnModeSetViaBinder = false;
+        try {
+            AudioManager am = (AudioManager) shellContext.getSystemService(Context.AUDIO_SERVICE);
+            if (clearIncallMusic && am != null) {
+                try { am.setParameters("incall_music_enabled=false"); } catch (Throwable ignored) {}
+            }
+            if (restoreVol >= 0 && am != null) {
+                try { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, restoreVol, 0); } catch (Throwable ignored) {}
+            }
+            if (!restoreMode) return;
+            if (wasBinder) {
+                invokeIAudioSetMode(AudioManager.MODE_NORMAL, null);
+                return;
+            }
+            if (am != null) {
+                int redirectMode = AudioManager.class.getField("MODE_CALL_REDIRECT").getInt(null);
+                if (am.getMode() == redirectMode) {
+                    am.setMode(AudioManager.MODE_NORMAL);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private AudioRecord openPstnDownlinkRecord(int rate, StringBuilder detail) {
         AudioFormat fmt = new AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -1440,7 +2081,23 @@ public final class CarDisplayDaemon {
             .build();
         int minBuf = Math.max(AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT), (rate / 50) * 2 * 4);
-        // Primary: AudioRecord.Builder.setCallRedirectionMode(CALL_REDIRECT_PSTN)
+        // Primary: AOSP AudioManager.getCallDownlinkExtractionAudioRecord(AudioFormat)
+        // which sets VOICE_DOWNLINK + CALL_REDIRECT_PSTN + TELEPHONY_RX attributes together.
+        try {
+            AudioManager am = (AudioManager) shellContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                Method m = AudioManager.class.getMethod("getCallDownlinkExtractionAudioRecord", AudioFormat.class);
+                Object r = m.invoke(am, fmt);
+                if (r instanceof AudioRecord && ((AudioRecord) r).getState() == AudioRecord.STATE_INITIALIZED) {
+                    detail.append(" dl=mgr_ok");
+                    return (AudioRecord) r;
+                }
+                if (r instanceof AudioRecord) ((AudioRecord) r).release();
+            }
+        } catch (Throwable t) {
+            detail.append(" dlMgrErr=").append(t.getClass().getSimpleName());
+        }
+        // Fallback: AudioRecord.Builder.setCallRedirectionMode(CALL_REDIRECT_PSTN)
         try {
             int pstnMode = AudioManager.class.getField("CALL_REDIRECT_PSTN").getInt(null);
             AudioRecord.Builder b = new AudioRecord.Builder()
@@ -1457,21 +2114,6 @@ public final class CarDisplayDaemon {
         } catch (Throwable t) {
             detail.append(" dlRedirErr=").append(t.getClass().getSimpleName());
         }
-        // Fallback: AudioManager.getCallDownlinkExtractionAudioRecord(AudioFormat)
-        try {
-            AudioManager am = (AudioManager) shellContext.getSystemService(Context.AUDIO_SERVICE);
-            if (am != null) {
-                Method m = AudioManager.class.getMethod("getCallDownlinkExtractionAudioRecord", AudioFormat.class);
-                Object r = m.invoke(am, fmt);
-                if (r instanceof AudioRecord && ((AudioRecord) r).getState() == AudioRecord.STATE_INITIALIZED) {
-                    detail.append(" dl=mgr_ok");
-                    return (AudioRecord) r;
-                }
-                if (r instanceof AudioRecord) ((AudioRecord) r).release();
-            }
-        } catch (Throwable t) {
-            detail.append(" dlMgrErr=").append(t.getClass().getSimpleName());
-        }
         return null;
     }
 
@@ -1483,7 +2125,22 @@ public final class CarDisplayDaemon {
             .build();
         int minBuf = Math.max(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT), (rate / 50) * 2 * 4);
-        // Primary: AudioTrack.Builder.setCallRedirectionMode(CALL_REDIRECT_PSTN)
+        // Primary: AOSP AudioManager.getCallUplinkInjectionAudioTrack(AudioFormat)
+        try {
+            AudioManager am = (AudioManager) shellContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                Method m = AudioManager.class.getMethod("getCallUplinkInjectionAudioTrack", AudioFormat.class);
+                Object r = m.invoke(am, fmt);
+                if (r instanceof AudioTrack && ((AudioTrack) r).getState() == AudioTrack.STATE_INITIALIZED) {
+                    detail.append(" ul=mgr_ok");
+                    return (AudioTrack) r;
+                }
+                if (r instanceof AudioTrack) ((AudioTrack) r).release();
+            }
+        } catch (Throwable t) {
+            detail.append(" ulMgrErr=").append(t.getClass().getSimpleName());
+        }
+        // Fallback: AudioTrack.Builder.setCallRedirectionMode(CALL_REDIRECT_PSTN)
         try {
             int pstnMode = AudioManager.class.getField("CALL_REDIRECT_PSTN").getInt(null);
             AudioTrack.Builder b = new AudioTrack.Builder()
@@ -1501,27 +2158,13 @@ public final class CarDisplayDaemon {
         } catch (Throwable t) {
             detail.append(" ulRedirErr=").append(t.getClass().getSimpleName());
         }
-        // Fallback: AudioManager.getCallUplinkInjectionAudioTrack(AudioFormat)
-        try {
-            AudioManager am = (AudioManager) shellContext.getSystemService(Context.AUDIO_SERVICE);
-            if (am != null) {
-                Method m = AudioManager.class.getMethod("getCallUplinkInjectionAudioTrack", AudioFormat.class);
-                Object r = m.invoke(am, fmt);
-                if (r instanceof AudioTrack && ((AudioTrack) r).getState() == AudioTrack.STATE_INITIALIZED) {
-                    detail.append(" ul=mgr_ok");
-                    return (AudioTrack) r;
-                }
-                if (r instanceof AudioTrack) ((AudioTrack) r).release();
-            }
-        } catch (Throwable t) {
-            detail.append(" ulMgrErr=").append(t.getClass().getSimpleName());
-        }
         return null;
     }
 
     private void stopPstnCallAudio() {
         synchronized (pstnLock) {
             pstnStopRequested = true;
+            restoreCallRedirectMode();
             if (activePstnDownlinkRecord != null) {
                 try { activePstnDownlinkRecord.stop(); } catch (Throwable ignored) {}
                 try { activePstnDownlinkRecord.release(); } catch (Throwable ignored) {}
@@ -1547,6 +2190,12 @@ public final class CarDisplayDaemon {
             if (pstnUlThread != null) {
                 pstnUlThread.interrupt();
                 pstnUlThread = null;
+            }
+            if (pstnWatchdogThread != null) {
+                if (Thread.currentThread() != pstnWatchdogThread) {
+                    pstnWatchdogThread.interrupt();
+                }
+                pstnWatchdogThread = null;
             }
         }
     }
@@ -1935,6 +2584,7 @@ public final class CarDisplayDaemon {
                         } else {
                             reply.writeInt(0);
                         }
+                        reply.writeString(lastCommPolicyStatus);
                         return true;
                     }
                     case CarDisplayProtocol.TX_STOP_AUDIO_CAPTURE: {
@@ -2041,6 +2691,7 @@ public final class CarDisplayDaemon {
                         } else {
                             reply.writeInt(0);
                         }
+                        reply.writeString(lastNavCaptureStatus);
                         return true;
                     }
                     case CarDisplayProtocol.TX_STOP_NAV_AUDIO_CAPTURE: {
@@ -2102,6 +2753,22 @@ public final class CarDisplayDaemon {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
                         stopPstnCallAudio();
                         reply.writeNoException();
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_GRANT_ALL_APP_PERMS: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        int mask = grantAllAppPermissions();
+                        String btMac = readLocalBluetoothMac();
+                        reply.writeNoException();
+                        reply.writeInt(mask);
+                        reply.writeString(btMac);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_GET_LOCAL_BT_MAC: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        String btMac = readLocalBluetoothMac();
+                        reply.writeNoException();
+                        reply.writeString(btMac);
                         return true;
                     }
                     default:

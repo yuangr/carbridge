@@ -37,7 +37,22 @@ public final class CarBridgeIcons {
         STOP,
         CHEVRON_DOWN,
         CHEVRON_UP,
-        SWAP
+        SWAP,
+        CLOSE,
+        MUSIC_NOTE,
+        SKIP_PREV,
+        PLAY,
+        PAUSE,
+        SKIP_NEXT,
+        EXPAND,
+        WIFI,
+        CHECK_CIRCLE,
+        UPDATE,
+        INFO,
+        USER,
+        LINK,
+        VOLUME,
+        PALETTE
     }
 
     private CarBridgeIcons() {}
@@ -273,6 +288,145 @@ public final class CarBridgeIcons {
                     path.lineTo(5.5f, 15.5f);
                     path.lineTo(9f, 18.5f);
                     c.drawPath(path, strokePaint);
+                    break;
+
+                case CLOSE:
+                    c.drawLine(6.5f, 6.5f, 17.5f, 17.5f, strokePaint);
+                    c.drawLine(17.5f, 6.5f, 6.5f, 17.5f, strokePaint);
+                    break;
+
+                case MUSIC_NOTE:
+                    path.moveTo(10f, 17f);
+                    path.lineTo(10f, 6.5f);
+                    path.lineTo(19f, 4.8f);
+                    path.lineTo(19f, 15.2f);
+                    c.drawPath(path, strokePaint);
+                    c.drawCircle(7.8f, 17.4f, 2.3f, fillPaint);
+                    c.drawCircle(16.8f, 15.6f, 2.3f, fillPaint);
+                    break;
+
+                case SKIP_PREV:
+                    c.drawLine(6.5f, 6.2f, 6.5f, 17.8f, strokePaint);
+                    path.moveTo(17.5f, 6.4f);
+                    path.lineTo(9.5f, 12f);
+                    path.lineTo(17.5f, 17.6f);
+                    path.close();
+                    c.drawPath(path, fillPaint);
+                    break;
+
+                case PLAY:
+                    path.moveTo(7.5f, 5.5f);
+                    path.lineTo(18.8f, 12f);
+                    path.lineTo(7.5f, 18.5f);
+                    path.close();
+                    c.drawPath(path, fillPaint);
+                    break;
+
+                case PAUSE:
+                    rf.set(6.5f, 5.5f, 10.2f, 18.5f);
+                    c.drawRoundRect(rf, 1.3f, 1.3f, fillPaint);
+                    rf.set(13.8f, 5.5f, 17.5f, 18.5f);
+                    c.drawRoundRect(rf, 1.3f, 1.3f, fillPaint);
+                    break;
+
+                case SKIP_NEXT:
+                    c.drawLine(17.5f, 6.2f, 17.5f, 17.8f, strokePaint);
+                    path.moveTo(6.5f, 6.4f);
+                    path.lineTo(14.5f, 12f);
+                    path.lineTo(6.5f, 17.6f);
+                    path.close();
+                    c.drawPath(path, fillPaint);
+                    break;
+
+                case EXPAND:
+                    path.moveTo(14.5f, 5f);
+                    path.lineTo(19f, 5f);
+                    path.lineTo(19f, 9.5f);
+                    path.moveTo(19f, 5f);
+                    path.lineTo(13.2f, 10.8f);
+                    path.moveTo(9.5f, 19f);
+                    path.lineTo(5f, 19f);
+                    path.lineTo(5f, 14.5f);
+                    path.moveTo(5f, 19f);
+                    path.lineTo(10.8f, 13.2f);
+                    c.drawPath(path, strokePaint);
+                    break;
+
+                case WIFI:
+                    rf.set(3.5f, 6f, 20.5f, 23f);
+                    c.drawArc(rf, 225f, 90f, false, strokePaint);
+                    rf.set(7f, 9.5f, 17f, 19.5f);
+                    c.drawArc(rf, 225f, 90f, false, strokePaint);
+                    c.drawCircle(12f, 17.5f, 1.5f, fillPaint);
+                    break;
+
+                case CHECK_CIRCLE:
+                    c.drawCircle(12f, 12f, 8.5f, strokePaint);
+                    path.moveTo(8.3f, 12.2f);
+                    path.lineTo(10.9f, 14.8f);
+                    path.lineTo(16.1f, 9.5f);
+                    c.drawPath(path, strokePaint);
+                    break;
+
+                case UPDATE:
+                    rf.set(4.5f, 4.5f, 19.5f, 19.5f);
+                    c.drawArc(rf, 35f, 290f, false, strokePaint);
+                    path.moveTo(16.2f, 4.2f);
+                    path.lineTo(19.5f, 5.2f);
+                    path.lineTo(18.5f, 8.5f);
+                    c.drawPath(path, strokePaint);
+                    break;
+
+                case INFO:
+                    c.drawCircle(12f, 12f, 8.5f, strokePaint);
+                    c.drawLine(12f, 11.2f, 12f, 16.2f, strokePaint);
+                    c.drawCircle(12f, 8.2f, 1.05f, fillPaint);
+                    break;
+
+                case USER:
+                    c.drawCircle(12f, 8.2f, 3.3f, strokePaint);
+                    path.moveTo(5.5f, 19f);
+                    path.cubicTo(5.5f, 15.2f, 8.2f, 13.6f, 12f, 13.6f);
+                    path.cubicTo(15.8f, 13.6f, 18.5f, 15.2f, 18.5f, 19f);
+                    c.drawPath(path, strokePaint);
+                    break;
+
+                case LINK:
+                    path.moveTo(14f, 5f);
+                    path.lineTo(19f, 5f);
+                    path.lineTo(19f, 10f);
+                    path.moveTo(19f, 5f);
+                    path.lineTo(11.5f, 12.5f);
+                    path.moveTo(18f, 13.5f);
+                    path.lineTo(18f, 17.5f);
+                    path.quadTo(18f, 19f, 16.5f, 19f);
+                    path.lineTo(6.5f, 19f);
+                    path.quadTo(5f, 19f, 5f, 17.5f);
+                    path.lineTo(5f, 7.5f);
+                    path.quadTo(5f, 6f, 6.5f, 6f);
+                    path.lineTo(10.5f, 6f);
+                    c.drawPath(path, strokePaint);
+                    break;
+
+                case VOLUME:
+                    path.moveTo(4.5f, 9.6f);
+                    path.lineTo(8.2f, 9.6f);
+                    path.lineTo(12.6f, 6f);
+                    path.lineTo(12.6f, 18f);
+                    path.lineTo(8.2f, 14.4f);
+                    path.lineTo(4.5f, 14.4f);
+                    path.close();
+                    c.drawPath(path, strokePaint);
+                    rf.set(13.2f, 8.6f, 17.6f, 15.4f);
+                    c.drawArc(rf, -50f, 100f, false, strokePaint);
+                    rf.set(14.5f, 6.2f, 20.5f, 17.8f);
+                    c.drawArc(rf, -50f, 100f, false, strokePaint);
+                    break;
+
+                case PALETTE:
+                    c.drawCircle(12f, 12f, 8.5f, strokePaint);
+                    rf.set(4.6f, 4.6f, 19.4f, 19.4f);
+                    c.drawArc(rf, -90f, 180f, true, fillPaint);
                     break;
             }
             c.restore();

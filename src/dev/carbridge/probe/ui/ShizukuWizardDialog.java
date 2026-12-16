@@ -299,8 +299,10 @@ public final class ShizukuWizardDialog {
         stepsBox.setOrientation(LinearLayout.VERTICAL);
         stepsBox.setPadding(0, UiTheme.dp(activity, 8), 0, UiTheme.dp(activity, 10));
         stepsBox.addView(createStepLine(activity, theme, "1", "点下方按钮启动后台端口监听并跳转「开发者选项」"));
-        stepsBox.addView(createStepLine(activity, theme, "2", "打开「无线调试」→「使用配对码配对设备」（保持弹窗）"));
-        stepsBox.addView(createStepLine(activity, theme, "3",
+        stepsBox.addView(createStepLine(activity, theme, "2",
+            "【推荐】先将「默认 USB 配置」设为「仅充电」（如有「仅调试」也可），避免切换 Wi-Fi 或连接电脑后需重新授权"));
+        stepsBox.addView(createStepLine(activity, theme, "3", "打开「无线调试」→「使用配对码配对设备」（保持弹窗）"));
+        stepsBox.addView(createStepLine(activity, theme, "4",
             autoReadReady
                 ? "等待自动配对完成；若未自动触发则下拉通知仅输入 6 位码（免填端口）"
                 : "下拉通知栏点「输入 6 位配对码」发送即可（端口自动捕获，免记端口）"));

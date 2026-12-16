@@ -100,11 +100,13 @@ public final class StreamSetupProbe {
     public interface CarTelephonyHandler {
         boolean startBridge(
                 java.net.DatagramSocket udpSocket,
+                java.net.DatagramSocket controlUdpSocket,
                 CarPlayTelephonyProtocol.TelephonyStreamSpec spec,
                 byte[] downlinkOutputKey,
                 byte[] uplinkInputKey,
                 String peerHost,
                 int peerDataPort,
+                int peerControlPort,
                 java.util.concurrent.atomic.AtomicBoolean activeFlag,
                 BooleanSupplier canceled,
                 Runnable onStopped,
@@ -116,6 +118,19 @@ public final class StreamSetupProbe {
     /** Registers the Android-layer duplex telephony bridge handler. */
     public static void setCarTelephonyHandler(CarTelephonyHandler handler) {
         carTelephonyHandler = handler;
+    }
+
+    /** Returns a compact non-PII reason explaining why telephony call start cannot queue right now. */
+    public static String describeTelephonyStartBlockReason() {
+        RtspRunState st = activeMicSessionState;
+        if (st == null) return "no_active_session";
+        if (!RtspRunState.telephonyCallBridgeEnabled) return "pref_disabled";
+        if (st.telephonyStreamSpec == null) return "no_telephony_spec";
+        if (!st.pairVerifySucceeded) return "pair_verify_incomplete";
+        if (st.hapSharedKey == null || st.hapSharedKey.length < 32) return "no_hap_key";
+        if (st.controlClosed.get()) return "control_closed";
+        if (carTelephonyHandler == null) return "no_handler";
+        return "ready";
     }
 
     /** Queues CarPlay {@code type=100 telephony} stream setup when a cellular call becomes active. */
@@ -217,6 +232,15 @@ public final class StreamSetupProbe {
 
     public static VideoFrameSource.Factory getAltVideoSourceFactory() {
         return altVideoSourceFactory;
+    }
+
+    /** Notifies the active CarPlay RTSP loop when {@code type=101} nav speech starts/stops so it can send {@code duckAudio}/{@code unduckAudio}. */
+    public static void notifyNavAudioSpeakingChanged(boolean speaking) {
+        RtspRunState st = activeMicSessionState;
+        if (st == null || st.controlClosed.get() || !st.navAudioActive || !st.navDuckSupported) {
+            return;
+        }
+        st.navDuckRequest.set(speaking ? 1 : -1);
     }
 
     /** Registers an optional independent navigation audio capture factory for {@code type=101}. */
@@ -817,7 +841,15 @@ public final class StreamSetupProbe {
                         }
                     }
                     if (st.telephonyTeardownPending.compareAndSet(true, false)) {
-                        cseq = handleTelephonyTeardownRequest(ctrlIn, out, st, sessionUuid, log, cseq);
+                        cseq = handleTelephonyTeardownRequest(
+                            ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                        if (st.controlClosed.get()) {
+                            break;
+                        }
+                    }
+                    int duckReq = st.navDuckRequest.getAndSet(0);
+                    if (duckReq != 0) {
+                        cseq = handleNavDuckAudioCommand(ctrlIn, out, st, sessionUuid, duckReq > 0, log, cseq);
                         if (st.controlClosed.get()) {
                             break;
                         }
@@ -1462,6 +1494,7 @@ public final class StreamSetupProbe {
                                 audioSock.setSendBufferSize(64 * 1024);
                                 audioSock.connect(new java.net.InetSocketAddress(targetHost, audioDataPort.intValue()), 1500);
                                 st.activeAudioTcp.set(audioSock);
+                                st.activeMainAudioConnId = effectiveConnId;
                                 st.audioSource = source;
                                 st.audioPumpStop.set(false);
                                 st.carPlayWifiAudioActive = true;
@@ -1490,6 +1523,7 @@ public final class StreamSetupProbe {
                             try { audioUdp.setTrafficClass(QOS_DSCP_CS4); } catch (Exception ignored) {}
                             java.net.InetAddress dstAddr = java.net.InetAddress.getByName(targetHost);
                             st.activeAudioUdp.set(audioUdp);
+                            st.activeMainAudioConnId = effectiveConnId;
                             if (audioControlUdp != null) {
                                 st.activeAudioControlUdp.set(audioControlUdp);
                                 controlUdpHandedOff = true;
@@ -1693,6 +1727,117 @@ public final class StreamSetupProbe {
         return cseq;
     }
 
+    private static int teardownMainHighAudioForTelephony(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null) return cseq;
+        boolean hadMainAudio = st.carPlayWifiAudioActive
+            || st.activeMainAudioConnId > 0L
+            || st.activeAudioUdp.get() != null
+            || st.activeAudioTcp.get() != null;
+        if (!hadMainAudio) {
+            return cseq;
+        }
+        long connId = st.activeMainAudioConnId;
+        st.activeMainAudioConnId = 0L;
+        st.carPlayWifiAudioActive = false;
+        st.resumeMainAudioAfterTelephony = true;
+        st.audioPumpStop.set(true);
+        java.net.DatagramSocket oldUdp = st.activeAudioUdp.getAndSet(null);
+        if (oldUdp != null) {
+            try { oldUdp.close(); } catch (Exception ignored) {}
+        }
+        java.net.DatagramSocket oldCtrlUdp = st.activeAudioControlUdp.getAndSet(null);
+        if (oldCtrlUdp != null) {
+            try { oldCtrlUdp.close(); } catch (Exception ignored) {}
+        }
+        java.net.Socket oldTcp = st.activeAudioTcp.getAndSet(null);
+        if (oldTcp != null) {
+            try { oldTcp.close(); } catch (Exception ignored) {}
+        }
+        AudioFrameSource oldSrc = st.audioSource;
+        st.audioSource = null;
+        if (oldSrc != null) {
+            try { oldSrc.release(); } catch (Exception ignored) {}
+        }
+        if (st.controlClosed.get()) {
+            return cseq;
+        }
+        try {
+            int tdCSeq = cseq++;
+            st.lastCSeq = tdCSeq;
+            byte[] tdBody = AirplayPlistBuilders.buildMainAudioTeardownPlist(connId);
+            byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
+            out.write(tdReq);
+            out.flush();
+            RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
+            log.event("RTSP_AUDIO_PAUSED_FOR_TELEPHONY",
+                "type=102 connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                return cseq;
+            }
+            log.event("RTSP_AUDIO_PAUSED_FOR_TELEPHONY_WARN",
+                "connId=" + connId + " exception=" + ex.getClass().getSimpleName());
+        }
+        return cseq;
+    }
+
+    private static int sendModesChangedForTelephony(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            boolean phoneCallActive,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || st.controlClosed.get()) return cseq;
+        try {
+            int cmdCSeq = cseq++;
+            st.lastCSeq = cmdCSeq;
+            byte[] body = RtspMessage.buildModesChangedPlist(true, true, phoneCallActive);
+            byte[] req = RtspMessage.postCommand(cmdCSeq, sessionUuid, body, st.userAgent);
+            out.write(req);
+            out.flush();
+            RtspMessage.Response rsp = RtspMessage.readResponse(in);
+            log.event("RTSP_TELEPHONY_MODES_CHANGED",
+                "phoneCall=" + (phoneCallActive ? "controller" : "idle")
+                    + " cseq=" + cmdCSeq
+                    + " status=" + (rsp != null ? rsp.statusCode : -1));
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                return cseq;
+            }
+            log.event("RTSP_TELEPHONY_MODES_CHANGED_WARN",
+                "phoneCall=" + phoneCallActive + " exception=" + ex.getClass().getSimpleName());
+        }
+        return cseq;
+    }
+
+    private static int restoreMainHighAudioAfterTelephony(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            BooleanSupplier canceled,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || st.controlClosed.get() || !st.resumeMainAudioAfterTelephony) {
+            return cseq;
+        }
+        st.resumeMainAudioAfterTelephony = false;
+        st.audioSetupAttempted.set(false);
+        log.event("RTSP_AUDIO_RESTORE_AFTER_TELEPHONY", "reestablishing type=102 MainHighAudio");
+        return attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+    }
+
     private static int handleTelephonySetupRequest(
             InputStream in,
             OutputStream out,
@@ -1708,8 +1853,24 @@ public final class StreamSetupProbe {
                 || !st.pairVerifySucceeded || st.hapSharedKey == null || st.hapSharedKey.length < 32) {
             return cseq;
         }
+        // BMW MGU shares UDP dataPort 6000 across MainHighAudio (type=102) and telephony (type=100).
+        // Pause & tear down type=102 first to prevent dual-key packet collisions on port 6000,
+        // and declare phoneCall=Controller via modesChanged before SETUP type=100.
+        cseq = teardownMainHighAudioForTelephony(in, out, st, sessionUuid, log, cseq);
+        if (st.controlClosed.get()) {
+            return cseq;
+        }
+        cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, true, log, cseq);
+        if (st.controlClosed.get()) {
+            return cseq;
+        }
+
         java.net.DatagramSocket udpSock = null;
+        java.net.DatagramSocket controlUdpSock = null;
         boolean sockHandedOff = false;
+        boolean controlSockHandedOff = false;
+        boolean needRestoreMainAudio = false;
+        long setupConfirmedConnId = 0L;
         try {
             java.net.InetAddress bindAddr = RtspRunState.parseNonLoopbackIpv4(st.localIp);
             try {
@@ -1722,9 +1883,28 @@ public final class StreamSetupProbe {
                 }
                 udpSock = new java.net.DatagramSocket();
             }
+            try { udpSock.setTrafficClass(QOS_DSCP_EF); } catch (Exception ignored) {}
+            try {
+                controlUdpSock = (bindAddr != null)
+                    ? new java.net.DatagramSocket(new java.net.InetSocketAddress(bindAddr, 0))
+                    : new java.net.DatagramSocket();
+            } catch (Exception bindCtrlErr) {
+                if (controlUdpSock != null) {
+                    try { controlUdpSock.close(); } catch (Exception ignored) {}
+                }
+                try {
+                    controlUdpSock = new java.net.DatagramSocket();
+                } catch (Exception ignoredFallback) {
+                    controlUdpSock = null;
+                }
+            }
+            if (controlUdpSock != null) {
+                try { controlUdpSock.setTrafficClass(QOS_DSCP_EF); } catch (Exception ignored) {}
+            }
             int localPort = udpSock.getLocalPort();
+            int localControlPort = controlUdpSock != null ? controlUdpSock.getLocalPort() : 0;
             long telConnId = st.advanceVideoStreamConnectionId() + CarPlayTelephonyProtocol.DEFAULT_CONN_ID_OFFSET;
-            byte[] body = CarPlayTelephonyProtocol.buildTelephonySetupPlist(spec, telConnId, localPort, 0);
+            byte[] body = CarPlayTelephonyProtocol.buildTelephonySetupPlist(spec, telConnId, localPort, localControlPort);
             int setupCSeq = cseq++;
             st.lastCSeq = setupCSeq;
             byte[] setupReq = RtspMessage.setupAirPlay2Stream(
@@ -1732,7 +1912,8 @@ public final class StreamSetupProbe {
             out.write(setupReq);
             out.flush();
             log.event("RTSP_TELEPHONY_SETUP_SENT",
-                "cseq=" + setupCSeq + " " + spec.summary() + " connId=" + telConnId + " localPort=" + localPort);
+                "cseq=" + setupCSeq + " " + spec.summary() + " connId=" + telConnId
+                    + " localPort=" + localPort + " localControlPort=" + localControlPort);
 
             RtspMessage.Response rsp = RtspMessage.readResponse(in);
             int status = rsp != null ? rsp.statusCode : -1;
@@ -1740,15 +1921,36 @@ public final class StreamSetupProbe {
             log.event("RTSP_TELEPHONY_SETUP_RESPONSE",
                 "status=" + status + " cseq=" + (rsp != null ? rsp.getCSeq() : -1) + " len=" + rspLen);
 
+            if (status != 200 && localControlPort > 0 && !st.controlClosed.get()) {
+                byte[] noCtrlBody = CarPlayTelephonyProtocol.buildTelephonySetupPlist(spec, telConnId, localPort, 0);
+                int retryCSeq = cseq++;
+                st.lastCSeq = retryCSeq;
+                byte[] retryReq = RtspMessage.setupAirPlay2Stream(
+                    retryCSeq, targetHost, 0, "1", sessionUuid, null, noCtrlBody, st.userAgent);
+                out.write(retryReq);
+                out.flush();
+                log.event("RTSP_TELEPHONY_SETUP_SENT",
+                    "cseq=" + retryCSeq + " " + spec.summary() + " connId=" + telConnId
+                        + " localPort=" + localPort + " localControlPort=0 retry=no_ctrl_port");
+                rsp = RtspMessage.readResponse(in);
+                status = rsp != null ? rsp.statusCode : -1;
+                rspLen = (rsp != null && rsp.body != null) ? rsp.body.length : 0;
+                log.event("RTSP_TELEPHONY_SETUP_RESPONSE",
+                    "status=" + status + " cseq=" + (rsp != null ? rsp.getCSeq() : -1) + " len=" + rspLen);
+            }
+
             if (rsp != null && status == 200) {
                 int peerPort = 0;
+                int peerControlPort = 0;
                 long effConnId = telConnId;
                 int streamStatus = 0;
                 if (rsp.body != null && rsp.body.length >= 8 && rsp.body[0] == 'b' && rsp.body[1] == 'p') {
                     Map<String, Object> telDict = BinaryPlistReader.parseRootDict(rsp.body);
                     Long dp = telDict != null ? InfoDescriptorParser.extractDataPortFromPlist(telDict) : null;
+                    Long cp = telDict != null ? InfoDescriptorParser.extractControlPortFromPlist(telDict) : null;
                     Long cid = telDict != null ? InfoDescriptorParser.extractStreamConnectionIdFromPlist(telDict) : null;
                     if (dp != null && dp > 0L) peerPort = dp.intValue();
+                    if (cp != null && cp > 0L) peerControlPort = cp.intValue();
                     if (cid != null && cid > 0L) effConnId = cid.longValue();
                     if (telDict != null && telDict.get("streams") instanceof java.util.List) {
                         java.util.List<?> sl = (java.util.List<?>) telDict.get("streams");
@@ -1757,12 +1959,23 @@ public final class StreamSetupProbe {
                             if (stObj instanceof Number) streamStatus = ((Number) stObj).intValue();
                         }
                     }
+                    if (telDict != null) {
+                        log.event("RTSP_TELEPHONY_SETUP_BODY_KEYS",
+                            "keys=" + telDict.keySet()
+                                + " dataPort=" + peerPort
+                                + " controlPort=" + peerControlPort
+                                + " effConnId=" + effConnId
+                                + " streamStatus=" + streamStatus
+                                + InfoDescriptorParser.summarizeStreamSetupBody(telDict));
+                    }
                 }
                 if (streamStatus != 0 || peerPort <= 0) {
                     log.event("RTSP_TELEPHONY_SETUP_FALLBACK",
                         "reason=stream_status_" + streamStatus + "_port_" + peerPort + " fallback=hfp");
+                    needRestoreMainAudio = true;
                     return cseq;
                 }
+                setupConfirmedConnId = effConnId;
                 byte[] outKey = CarPlayTelephonyProtocol.deriveDownlinkOutputKey(st.hapSharedKey, effConnId);
                 byte[] inKey = CarPlayTelephonyProtocol.deriveUplinkInputKey(st.hapSharedKey, effConnId);
                 st.activeTelephonyConnId = effConnId;
@@ -1770,11 +1983,13 @@ public final class StreamSetupProbe {
                 st.telephonyActive.set(true);
                 sockHandedOff = handler.startBridge(
                     udpSock,
+                    controlUdpSock,
                     spec,
                     outKey,
                     inKey,
                     targetHost,
                     peerPort,
+                    peerControlPort,
                     st.telephonyActive,
                     () -> st.controlClosed.get() || (canceled != null && canceled.getAsBoolean()),
                     () -> {
@@ -1782,13 +1997,16 @@ public final class StreamSetupProbe {
                         st.telephonyTeardownPending.set(true);
                     },
                     log);
-                if (!sockHandedOff) {
+                if (sockHandedOff) {
+                    controlSockHandedOff = (controlUdpSock != null);
+                } else {
                     st.telephonyActive.set(false);
                     st.telephonyTeardownPending.set(true);
                     log.event("RTSP_TELEPHONY_SETUP_FALLBACK", "reason=handler_rejected fallback=hfp");
                 }
             } else {
                 log.event("RTSP_TELEPHONY_SETUP_FALLBACK", "reason=http_status_" + status + " fallback=hfp");
+                needRestoreMainAudio = true;
             }
         } catch (Exception ex) {
             if (RtspMessage.isConnectionClosed(ex)) {
@@ -1797,9 +2015,22 @@ public final class StreamSetupProbe {
                 return cseq;
             }
             log.event("RTSP_TELEPHONY_SETUP_FALLBACK", "exception=" + ex.getClass().getSimpleName() + " fallback=hfp");
+            needRestoreMainAudio = true;
         } finally {
             if (!sockHandedOff && udpSock != null) {
                 try { udpSock.close(); } catch (Exception ignored) {}
+            }
+            if (!controlSockHandedOff && controlUdpSock != null) {
+                try { controlUdpSock.close(); } catch (Exception ignored) {}
+            }
+            if (needRestoreMainAudio && !st.controlClosed.get()) {
+                if (setupConfirmedConnId > 0L) {
+                    st.activeTelephonyConnId = setupConfirmedConnId;
+                    cseq = handleTelephonyTeardownRequest(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                } else {
+                    cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, false, log, cseq);
+                    cseq = restoreMainHighAudioAfterTelephony(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                }
             }
         }
         return cseq;
@@ -1809,31 +2040,42 @@ public final class StreamSetupProbe {
             InputStream in,
             OutputStream out,
             RtspRunState st,
+            String targetHost,
             String sessionUuid,
+            BooleanSupplier canceled,
             ProbeSession.Log log,
             int cseq) {
-        if (st == null || st.controlClosed.get() || st.activeTelephonyConnId <= 0L) {
+        if (st == null || st.controlClosed.get()) {
             return cseq;
         }
         long connId = st.activeTelephonyConnId;
         st.activeTelephonyConnId = 0L;
         st.telephonyActive.set(false);
-        try {
-            int tdCSeq = cseq++;
-            st.lastCSeq = tdCSeq;
-            byte[] tdBody = CarPlayTelephonyProtocol.buildTelephonyTeardownPlist(connId);
-            byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
-            out.write(tdReq);
-            out.flush();
-            RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
-            log.event("RTSP_TELEPHONY_TEARDOWN",
-                "type=100 connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
-        } catch (Exception ex) {
-            if (RtspMessage.isConnectionClosed(ex)) {
-                st.controlClosed.set(true);
-                return cseq;
+        if (connId <= 0L && !st.resumeMainAudioAfterTelephony) {
+            return cseq;
+        }
+        if (connId > 0L) {
+            try {
+                int tdCSeq = cseq++;
+                st.lastCSeq = tdCSeq;
+                byte[] tdBody = CarPlayTelephonyProtocol.buildTelephonyTeardownPlist(connId);
+                byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
+                out.write(tdReq);
+                out.flush();
+                RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
+                log.event("RTSP_TELEPHONY_TEARDOWN",
+                    "type=100 connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
+            } catch (Exception ex) {
+                if (RtspMessage.isConnectionClosed(ex)) {
+                    st.controlClosed.set(true);
+                    return cseq;
+                }
+                log.event("RTSP_TELEPHONY_TEARDOWN_WARN", "exception=" + ex.getClass().getSimpleName());
             }
-            log.event("RTSP_TELEPHONY_TEARDOWN_WARN", "exception=" + ex.getClass().getSimpleName());
+        }
+        cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, false, log, cseq);
+        if (!st.controlClosed.get()) {
+            cseq = restoreMainHighAudioAfterTelephony(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
         }
         return cseq;
     }
@@ -2032,6 +2274,62 @@ public final class StreamSetupProbe {
         return cseq;
     }
 
+    private static int handleNavDuckAudioCommand(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            boolean duck,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || st.controlClosed.get() || !st.navAudioActive) {
+            return cseq;
+        }
+        if (duck) {
+            if (!st.navDuckSupported || st.navDuckCurrentlyDucked || st.telephonyActive.get()) {
+                return cseq;
+            }
+        } else if (!st.navDuckCurrentlyDucked) {
+            return cseq;
+        }
+        try {
+            int cmdCSeq = cseq++;
+            st.lastCSeq = cmdCSeq;
+            byte[] body = RtspMessage.buildDuckAudioCommandPlist(duck, duck ? 300 : 500);
+            byte[] req = RtspMessage.postCommand(cmdCSeq, sessionUuid, body, st.userAgent);
+            out.write(req);
+            out.flush();
+            RtspMessage.Response rsp = RtspMessage.readResponse(in);
+            int status = rsp != null ? rsp.statusCode : -1;
+            if (log != null) {
+                log.event("RTSP_NAV_DUCK_AUDIO",
+                    "action=" + (duck ? "duck" : "unduck") + " cseq=" + cmdCSeq + " status=" + status);
+            }
+            if (duck) {
+                if (status == 200) {
+                    st.navDuckCurrentlyDucked = true;
+                } else if (status > 0) {
+                    st.navDuckSupported = false;
+                }
+            } else {
+                st.navDuckCurrentlyDucked = false;
+            }
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                return cseq;
+            }
+            if (!duck) {
+                st.navDuckCurrentlyDucked = false;
+            }
+            if (log != null) {
+                log.event("RTSP_NAV_DUCK_AUDIO_WARN",
+                    "action=" + (duck ? "duck" : "unduck") + " exception=" + ex.getClass().getSimpleName());
+            }
+        }
+        return cseq;
+    }
+
     /**
      * Attempts experimental independent navigation audio setup ({@code type=101}) when explicitly
      * enabled and supported by {@code /info}, leaving {@code MainHighAudio (type=102)} untouched.
@@ -2053,11 +2351,36 @@ public final class StreamSetupProbe {
         if (!st.navAudioSetupAttempted.compareAndSet(false, true)) {
             return cseq;
         }
+        CarPlayAudioStreamer.NavAudioFormatSpec navSpec =
+            CarPlayAudioStreamer.resolveNavAudioSpec(st.navAudioOutputFormats);
+        if (navSpec == null) {
+            log.event("RTSP_NAV_AUDIO_UNAVAILABLE",
+                "reason=unsupported_format_mask mask=0x" + Long.toHexString(st.navAudioOutputFormats));
+            return cseq;
+        }
+        AudioFrameSource navSource = null;
+        java.net.DatagramSocket navCtrlUdp = null;
+        java.net.DatagramSocket navUdp = null;
+        boolean handedOff = false;
         try {
-            AudioFrameSource navSource = st.navAudioSourceFactory.create(log);
+            navSource = st.navAudioSourceFactory.create(log, navSpec.formatMask);
             if (navSource == null) {
                 log.event("RTSP_NAV_AUDIO_UNAVAILABLE", "reason=nav_capture_unavailable");
                 return cseq;
+            }
+            java.net.InetAddress bindAddr = RtspRunState.parseNonLoopbackIpv4(st.localIp);
+            int localNavCtrlPort = 0;
+            try {
+                navCtrlUdp = (bindAddr != null)
+                    ? new java.net.DatagramSocket(new java.net.InetSocketAddress(bindAddr, 0))
+                    : new java.net.DatagramSocket();
+                localNavCtrlPort = navCtrlUdp.getLocalPort();
+            } catch (Exception bindCtrlErr) {
+                if (navCtrlUdp != null) {
+                    try { navCtrlUdp.close(); } catch (Exception ignored) {}
+                    navCtrlUdp = null;
+                }
+                localNavCtrlPort = 0;
             }
             byte[] fallbackRandomShk = new byte[32];
             new java.security.SecureRandom().nextBytes(fallbackRandomShk);
@@ -2065,7 +2388,7 @@ public final class StreamSetupProbe {
             byte[] initialKey = CarPlayAudioStreamer.resolveAudioStreamKey(
                 st.hapControlActive ? st.hapSharedKey : null, navConnId, fallbackRandomShk);
             byte[] body = CarPlayAudioStreamer.buildNavAudioSetupPlist(
-                navConnId, initialKey, st.navAudioOutputFormats, 0);
+                navConnId, initialKey, navSpec.formatMask, localNavCtrlPort);
             int navCSeq = cseq++;
             st.lastCSeq = navCSeq;
             byte[] req = RtspMessage.setupAirPlay2Stream(
@@ -2073,36 +2396,86 @@ public final class StreamSetupProbe {
             out.write(req);
             out.flush();
             log.event("RTSP_NAV_AUDIO_SETUP_SENT",
-                "cseq=" + navCSeq + " type=101 audioType=default connId=" + navConnId + " len=" + body.length);
+                "cseq=" + navCSeq + " type=101 audioType=default " + navSpec.summary()
+                    + " connId=" + navConnId + " localControlPort=" + localNavCtrlPort + " len=" + body.length);
             RtspMessage.Response rsp = RtspMessage.readResponse(in);
             int status = rsp != null ? rsp.statusCode : -1;
             log.event("RTSP_NAV_AUDIO_SETUP_RESPONSE",
                 "status=" + status + " cseq=" + (rsp != null ? rsp.getCSeq() : -1));
+            if (rsp != null && status != 200 && localNavCtrlPort > 0) {
+                if (navCtrlUdp != null) {
+                    try { navCtrlUdp.close(); } catch (Exception ignored) {}
+                    navCtrlUdp = null;
+                }
+                localNavCtrlPort = 0;
+                byte[] retryBody = CarPlayAudioStreamer.buildNavAudioSetupPlist(
+                    navConnId, initialKey, navSpec.formatMask, 0);
+                int retryCSeq = cseq++;
+                st.lastCSeq = retryCSeq;
+                byte[] retryReq = RtspMessage.setupAirPlay2Stream(
+                    retryCSeq, targetHost, 0, "1", sessionUuid, null, retryBody, st.userAgent);
+                out.write(retryReq);
+                out.flush();
+                log.event("RTSP_NAV_AUDIO_SETUP_SENT",
+                    "cseq=" + retryCSeq + " type=101 audioType=default " + navSpec.summary()
+                        + " connId=" + navConnId + " localControlPort=0 retry=no_ctrl_port len=" + retryBody.length);
+                rsp = RtspMessage.readResponse(in);
+                status = rsp != null ? rsp.statusCode : -1;
+                log.event("RTSP_NAV_AUDIO_SETUP_RESPONSE",
+                    "status=" + status + " cseq=" + (rsp != null ? rsp.getCSeq() : -1));
+            }
             if (rsp != null && status == 200 && rsp.body != null && rsp.body.length >= 8
                     && rsp.body[0] == 'b' && rsp.body[1] == 'p') {
                 Map<String, Object> navDict = BinaryPlistReader.parseRootDict(rsp.body);
                 Long dataPort = navDict != null ? InfoDescriptorParser.extractDataPortFromPlist(navDict) : null;
+                Long controlPort = navDict != null ? InfoDescriptorParser.extractControlPortFromPlist(navDict) : null;
                 Long respConnId = navDict != null ? InfoDescriptorParser.extractStreamConnectionIdFromPlist(navDict) : null;
                 long effConnId = (respConnId != null && respConnId > 0L) ? respConnId.longValue() : navConnId;
                 byte[] effKey = CarPlayAudioStreamer.resolveAudioStreamKey(
                     st.hapControlActive ? st.hapSharedKey : null, effConnId, initialKey);
+                if (navDict != null) {
+                    log.event("RTSP_NAV_AUDIO_SETUP_BODY_KEYS",
+                        "keys=" + navDict.keySet()
+                            + " dataPort=" + (dataPort != null ? dataPort : "none")
+                            + " controlPort=" + (controlPort != null ? controlPort : "none")
+                            + " effConnId=" + effConnId
+                            + " format=" + navSpec.codecLabel()
+                            + InfoDescriptorParser.summarizeStreamSetupBody(navDict));
+                }
                 if (dataPort != null && dataPort > 0) {
-                    java.net.DatagramSocket navUdp = new java.net.DatagramSocket();
+                    try {
+                        navUdp = (bindAddr != null)
+                            ? new java.net.DatagramSocket(new java.net.InetSocketAddress(bindAddr, 0))
+                            : new java.net.DatagramSocket();
+                    } catch (Exception bindUdpErr) {
+                        navUdp = new java.net.DatagramSocket();
+                    }
                     try { navUdp.setSendBufferSize(64 * 1024); } catch (Exception ignored) {}
                     try { navUdp.setTrafficClass(QOS_DSCP_EF); } catch (Exception ignored) {}
+                    int remoteNavCtrlPort = (controlPort != null && controlPort > 0) ? controlPort.intValue() : 0;
+                    CarPlayAudioStreamer.RetransmitCache navRetxCache = new CarPlayAudioStreamer.RetransmitCache();
+                    java.net.DatagramSocket activeCtrl = null;
+                    if (remoteNavCtrlPort > 0 && navCtrlUdp != null) {
+                        activeCtrl = navCtrlUdp;
+                        st.activeNavAudioControlUdp.set(activeCtrl);
+                        startAudioControlRxListener(activeCtrl, navRetxCache, st.navAudioPumpStop, canceled, log);
+                    } else if (navCtrlUdp != null) {
+                        try { navCtrlUdp.close(); } catch (Exception ignored) {}
+                        navCtrlUdp = null;
+                    }
                     st.activeNavAudioUdp.set(navUdp);
                     st.navAudioSource = navSource;
                     st.navAudioPumpStop.set(false);
                     st.navAudioActive = true;
+                    handedOff = true;
                     CarPlayAudioStreamer.startAudioUdpPumpThread(
                         navUdp, java.net.InetAddress.getByName(targetHost), dataPort.intValue(),
                         effKey, navSource, st.navAudioPumpStop, canceled, log,
-                        null, 0, CarPlayAudioStreamer.DEFAULT_AUDIO_LATENCY_SAMPLES,
-                        "nav_type101_udp", new CarPlayAudioStreamer.RetransmitCache());
+                        activeCtrl, remoteNavCtrlPort, CarPlayAudioStreamer.DEFAULT_NAV_AUDIO_LATENCY_SAMPLES,
+                        "nav_type101_udp", navRetxCache);
                     return cseq;
                 }
             }
-            try { navSource.release(); } catch (Exception ignored) {}
         } catch (Exception ex) {
             if (RtspMessage.isConnectionClosed(ex)) {
                 st.controlClosed.set(true);
@@ -2110,6 +2483,18 @@ public final class StreamSetupProbe {
                 return cseq;
             }
             log.event("RTSP_NAV_AUDIO_WARN", "exception=" + ex.getClass().getSimpleName());
+        } finally {
+            if (!handedOff) {
+                if (navSource != null) {
+                    try { navSource.release(); } catch (Exception ignored) {}
+                }
+                if (navCtrlUdp != null) {
+                    try { navCtrlUdp.close(); } catch (Exception ignored) {}
+                }
+                if (navUdp != null) {
+                    try { navUdp.close(); } catch (Exception ignored) {}
+                }
+            }
         }
         return cseq;
     }

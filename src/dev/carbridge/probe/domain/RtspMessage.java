@@ -341,6 +341,12 @@ public final class RtspMessage {
     public static byte[] buildModesChangedPlist(boolean takeScreen, boolean takeAudio) {
         return AirplayPlistBuilders.buildModesChangedPlist(takeScreen, takeAudio);
     }
+    public static byte[] buildModesChangedPlist(boolean takeScreen, boolean takeAudio, boolean phoneCallActive) {
+        return AirplayPlistBuilders.buildModesChangedPlist(takeScreen, takeAudio, phoneCallActive);
+    }
+    public static byte[] buildMainAudioTeardownPlist(long streamConnectionId) {
+        return AirplayPlistBuilders.buildMainAudioTeardownPlist(streamConnectionId);
+    }
     public static byte[] buildChangeModesResponsePlist(boolean acceptScreen, boolean acceptAudio) {
         return AirplayPlistBuilders.buildChangeModesResponsePlist(acceptScreen, acceptAudio);
     }
@@ -352,6 +358,9 @@ public final class RtspMessage {
     }
     public static byte[] buildHidSetInputModePlist(String uuid, long hidInputMode) {
         return AirplayPlistBuilders.buildHidSetInputModePlist(uuid, hidInputMode);
+    }
+    public static byte[] buildDuckAudioCommandPlist(boolean duck, int durationMs) {
+        return AirplayPlistBuilders.buildDuckAudioCommandPlist(duck, durationMs);
     }
     public static byte[] buildCarPlayAltScreenStreamBinaryPlist(long streamConnectionId, String altDisplayUuid) {
         return AirplayPlistBuilders.buildCarPlayAltScreenStreamBinaryPlist(streamConnectionId, altDisplayUuid);

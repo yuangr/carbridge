@@ -412,20 +412,19 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
         syncPicker();
         BluetoothDevice sel = engine.getSelectedDevice();
         boolean hasSel = sel != null && engine.hasBluetoothPermissions();
-        boolean isVerified = hasSel && VerifiedChannel.matches(sel.getAddress());
 
         servicesBtn.setEnabled(!busy && hasSel);
         connectBtn.setEnabled(!busy && hasSel);
         compatBtn.setEnabled(!busy && hasSel);
         listenBtn.setEnabled(!busy && hasSel);
         controlBtn.setEnabled(!busy && hasSel);
-        assistedBtn.setEnabled(!busy && isVerified);
-        verifiedBtn.setEnabled(!busy && isVerified);
-        linkBtn.setEnabled(!busy && isVerified);
-        observeBtn.setEnabled(!busy && isVerified);
-        certBtn.setEnabled(!busy && isVerified);
-        idBtn.setEnabled(!busy && isVerified);
-        incomingIdBtn.setEnabled(!busy && isVerified);
+        assistedBtn.setEnabled(!busy && hasSel);
+        verifiedBtn.setEnabled(!busy && hasSel);
+        linkBtn.setEnabled(!busy && hasSel);
+        observeBtn.setEnabled(!busy && hasSel);
+        certBtn.setEnabled(!busy && hasSel);
+        idBtn.setEnabled(!busy && hasSel);
+        incomingIdBtn.setEnabled(!busy && hasSel);
         proactiveBox.setEnabled(!busy);
         devicePicker.setEnabled(!busy);
     }
@@ -460,10 +459,13 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
     private void confirmVerified(ProbeMode mode) {
         if (engine.isBusy()) return;
         BluetoothDevice peer = engine.getSelectedDevice();
-        if (peer == null || !VerifiedChannel.matches(peer.getAddress())) return;
+        if (peer == null) return;
+        boolean isBmw = VerifiedChannel.matches(peer.getAddress());
         new AlertDialog.Builder(this)
-            .setTitle("实验性通道 4 测试")
-            .setMessage("使用已知宝马地址建立通道 4 连接，仅在测试单步行为时使用。")
+            .setTitle(isBmw ? "实验性通道 4 测试" : "标准 iAP2 SDP 单步测试")
+            .setMessage(isBmw
+                ? "使用已知宝马地址建立通道 4 连接，仅在测试单步行为时使用。"
+                : "对所选车机通过标准 iAP2 SDP 通道执行单步协议测试。")
             .setPositiveButton("继续", (d, w) -> {
                 if (!engine.isBusy()) engine.startProbe(this, mode, proactiveBox.isChecked());
             })

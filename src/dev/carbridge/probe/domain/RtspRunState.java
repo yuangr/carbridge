@@ -156,6 +156,8 @@ public final class RtspRunState {
     /** Native CarPlay Wi-Fi media audio state ({@code MainHighAudio type=102}, isolated from video). */
     volatile boolean supportsMainHighAudioAac48k = false;
     volatile boolean carPlayWifiAudioActive = false;
+    volatile long activeMainAudioConnId = 0L;
+    volatile boolean resumeMainAudioAfterTelephony = false;
     final java.util.concurrent.atomic.AtomicBoolean audioSetupAttempted =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicBoolean audioPumpStop =
@@ -180,10 +182,16 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicReference<java.net.DatagramSocket> activeNavAudioUdp =
         new java.util.concurrent.atomic.AtomicReference<>(null);
+    final java.util.concurrent.atomic.AtomicReference<java.net.DatagramSocket> activeNavAudioControlUdp =
+        new java.util.concurrent.atomic.AtomicReference<>(null);
     final java.util.concurrent.atomic.AtomicReference<java.net.Socket> activeNavAudioTcp =
         new java.util.concurrent.atomic.AtomicReference<>(null);
     volatile AudioFrameSource navAudioSource;
     volatile AudioFrameSource.Factory navAudioSourceFactory;
+    final java.util.concurrent.atomic.AtomicInteger navDuckRequest =
+        new java.util.concurrent.atomic.AtomicInteger(0);
+    volatile boolean navDuckCurrentlyDucked = false;
+    volatile boolean navDuckSupported = true;
 
     /** CarPlay head-unit microphone uplink ({@code type=107} / {@code type=100 speechRecognition}) state. */
     public static volatile boolean carMicUplinkEnabled = true;

@@ -14,7 +14,256 @@ public final class AudioPcmProcessor {
     /** Duration of linear gain ramp applied immediately after capture stalls or drops. */
     public static final int FADE_IN_MS = 5;
 
+    /** Soft-knee peak limiter threshold (-6 dBFS); normal music/WeChat speech passes untouched. */
+    public static final int SOFT_LIMITER_THRESHOLD = 16384;
+
+    /** Soft-knee headroom above threshold; asymptotically caps full-scale nav peaks around -2.3 dBFS. */
+    public static final int SOFT_LIMITER_KNEE = 9000;
+
     private AudioPcmProcessor() {}
+
+    /**
+     * Applies a transparent sample-wise soft-knee peak limiter to little-endian signed 16-bit PCM.
+     * Samples with {@code |x| <= 16384} (-6 dBFS) are bit-for-bit untouched so music and quiet
+     * voice messages keep full dynamic range, while 0 dBFS navigation TTS peaks are gently tamed
+     * toward ~25000 (-2.3 dBFS) without harsh digital clipping.
+     */
+    public static void applySoftPeakLimiterPcm16Le(byte[] pcm, int offset, int lengthBytes) {
+        if (pcm == null || offset < 0 || lengthBytes < 2 || offset + lengthBytes > pcm.length) {
+            return;
+        }
+        int end = offset + (lengthBytes & ~1);
+        for (int i = offset; i < end; i += 2) {
+            int s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
+            int abs = (s == Short.MIN_VALUE) ? 32768 : Math.abs(s);
+            if (abs <= SOFT_LIMITER_THRESHOLD) {
+                continue;
+            }
+            double excess = (double) (abs - SOFT_LIMITER_THRESHOLD) / (double) SOFT_LIMITER_KNEE;
+            int limited = SOFT_LIMITER_THRESHOLD + (int) Math.round(SOFT_LIMITER_KNEE * Math.tanh(excess));
+            if (limited > Short.MAX_VALUE) {
+                limited = Short.MAX_VALUE;
+            }
+            int signed = (s < 0) ? -limited : limited;
+            pcm[i] = (byte) (signed & 0xFF);
+            pcm[i + 1] = (byte) ((signed >>> 8) & 0xFF);
+        }
+    }
+
+    /**
+     * Downmixes interleaved stereo 16-bit little-endian PCM to mono 16-bit little-endian PCM
+     * ({@code (L + R) >> 1}). Returns the number of mono bytes written to {@code monoOut}.
+     */
+    public static int downmixStereoToMonoPcm16Le(
+            byte[] stereoPcm,
+            int offset,
+            int lengthBytes,
+            byte[] monoOut) {
+        if (stereoPcm == null || monoOut == null || offset < 0 || lengthBytes < 4
+                || offset + lengthBytes > stereoPcm.length) {
+            return 0;
+        }
+        int frameCount = Math.min(lengthBytes / 4, monoOut.length / 2);
+        int inPos = offset;
+        int outPos = 0;
+        for (int i = 0; i < frameCount; i++) {
+            int l = (short) ((stereoPcm[inPos] & 0xFF) | (stereoPcm[inPos + 1] << 8));
+            int r = (short) ((stereoPcm[inPos + 2] & 0xFF) | (stereoPcm[inPos + 3] << 8));
+            int mono = (l + r) >> 1;
+            monoOut[outPos] = (byte) (mono & 0xFF);
+            monoOut[outPos + 1] = (byte) ((mono >>> 8) & 0xFF);
+            inPos += 4;
+            outPos += 2;
+        }
+        return outPos;
+    }
+
+    /**
+     * Returns {@code true} if any 16-bit little-endian sample in the range exceeds
+     * {@code peakThreshold} in absolute magnitude.
+     */
+    public static boolean hasAudiblePcm16Le(byte[] pcm, int offset, int lengthBytes, int peakThreshold) {
+        if (pcm == null || offset < 0 || lengthBytes < 2 || offset + lengthBytes > pcm.length) {
+            return false;
+        }
+        int thresh = Math.max(0, peakThreshold);
+        int end = offset + (lengthBytes & ~1);
+        for (int i = offset; i < end; i += 2) {
+            int s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
+            int abs = (s == Short.MIN_VALUE) ? 32768 : Math.abs(s);
+            if (abs > thresh) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Attenuates little-endian signed 16-bit PCM in place by an arithmetic right shift
+     * ({@code shiftBits = 1} for -6 dB / 0.5x, {@code shiftBits = 2} for -12 dB / 0.25x).
+     */
+    public static void attenuatePcm16Le(byte[] pcm, int offset, int lengthBytes, int shiftBits) {
+        if (pcm == null || offset < 0 || lengthBytes < 2 || offset + lengthBytes > pcm.length || shiftBits <= 0) {
+            return;
+        }
+        int shift = Math.min(8, shiftBits);
+        int end = offset + (lengthBytes & ~1);
+        for (int i = offset; i < end; i += 2) {
+            int s = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
+            int att = s >> shift;
+            pcm[i] = (byte) (att & 0xFF);
+            pcm[i + 1] = (byte) ((att >>> 8) & 0xFF);
+        }
+    }
+
+    /**
+     * Mixes an active communication-voice PCM16LE overlay (such as WeChat voice messages captured
+     * via {@code AudioPolicy} for {@code USAGE_VOICE_COMMUNICATION}) into {@code dstSubmix} in place.
+     * Ducks background media/nav by 6 dB (0.5x) while the overlay is present and saturates cleanly
+     * to signed 16-bit bounds.
+     */
+    public static void mixCommOverlayPcm16Le(byte[] dstSubmix, byte[] commOverlay, int lengthBytes) {
+        mixCommOverlayPcm16Le(dstSubmix, commOverlay, lengthBytes, 1);
+    }
+
+    /**
+     * Mixes an active communication-voice PCM16LE overlay into {@code dstSubmix} in place while
+     * ducking background media/nav by {@code bgShiftBits} ({@code 1} = -6 dB, {@code 2} = -12 dB).
+     */
+    public static void mixCommOverlayPcm16Le(
+            byte[] dstSubmix, byte[] commOverlay, int lengthBytes, int bgShiftBits) {
+        if (dstSubmix == null || commOverlay == null || lengthBytes < 2) {
+            return;
+        }
+        int shift = Math.max(0, Math.min(8, bgShiftBits));
+        int end = Math.min(lengthBytes, Math.min(dstSubmix.length, commOverlay.length)) & ~1;
+        for (int i = 0; i < end; i += 2) {
+            int bg = (short) ((dstSubmix[i] & 0xFF) | (dstSubmix[i + 1] << 8));
+            int fg = (short) ((commOverlay[i] & 0xFF) | (commOverlay[i + 1] << 8));
+            int mixed = (bg >> shift) + fg;
+            if (mixed > Short.MAX_VALUE) {
+                mixed = Short.MAX_VALUE;
+            } else if (mixed < Short.MIN_VALUE) {
+                mixed = Short.MIN_VALUE;
+            }
+            dstSubmix[i] = (byte) (mixed & 0xFF);
+            dstSubmix[i + 1] = (byte) ((mixed >>> 8) & 0xFF);
+        }
+    }
+
+    /**
+     * Converts little-endian 16-bit PCM from {@code srcRate}/{@code srcChannels} to mono PCM16LE at
+     * {@code dstRate}. Uses a 5-tap symmetric low-pass anti-aliasing FIR filter for exact integer
+     * downsampling ratios (such as Android {@code c2.android.opus.decoder}'s fixed 48 kHz output
+     * downsampled 3:1 to 16 kHz PSTN uplink) and linear interpolation for arbitrary ratios.
+     */
+    public static byte[] resamplePcm16LeToMono(
+            byte[] src,
+            int srcLen,
+            int srcRate,
+            int srcChannels,
+            int dstRate) {
+        if (src == null || srcLen < 2) {
+            return new byte[0];
+        }
+        int ch = Math.max(1, srcChannels);
+        int clampedLen = Math.min(srcLen, src.length);
+        int bytesPerFrame = ch * 2;
+        int srcFrames = clampedLen / bytesPerFrame;
+        if (srcFrames <= 0) {
+            return new byte[0];
+        }
+        int inRate = srcRate > 0 ? srcRate : dstRate;
+        int outRate = dstRate > 0 ? dstRate : inRate;
+        if (inRate == outRate && ch == 1) {
+            if (clampedLen == src.length && (clampedLen & 1) == 0) {
+                return src;
+            }
+            byte[] copy = new byte[srcFrames * 2];
+            System.arraycopy(src, 0, copy, 0, copy.length);
+            return copy;
+        }
+        short[] mono = new short[srcFrames];
+        if (ch == 1) {
+            for (int i = 0; i < srcFrames; i++) {
+                int off = i * 2;
+                mono[i] = (short) ((src[off] & 0xFF) | (src[off + 1] << 8));
+            }
+        } else {
+            for (int i = 0; i < srcFrames; i++) {
+                int base = i * bytesPerFrame;
+                int sum = 0;
+                for (int c = 0; c < ch; c++) {
+                    int off = base + (c * 2);
+                    sum += (short) ((src[off] & 0xFF) | (src[off + 1] << 8));
+                }
+                mono[i] = (short) (sum / ch);
+            }
+        }
+        if (inRate == outRate) {
+            byte[] out = new byte[srcFrames * 2];
+            for (int i = 0; i < srcFrames; i++) {
+                int s = mono[i];
+                out[i * 2] = (byte) (s & 0xFF);
+                out[i * 2 + 1] = (byte) ((s >>> 8) & 0xFF);
+            }
+            return out;
+        }
+        if (inRate > outRate && (inRate % outRate) == 0) {
+            int factor = inRate / outRate;
+            int outFrames = srcFrames / factor;
+            byte[] out = new byte[outFrames * 2];
+            if (factor == 3) {
+                // 5-tap symmetric low-pass [1, 2, 3, 2, 1] / 9 centered at 3*i + 1:
+                // rejects >8 kHz aliasing cleanly while keeping 0-7 kHz wideband speech crisp.
+                for (int i = 0; i < outFrames; i++) {
+                    int c = i * 3 + 1;
+                    int s0 = mono[Math.max(0, c - 2)];
+                    int s1 = mono[Math.max(0, c - 1)];
+                    int s2 = mono[c];
+                    int s3 = mono[Math.min(srcFrames - 1, c + 1)];
+                    int s4 = mono[Math.min(srcFrames - 1, c + 2)];
+                    int filtered = (s0 + 2 * s1 + 3 * s2 + 2 * s3 + s4) / 9;
+                    if (filtered > Short.MAX_VALUE) filtered = Short.MAX_VALUE;
+                    else if (filtered < Short.MIN_VALUE) filtered = Short.MIN_VALUE;
+                    out[i * 2] = (byte) (filtered & 0xFF);
+                    out[i * 2 + 1] = (byte) ((filtered >>> 8) & 0xFF);
+                }
+            } else {
+                for (int i = 0; i < outFrames; i++) {
+                    int base = i * factor;
+                    int sum = 0;
+                    for (int k = 0; k < factor; k++) {
+                        sum += mono[base + k];
+                    }
+                    int avg = sum / factor;
+                    out[i * 2] = (byte) (avg & 0xFF);
+                    out[i * 2 + 1] = (byte) ((avg >>> 8) & 0xFF);
+                }
+            }
+            return out;
+        }
+        int outFrames = Math.max(1, (int) Math.round((srcFrames * (double) outRate) / (double) inRate));
+        byte[] out = new byte[outFrames * 2];
+        double step = (double) inRate / (double) outRate;
+        for (int i = 0; i < outFrames; i++) {
+            double pos = i * step;
+            int idx0 = (int) pos;
+            if (idx0 >= srcFrames - 1) {
+                int s = mono[srcFrames - 1];
+                out[i * 2] = (byte) (s & 0xFF);
+                out[i * 2 + 1] = (byte) ((s >>> 8) & 0xFF);
+            } else {
+                double frac = pos - idx0;
+                int s = (int) Math.round(mono[idx0] * (1.0 - frac) + mono[idx0 + 1] * frac);
+                if (s > Short.MAX_VALUE) s = Short.MAX_VALUE;
+                else if (s < Short.MIN_VALUE) s = Short.MIN_VALUE;
+                out[i * 2] = (byte) (s & 0xFF);
+                out[i * 2 + 1] = (byte) ((s >>> 8) & 0xFF);
+            }
+        }
+        return out;
+    }
 
     /**
      * Applies an in-place {@link #FADE_IN_MS} linear fade-in across little-endian signed 16-bit

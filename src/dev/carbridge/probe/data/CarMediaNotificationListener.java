@@ -9,6 +9,8 @@ import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
+import dev.carbridge.probe.domain.MediaControlPolicy;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -32,20 +34,94 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
     private static int sampledSessionGen = -1;
     private static int sampledCount = 0;
     private static long lastSampleMs = 0L;
+    private static volatile CarMediaNotificationListener activeInstance;
 
     @Override
     public void onListenerConnected() {
+        activeInstance = this;
         CarMediaSessionTracker.notifyChanged();
     }
 
     @Override
+    public void onListenerDisconnected() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        CarMediaSessionTracker.notifyChanged();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        super.onDestroy();
+    }
+
+    /**
+     * Dispatches a transport control command by invoking the target app's own {@code MediaStyle}
+     * notification action {@link android.app.PendingIntent}. This is the exact mechanism SystemUI
+     * uses and is accepted by AndroidX Media3 apps (such as Apple Music) that reject third-party
+     * {@code MediaController.TransportControls} callers.
+     */
+    @SuppressWarnings("deprecation")
+    public static boolean dispatchMediaNotificationAction(
+            String packageName, MediaControlPolicy.Command command) {
+        CarMediaNotificationListener svc = activeInstance;
+        if (svc == null || packageName == null || packageName.isEmpty() || command == null) {
+            return false;
+        }
+        StatusBarNotification[] active;
+        try {
+            active = svc.getActiveNotifications();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (active == null || active.length == 0) {
+            return false;
+        }
+        for (StatusBarNotification sbn : active) {
+            if (sbn == null || !packageName.equals(sbn.getPackageName())) continue;
+            Notification n = sbn.getNotification();
+            if (n == null || n.actions == null || n.actions.length == 0) continue;
+            Bundle extras = n.extras;
+            String template = extras != null ? extras.getString(Notification.EXTRA_TEMPLATE, "") : "";
+            boolean isMediaStyle = Notification.CATEGORY_TRANSPORT.equals(n.category)
+                || (template != null && template.contains("MediaStyle"))
+                || (extras != null && (extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
+                    || extras.containsKey("androidx.media3.session")));
+            if (!isMediaStyle) continue;
+
+            String[] titles = new String[n.actions.length];
+            for (int i = 0; i < n.actions.length; i++) {
+                Notification.Action a = n.actions[i];
+                titles[i] = (a != null && a.title != null) ? a.title.toString() : "";
+            }
+            int[] compact = extras != null ? extras.getIntArray(Notification.EXTRA_COMPACT_ACTIONS) : null;
+            int idx = MediaControlPolicy.resolveNotificationActionIndex(titles, compact, command);
+            if (idx >= 0 && idx < n.actions.length) {
+                Notification.Action chosen = n.actions[idx];
+                if (chosen != null && chosen.actionIntent != null) {
+                    try {
+                        chosen.actionIntent.send();
+                        return true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return false;
+    }
+
+    @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
+        if (activeInstance == null) activeInstance = this;
         CarMediaSessionTracker.notifyChanged();
         maybeSampleAmapNavigationNotification(sbn);
     }
 
     @Override
     public void onNotificationRemoved(StatusBarNotification sbn) {
+        if (activeInstance == null) activeInstance = this;
         CarMediaSessionTracker.notifyChanged();
     }
 

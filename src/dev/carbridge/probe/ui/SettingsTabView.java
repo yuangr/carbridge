@@ -4,10 +4,11 @@
 package dev.carbridge.probe.ui;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.NotificationManager;
+import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -15,8 +16,6 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
-import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -25,18 +24,20 @@ import android.widget.Toast;
 
 import dev.carbridge.probe.Version;
 import dev.carbridge.probe.data.AppPreferences;
-import dev.carbridge.probe.data.BuiltinAdbEngine;
 import dev.carbridge.probe.data.CarBridgeEngine;
 import dev.carbridge.probe.data.CarDisplayController;
 import dev.carbridge.probe.data.CarMediaSessionTracker;
 import dev.carbridge.probe.data.CarPlayAccessibilityService;
-import dev.carbridge.probe.data.ShizukuClient;
+import dev.carbridge.probe.data.GitHubReleaseUpdater;
 import dev.carbridge.probe.domain.CarDisplayLayout;
+import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.RtspRunState;
+import dev.carbridge.probe.domain.UpdateCheckerPolicy;
 
 /**
- * Tab 3 (设置): hypercar-inspired 2-level grouped settings preserving every display, audio/mic,
- * permission, theme, and developer/diagnostics control.
+ * Tab 3 (设置): Clean Material 3 two-group, 6-row settings hub plus dedicated Display, Audio,
+ * Appearance, and About &amp; Help subpages (with version info, author, clickable repository link,
+ * live GitHub Releases update check, and 5-tap unlock for Developer Lab).
  */
 public final class SettingsTabView extends ScrollView {
 
@@ -45,30 +46,34 @@ public final class SettingsTabView extends ScrollView {
         void onRequestNotificationPermission();
         void onOpenDeveloperLab();
         void onExportDiagnosticLog();
+        void onOpenProjectionModePage();
+        void onOpenEnvironmentPage();
+        void onOpenVehiclePicker();
+        void onSubPageStateChanged();
     }
 
     private static final int PAGE_MAIN = 0;
     private static final int PAGE_DISPLAY = 1;
     private static final int PAGE_AUDIO = 2;
-    private static final int PAGE_PERMISSIONS = 3;
-    private static final int PAGE_APPEARANCE = 4;
+    private static final int PAGE_APPEARANCE = 3;
+    private static final int PAGE_ABOUT = 4;
 
     private static final String[] SCALE_LABELS = new String[]{
-        "CarPlay 侧栏智能适配（推荐）",
+        "车机侧栏智能适配（推荐）",
         "等比居中无侧栏",
         "全屏居中裁剪",
-        "全屏强制拉满"
+        "全屏拉伸填满"
     };
 
     private static final float[] PRIMARY_ZOOM_VALUES = new float[]{ 1.00f, 1.12f, 1.20f };
     private static final String[] PRIMARY_ZOOM_LABELS = new String[]{
-        "原画无裁切 1.0×（推荐，完全显示）",
-        "轻度放大 1.12×（文字更清晰，微裁边缘）",
-        "明显放大 1.20×（适合视距较远）"
+        "标准大小 1.0×（推荐，画面完整）",
+        "稍大一点 1.12×（路名更醒目）",
+        "大幅放大 1.20×（适合屏幕较远）"
     };
     private static final String[] DISPLAY_SCALE_MODE_LABELS = new String[]{
-        "车载大字（推荐，1:1 原生像素+大图标字体）",
-        "平板宽视野（legacy sw608dp）"
+        "车载大字（推荐，按钮文字更清晰）",
+        "宽视野模式（同屏显示更多内容）"
     };
 
     private final Activity host;
@@ -77,34 +82,38 @@ public final class SettingsTabView extends ScrollView {
     private final HostActions hostActions;
 
     private int currentPage = PAGE_MAIN;
+    private int versionTapCount = 0;
+    private long lastVersionTapMs = 0L;
+    private boolean checkingUpdate = false;
 
     private final LinearLayout mainMenuView;
     private final LinearLayout subpageHeader;
     private final TextView subpageTitle;
     private final LinearLayout pageDisplayView;
     private final LinearLayout pageAudioView;
-    private final LinearLayout pagePermissionsView;
     private final LinearLayout pageAppearanceView;
+    private final LinearLayout pageAboutView;
 
-    private final UiTheme.NavRow menuDisplayRow;
-    private final UiTheme.NavRow menuAudioRow;
-    private final UiTheme.NavRow menuPermRow;
-    private final UiTheme.NavRow menuThemeRow;
-    private final UiTheme.NavRow menuExportLogRow;
-    private final UiTheme.NavRow menuDevLabRow;
+    // 6 clean M3 main menu rows (2 groups)
+    private final UiTheme.M3ListRow menuCarRow;
+    private final UiTheme.M3ListRow menuPrepRow;
+    private final UiTheme.M3ListRow menuDisplayRow;
+    private final UiTheme.M3ListRow menuAudioRow;
+    private final UiTheme.M3ListRow menuThemeRow;
+    private final UiTheme.M3ListRow menuAboutRow;
 
+    // Display subpage rows
+    private boolean suppressVdSwitchEvent = false;
     private final UiTheme.SwitchRow vdModeRow;
     private final UiTheme.SwitchRow splitModeRow;
     private final UiTheme.SwitchRow autoSplitLaunchRow;
     private final UiTheme.NavRow displayScaleRow;
     private final UiTheme.NavRow primaryZoomRow;
-    private final UiTheme.NavRow mediaAccessRow;
     private final UiTheme.SwitchRow highFpsRow;
     private final UiTheme.SwitchRow adaptiveFpsRow;
     private final UiTheme.SwitchRow preferHevcRow;
     private final UiTheme.SwitchRow clusterMapAltScreenRow;
     private final UiTheme.SwitchRow vehicleGnssInjectRow;
-    private final UiTheme.NavRow shizukuRow;
 
     private boolean mirrorCompatExpanded;
     private final TextView mirrorCompatSubtitle;
@@ -114,20 +123,24 @@ public final class SettingsTabView extends ScrollView {
     private final UiTheme.SwitchRow forceLandscapeRow;
     private final UiTheme.SwitchRow mirrorPhoneRow;
 
+    // Audio subpage rows
     private final UiTheme.SwitchRow wifiAudioRow;
     private final UiTheme.SwitchRow independentNavAudioRow;
     private final UiTheme.SwitchRow carMicUplinkRow;
+    private final UiTheme.SwitchRow telephonyCallBridgeRow;
     private final UiTheme.SwitchRow btHfpRow;
 
-    private final UiTheme.NavRow notifRow;
-    private final UiTheme.NavRow batteryRow;
-    private final UiTheme.NavRow accessRow;
-    private final UiTheme.NavRow wlanRow;
-    private final UiTheme.NavRow btMacRow;
+    // Appearance subpage rows
+    private final UiTheme.M3ListRow themeSystemRow;
+    private final UiTheme.M3ListRow themeLightRow;
+    private final UiTheme.M3ListRow themeDarkRow;
 
-    private final Button themeDarkBtn;
-    private final Button themeSystemBtn;
-    private final Button themeLightBtn;
+    // About & Help subpage views
+    private final UiTheme.M3ListRow aboutCheckUpdateRow;
+    private final UiTheme.M3ListRow aboutVersionRow;
+    private final UiTheme.M3ListRow aboutExportLogRow;
+    private final View aboutDevLabDivider;
+    private final UiTheme.M3ListRow aboutDevLabRow;
 
     public SettingsTabView(Activity host, CarBridgeEngine engine, UiTheme theme, HostActions hostActions) {
         super(host);
@@ -142,84 +155,141 @@ public final class SettingsTabView extends ScrollView {
         LinearLayout root = new LinearLayout(host);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = UiTheme.dp(host, 16);
-        root.setPadding(pad, UiTheme.dp(host, 12), pad, UiTheme.dp(host, 28));
+        root.setPadding(pad, UiTheme.dp(host, 14), pad, UiTheme.dp(host, 28));
 
-        // Main menu view (2-level root)
+        // ==================== PAGE 0: CLEAN 2-GROUP SETTINGS ====================
         mainMenuView = new LinearLayout(host);
         mainMenuView.setOrientation(LinearLayout.VERTICAL);
-        mainMenuView.addView(theme.label(host, "设置", 24, theme.textPrimary, true));
-        TextView pageSub = theme.label(host, "按分类快速管理显示、音频语音、权限引擎与高级诊断", 12, theme.textSecondary, false);
-        pageSub.setPadding(0, UiTheme.dp(host, 2), 0, UiTheme.dp(host, 14));
-        mainMenuView.addView(pageSub);
+        TextView heading = theme.label(host, "设置", 24, theme.textPrimary, 700);
+        heading.setPadding(UiTheme.dp(host, 4), 0, 0, UiTheme.dp(host, 6));
+        mainMenuView.addView(heading);
 
-        LinearLayout menuCard = theme.card(host, 10);
-        menuDisplayRow = theme.createNavRow(
-            host, "显示与车机桌面", "虚拟屏分栏、帧率、HEVC 与副屏仪表盘",
-            "检查中", theme.elevated, theme.primary, () -> openPage(PAGE_DISPLAY));
-        menuAudioRow = theme.createNavRow(
-            host, "音频与语音交互", "Wi-Fi 音轨、方向盘语音键上行与蓝牙电话",
-            "检查中", theme.elevated, theme.primary, () -> openPage(PAGE_AUDIO));
-        menuPermRow = theme.createNavRow(
-            host, "权限与后台引擎", "虚拟屏引擎配对、通知/电池/无障碍及宝马 MAC",
-            "检查中", theme.elevated, theme.textPrimary, () -> openPage(PAGE_PERMISSIONS));
-        menuThemeRow = theme.createNavRow(
-            host, "外观与主题", "白天 / 车机深色 / 跟随系统",
-            "车机深色", theme.elevated, theme.textPrimary, () -> openPage(PAGE_APPEARANCE));
-        menuExportLogRow = theme.createNavRow(
-            host, "导出诊断日志", "保存最近会话 JSON（自动镜像目录：Download/carbridge）",
-            "导出", theme.heroBg, theme.primary,
-            () -> { if (hostActions != null) hostActions.onExportDiagnosticLog(); });
-        menuDevLabRow = theme.createNavRow(
-            host, "开发者实验室", "调试主机覆写、一键/Phase 2 探测与实时日志",
-            "进入", theme.elevated, theme.textPrimary,
-            () -> { if (hostActions != null) hostActions.onOpenDeveloperLab(); });
+        // Group 1: 车辆与连接
+        mainMenuView.addView(theme.sectionTitle(host, "车辆与连接"));
+        LinearLayout carGroup = theme.m3ListCard(host);
+        menuCarRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.CAR,
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            "我的车机",
+            "管理已配对车辆与车型适配",
+            "",
+            true,
+            () -> { if (hostActions != null) hostActions.onOpenVehiclePicker(); });
+        menuPrepRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.DISPLAY,
+            theme.secondaryContainer,
+            theme.onSecondaryContainer,
+            "投屏方式与准备",
+            "独立车机屏、一键开启权限与状态检查",
+            "",
+            true,
+            () -> { if (hostActions != null) hostActions.onOpenEnvironmentPage(); });
+        carGroup.addView(menuCarRow.root);
+        carGroup.addView(theme.divider(host));
+        carGroup.addView(menuPrepRow.root);
+        mainMenuView.addView(carGroup);
 
-        menuCard.addView(menuDisplayRow.root);
-        menuCard.addView(theme.divider(host));
-        menuCard.addView(menuAudioRow.root);
-        menuCard.addView(theme.divider(host));
-        menuCard.addView(menuPermRow.root);
-        menuCard.addView(theme.divider(host));
-        menuCard.addView(menuThemeRow.root);
-        menuCard.addView(theme.divider(host));
-        menuCard.addView(menuExportLogRow.root);
-        menuCard.addView(theme.divider(host));
-        menuCard.addView(menuDevLabRow.root);
-        mainMenuView.addView(menuCard);
+        // Group 2: 体验与外观
+        mainMenuView.addView(theme.sectionTitle(host, "体验与外观"));
+        LinearLayout expGroup = theme.m3ListCard(host);
+        menuDisplayRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.EXPAND,
+            theme.surfaceLow,
+            theme.primary,
+            "显示与画面",
+            "分屏布局、文字大小、流畅度与定位",
+            "",
+            true,
+            () -> openPage(PAGE_DISPLAY));
+        menuAudioRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.VOLUME,
+            theme.surfaceLow,
+            theme.primary,
+            "声音与语音",
+            "车机高音质、方向盘语音键与通话",
+            "",
+            true,
+            () -> openPage(PAGE_AUDIO));
+        menuThemeRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.PALETTE,
+            theme.surfaceLow,
+            theme.primary,
+            "外观主题",
+            "跟随手机系统",
+            "",
+            true,
+            () -> openPage(PAGE_APPEARANCE));
+        menuAboutRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.INFO,
+            theme.surfaceLow,
+            theme.primary,
+            "关于与帮助",
+            "版本 v" + Version.NAME + " · 检查更新、使用指南与开源地址",
+            "",
+            true,
+            () -> openPage(PAGE_ABOUT));
+        expGroup.addView(menuDisplayRow.root);
+        expGroup.addView(theme.divider(host));
+        expGroup.addView(menuAudioRow.root);
+        expGroup.addView(theme.divider(host));
+        expGroup.addView(menuThemeRow.root);
+        expGroup.addView(theme.divider(host));
+        expGroup.addView(menuAboutRow.root);
+        mainMenuView.addView(expGroup);
 
-        LinearLayout footer = new LinearLayout(host);
-        footer.setPadding(UiTheme.dp(host, 6), UiTheme.dp(host, 14), 0, 0);
-        footer.addView(theme.label(host, "CarBridge v" + Version.NAME + " · 保留既有一切调试能力与配对凭据",
-            11, theme.textSecondary, false));
-        mainMenuView.addView(footer);
         root.addView(mainMenuView);
 
-        // Subpage Top Back Bar
+        // ==================== SUBPAGE TOP BAR ====================
         subpageHeader = new LinearLayout(host);
         subpageHeader.setOrientation(LinearLayout.HORIZONTAL);
         subpageHeader.setGravity(Gravity.CENTER_VERTICAL);
-        subpageHeader.setPadding(0, 0, 0, UiTheme.dp(host, 12));
-        TextView backBtn = theme.badge(host, "‹ 返回设置", theme.elevated, theme.primary);
-        backBtn.setPadding(UiTheme.dp(host, 12), UiTheme.dp(host, 6), UiTheme.dp(host, 12), UiTheme.dp(host, 6));
+        subpageHeader.setPadding(0, 0, 0, UiTheme.dp(host, 14));
+
+        TextView backBtn = theme.label(host, "‹ 返回", 14, theme.onSecondaryContainer, 600);
+        backBtn.setBackground(theme.rippleBg(host, theme.secondaryContainer, Color.TRANSPARENT, 0, 99));
+        backBtn.setPadding(UiTheme.dp(host, 14), UiTheme.dp(host, 7), UiTheme.dp(host, 16), UiTheme.dp(host, 7));
         backBtn.setOnClickListener(v -> openPage(PAGE_MAIN));
         LinearLayout.LayoutParams bkLp = new LinearLayout.LayoutParams(-2, -2);
-        bkLp.rightMargin = UiTheme.dp(host, 10);
+        bkLp.rightMargin = UiTheme.dp(host, 12);
         subpageHeader.addView(backBtn, bkLp);
-        subpageTitle = theme.label(host, "", 20, theme.textPrimary, true);
+
+        subpageTitle = theme.label(host, "", 20, theme.textPrimary, 700);
         subpageHeader.addView(subpageTitle, new LinearLayout.LayoutParams(0, -2, 1f));
         root.addView(subpageHeader);
 
-        // Page 1: Display & Performance
+        // ==================== PAGE 1: DISPLAY ====================
         pageDisplayView = new LinearLayout(host);
         pageDisplayView.setOrientation(LinearLayout.VERTICAL);
-        pageDisplayView.addView(theme.sectionTitle(host, "虚拟屏与车机桌面"));
-        LinearLayout dispCard = theme.card(host, 14);
+        pageDisplayView.addView(theme.sectionTitle(host, "车机桌面与排版"));
+        LinearLayout dispCard = theme.m3ListCard(host);
+
         vdModeRow = theme.createSwitchRow(
             host,
-            "独立车机虚拟屏模式",
-            "内置引擎独立渲染白名单应用，手机可自由使用或息屏",
+            "独立车机屏模式",
+            "车机独立显示车载应用，手机可锁屏省电或自由使用",
             CarDisplayController.isVirtualDisplayModeEnabled());
         vdModeRow.toggle.setOnCheckedChangeListener((b, checked) -> {
+            if (suppressVdSwitchEvent) return;
+            if (checked) {
+                boolean daemonReady = CarDisplayController.isDaemonConnected()
+                    && !CarDisplayController.isDaemonProtocolOutdated();
+                if (!daemonReady) {
+                    suppressVdSwitchEvent = true;
+                    vdModeRow.toggle.setChecked(false);
+                    suppressVdSwitchEvent = false;
+                    ProjectionModeHelper.requestSwitchToVirtualMode(
+                        host, theme, this::refresh,
+                        () -> VisualGuideSheet.show(host, theme, 1, null));
+                    return;
+                }
+            }
             CarDisplayController.setVirtualDisplayModeEnabled(checked);
             mirrorCompatExpanded = !checked;
             refresh();
@@ -227,34 +297,34 @@ public final class SettingsTabView extends ScrollView {
 
         splitModeRow = theme.createSwitchRow(
             host,
-            "CarPlay 双区布局（左导航 + 右媒体卡）",
-            "左屏主区约 70%（大字模式）+ 右侧媒体卡约 30%，侧栏可一键切全屏",
+            "车机分屏显示（导航 + 音乐卡片）",
+            "左边看导航、右边切歌，需要时可在车机侧栏一键全屏",
             AppPreferences.loadSplitScreenEnabled(host));
         splitModeRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveSplitScreenEnabled(host, checked));
 
         autoSplitLaunchRow = theme.createSwitchRow(
             host,
-            "连接后自动打开导航与媒体卡",
-            "投屏建立时自动启动槽位 1 导航并激活右侧媒体卡片",
+            "连上车机后自动打开导航",
+            "连接成功后自动打开你设好的常用导航与音乐卡片",
             AppPreferences.loadAutoLaunchSplitApps(host));
         autoSplitLaunchRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveAutoLaunchSplitApps(host, checked));
 
         displayScaleRow = theme.createNavRow(
             host,
-            "车机显示比例与大字模式",
-            "车载大字关闭 4K 超采样并放大字体触控区，平板模式保留窄栏高密度",
+            "文字与图标大小",
+            "默认车载大字，开车时一眼看清路名与按钮",
             formatDisplayScaleBadge(AppPreferences.loadDisplayScaleMode(host)),
-            theme.heroBg, theme.primary,
+            theme.primaryContainer, theme.onPrimaryContainer,
             this::showDisplayScalePicker);
 
         primaryZoomRow = theme.createNavRow(
             host,
-            "左屏导航画面放大",
-            "不改手机字体，适度放大车机左屏让路名更清晰",
+            "导航画面放大比例",
+            "只放大车机上的导航画面，不影响手机本身字号",
             formatPrimaryZoomBadge(AppPreferences.loadPrimaryCardZoom(host)),
-            theme.heroBg, theme.primary,
+            theme.primaryContainer, theme.onPrimaryContainer,
             this::showPrimaryZoomPicker);
 
         dispCard.addView(vdModeRow.root);
@@ -268,12 +338,12 @@ public final class SettingsTabView extends ScrollView {
         dispCard.addView(primaryZoomRow.root);
         pageDisplayView.addView(dispCard);
 
-        pageDisplayView.addView(theme.sectionTitle(host, "流畅度与仪表盘副屏"));
-        LinearLayout perfCard = theme.card(host, 14);
+        pageDisplayView.addView(theme.sectionTitle(host, "流畅度、仪表盘与定位"));
+        LinearLayout perfCard = theme.m3ListCard(host);
         highFpsRow = theme.createSwitchRow(
             host,
-            "60fps 按需丝滑模式",
-            "操作 60fps 丝滑同步，画面静止自动降至 0.5fps 省电",
+            "60fps 流畅画面",
+            "滑动地图更跟手，画面静止时自动省电降帧",
             AppPreferences.loadHighFpsMode(host));
         highFpsRow.toggle.setOnCheckedChangeListener((b, checked) -> {
             AppPreferences.saveHighFpsMode(host, checked);
@@ -282,33 +352,35 @@ public final class SettingsTabView extends ScrollView {
 
         adaptiveFpsRow = theme.createSwitchRow(
             host,
-            "智能巡航降频 (60↔30fps)",
-            "触控/旋钮 60fps 跟手，无操作 6 秒后平滑降为 30fps 控温",
+            "巡航智能省电控温",
+            "不操作屏幕几秒后平滑降频，减少手机发热",
             AppPreferences.loadAdaptiveCruiseFps(host));
         adaptiveFpsRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveAdaptiveCruiseFps(host, checked));
 
         preferHevcRow = theme.createSwitchRow(
             host,
-            "HEVC (H.265) 优先编码",
-            "车机支持时自动启用 H.265 降码率防卡顿，不支持自动回退 H.264",
+            "高效视频压缩（HEVC 优先）",
+            "车机支持时自动启用，画面更清更不易卡顿",
             AppPreferences.loadPreferHevc(host));
         preferHevcRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.savePreferHevc(host, checked));
 
         clusterMapAltScreenRow = theme.createSwitchRow(
             host,
-            "实验性仪表盘地图投屏 (altScreen)",
-            "开启后仅主屏运行地图时协商宝马仪表盘 (type=111) 实时地图流；默认关闭保基线稳定",
-            AppPreferences.loadClusterMapAltScreen(host));
+            "同步地图到汽车仪表盘",
+            "主屏导航时同步路线到宝马仪表盘，默认关闭保稳定",
+            AppPreferences.loadClusterMapAltScreen(host),
+            true);
         clusterMapAltScreenRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveClusterMapAltScreen(host, checked));
 
         vehicleGnssInjectRow = theme.createSwitchRow(
             host,
-            "融合车机 GNSS 与轮速到导航（实验）",
-            "开启后通过守护进程授权将宝马 GNSS/轮速注入系统定位；断连自动恢复手机原定位",
-            AppPreferences.loadVehicleGnssInjection(host));
+            "借助原车定位（隧道更准）",
+            "进隧道或地库时借助车辆信号防偏移，断开后自动恢复手机定位",
+            AppPreferences.loadVehicleGnssInjection(host),
+            true);
         vehicleGnssInjectRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveVehicleGnssInjection(host, checked));
 
@@ -323,19 +395,19 @@ public final class SettingsTabView extends ScrollView {
         perfCard.addView(vehicleGnssInjectRow.root);
         pageDisplayView.addView(perfCard);
 
-        pageDisplayView.addView(theme.sectionTitle(host, "整机镜像兼容选项"));
-        LinearLayout mirrorCard = theme.card(host, 14);
+        pageDisplayView.addView(theme.sectionTitle(host, "直接投屏兼容设置"));
+        LinearLayout mirrorCard = theme.m3ListCard(host);
         LinearLayout mirrorHeader = new LinearLayout(host);
         mirrorHeader.setOrientation(LinearLayout.HORIZONTAL);
         mirrorHeader.setGravity(Gravity.CENTER_VERTICAL);
-        mirrorHeader.setMinimumHeight(UiTheme.dp(host, 48));
-        mirrorHeader.setPadding(UiTheme.dp(host, 4), UiTheme.dp(host, 6), UiTheme.dp(host, 4), UiTheme.dp(host, 6));
-        mirrorHeader.setBackground(theme.rippleBg(host, Color.TRANSPARENT, Color.TRANSPARENT, 0, 12));
+        mirrorHeader.setMinimumHeight(UiTheme.dp(host, 50));
+        mirrorHeader.setPadding(UiTheme.dp(host, 8), UiTheme.dp(host, 8), UiTheme.dp(host, 8), UiTheme.dp(host, 8));
+        mirrorHeader.setBackground(theme.rippleBg(host, Color.TRANSPARENT, Color.TRANSPARENT, 0, 14));
 
         LinearLayout mhTexts = new LinearLayout(host);
         mhTexts.setOrientation(LinearLayout.VERTICAL);
-        mhTexts.addView(theme.label(host, "整机镜像回退参数", 15, theme.textPrimary, true));
-        mirrorCompatSubtitle = theme.label(host, "独立虚拟屏已开启，通常无需调整", 12, theme.textSecondary, false);
+        mhTexts.addView(theme.label(host, "直接投屏画面选项", 15, theme.textPrimary, 600));
+        mirrorCompatSubtitle = theme.label(host, "当前使用独立车机屏，通常无需调整", 12, theme.textSecondary, 400);
         mirrorCompatSubtitle.setPadding(0, UiTheme.dp(host, 2), 0, 0);
         mhTexts.addView(mirrorCompatSubtitle);
         mirrorHeader.addView(mhTexts, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -352,27 +424,24 @@ public final class SettingsTabView extends ScrollView {
 
         mirrorCompatBody = new LinearLayout(host);
         mirrorCompatBody.setOrientation(LinearLayout.VERTICAL);
-
         scaleModeRow = theme.createNavRow(
             host,
-            "整机镜像画面比例",
-            "未启用独立虚拟屏时的缩放与侧栏策略",
+            "直接投屏画面比例",
+            "选择手机画面如何适应车机宽屏",
             SCALE_LABELS[AppPreferences.loadMirrorScaleIndex(host)],
-            theme.elevated, theme.textPrimary,
+            theme.surfaceLow, theme.textPrimary,
             this::showScaleModePicker);
-
         forceLandscapeRow = theme.createSwitchRow(
             host,
-            "整机镜像时自动强制横屏",
-            "需已开启无障碍服务",
+            "投屏时自动横屏",
+            "需要开启车机反控辅助权限",
             AppPreferences.loadForceLandscape(host));
         forceLandscapeRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveForceLandscape(host, checked));
-
         mirrorPhoneRow = theme.createSwitchRow(
             host,
-            "启用实时画面采集",
-            "整机镜像模式下采集屏幕，关闭则发静态测试画面",
+            "采集手机实时画面",
+            "直接投屏时正常同步屏幕，关闭仅发送测试画面",
             AppPreferences.loadMirrorPhoneScreen(host));
         mirrorPhoneRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveMirrorPhoneScreen(host, checked));
@@ -387,39 +456,50 @@ public final class SettingsTabView extends ScrollView {
         pageDisplayView.addView(mirrorCard);
         root.addView(pageDisplayView);
 
-        // Page 2: Audio & Voice
+        // ==================== PAGE 2: AUDIO & VOICE ====================
         pageAudioView = new LinearLayout(host);
         pageAudioView.setOrientation(LinearLayout.VERTICAL);
-        pageAudioView.addView(theme.sectionTitle(host, "音频与语音交互"));
-        LinearLayout audioCard = theme.card(host, 14);
+        pageAudioView.addView(theme.sectionTitle(host, "音乐、导航与通话"));
+        LinearLayout audioCard = theme.m3ListCard(host);
+
         wifiAudioRow = theme.createSwitchRow(
             host,
-            "CarPlay Wi-Fi 媒体音频",
-            "独立虚拟屏下手机静音并锁定满幅数字输出，音量统一由车机旋钮控制",
+            "车机高音质播放（Wi-Fi 通道）",
+            "手机自动静音，所有声音清晰传到车载音响并由车机旋钮调音量",
             AppPreferences.loadCarPlayWifiAudio(host));
         wifiAudioRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveCarPlayWifiAudio(host, checked));
 
         independentNavAudioRow = theme.createSwitchRow(
             host,
-            "独立导航播报通道 (type=101 实验性)",
-            "高德导航语音经独立通道播报并在静音 2 秒后自动释放压低效果",
-            AppPreferences.loadIndependentNavAudio(host));
+            "导航语音单独调节音量",
+            "关闭时音乐和导航共用车机主音量；开启后导航播报走独立音量",
+            AppPreferences.loadIndependentNavAudio(host),
+            true);
         independentNavAudioRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveIndependentNavAudio(host, checked));
 
         carMicUplinkRow = theme.createSwitchRow(
             host,
-            "车机麦克风上行收音 (语音键)",
-            "方向盘语音键优先接入车机麦克风并语音控制高德导航/切歌，不支持时自动回退手机语音",
+            "方向盘语音键唤醒助手",
+            "按方向盘语音键可直接说话设导航或切歌，不支持时自动用手机收音",
             AppPreferences.loadCarMicUplink(host));
         carMicUplinkRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveCarMicUplink(host, checked));
 
+        telephonyCallBridgeRow = theme.createSwitchRow(
+            host,
+            "车机音响接听电话",
+            "来电时自动通过车机扬声器通话，挂断后自动继续放歌",
+            AppPreferences.loadTelephonyCallBridge(host),
+            true);
+        telephonyCallBridgeRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveTelephonyCallBridge(host, checked));
+
         btHfpRow = theme.createSwitchRow(
             host,
-            "保留车机蓝牙电话 (HFP)",
-            "不禁用蓝牙音频，普通运营商来电仍走宝马免提",
+            "保留原车蓝牙免提电话",
+            "普通手机来电依然走原车自带的蓝牙电话通道",
             AppPreferences.loadPreserveBtAudio(host));
         btHfpRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.savePreserveBtAudio(host, checked));
@@ -430,123 +510,280 @@ public final class SettingsTabView extends ScrollView {
         audioCard.addView(theme.divider(host));
         audioCard.addView(carMicUplinkRow.root);
         audioCard.addView(theme.divider(host));
+        audioCard.addView(telephonyCallBridgeRow.root);
+        audioCard.addView(theme.divider(host));
         audioCard.addView(btHfpRow.root);
         pageAudioView.addView(audioCard);
         root.addView(pageAudioView);
 
-        // Page 3: Permissions & Engine
-        pagePermissionsView = new LinearLayout(host);
-        pagePermissionsView.setOrientation(LinearLayout.VERTICAL);
-        pagePermissionsView.addView(theme.sectionTitle(host, "虚拟屏引擎与媒体卡片"));
-        LinearLayout engCard = theme.card(host, 14);
-        shizukuRow = theme.createNavRow(
-            host,
-            "独立虚拟屏引擎（免 Shizuku 自启）",
-            "一次无线调试配对后重启/杀后台自动恢复",
-            "检查中", theme.elevated, theme.textPrimary,
-            () -> ShizukuWizardDialog.show(host, theme));
-        mediaAccessRow = theme.createNavRow(
-            host,
-            "媒体卡片通知使用权",
-            "授权后右屏实时同步 QQ 音乐/网易云封面、歌名与进度",
-            "检查中",
-            theme.elevated, theme.textPrimary,
-            this::openNotificationListenerSettings);
-        engCard.addView(shizukuRow.root);
-        engCard.addView(theme.divider(host));
-        engCard.addView(mediaAccessRow.root);
-        pagePermissionsView.addView(engCard);
-
-        pagePermissionsView.addView(theme.sectionTitle(host, "系统权限与网络保活"));
-        LinearLayout sysCard = theme.card(host, 14);
-        notifRow = theme.createNavRow(
-            host,
-            "通知栏常驻服务",
-            "稳定保活并显示快捷停止/息屏控制条",
-            "检查中", theme.elevated, theme.textPrimary, this::openNotificationSettings);
-        batteryRow = theme.createNavRow(
-            host,
-            "电池优化（不受限制）",
-            "防止系统在息屏后休眠 CarBridge 与虚拟屏引擎",
-            "检查中", theme.elevated, theme.textPrimary,
-            () -> {
-                try {
-                    host.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-                } catch (Throwable t) {
-                    openAppDetails();
-                }
-            });
-        accessRow = theme.createNavRow(
-            host,
-            "车机触控反控（无障碍）",
-            "启用【CarBridge 触控服务】支持整机镜像反控与横屏",
-            "检查中", theme.elevated, theme.textPrimary,
-            () -> host.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        wlanRow = theme.createNavRow(
-            host,
-            "WLAN 热点设置（保持 5G/4G）",
-            "若已保存 DIRECT-BMW，请点此「忘记」以走专用通道",
-            "打开", theme.elevated, theme.textPrimary,
-            () -> host.startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
-        btMacRow = theme.createNavRow(
-            host,
-            "本机蓝牙 MAC 地址",
-            "帮助宝马将蓝牙与 Wi-Fi CarPlay 识别为同一部手机",
-            "检查中", theme.elevated, theme.textPrimary,
-            this::showBtMacDialog);
-
-        sysCard.addView(notifRow.root);
-        sysCard.addView(theme.divider(host));
-        sysCard.addView(batteryRow.root);
-        sysCard.addView(theme.divider(host));
-        sysCard.addView(accessRow.root);
-        sysCard.addView(theme.divider(host));
-        sysCard.addView(wlanRow.root);
-        sysCard.addView(theme.divider(host));
-        sysCard.addView(btMacRow.root);
-        pagePermissionsView.addView(sysCard);
-        root.addView(pagePermissionsView);
-
-        // Page 4: Appearance
+        // ==================== PAGE 3: APPEARANCE ====================
         pageAppearanceView = new LinearLayout(host);
         pageAppearanceView.setOrientation(LinearLayout.VERTICAL);
-        pageAppearanceView.addView(theme.sectionTitle(host, "外观主题（白天 / 黑夜）"));
-        LinearLayout themeCard = theme.card(host, 10);
-        LinearLayout segTrack = new LinearLayout(host);
-        segTrack.setOrientation(LinearLayout.HORIZONTAL);
-        segTrack.setBackground(theme.roundedBg(
-            host, theme.dark ? theme.bg : theme.elevated, theme.border, 1, 16));
-        int sp = UiTheme.dp(host, 4);
-        segTrack.setPadding(sp, sp, sp, sp);
+        pageAppearanceView.addView(theme.sectionTitle(host, "手机端外观主题"));
+        LinearLayout themeCard = theme.m3ListCard(host);
 
-        themeDarkBtn = theme.tonalButton(host, "车机深色");
-        themeSystemBtn = theme.tonalButton(host, "跟随系统");
-        themeLightBtn = theme.tonalButton(host, "浅色白天");
-        segTrack.addView(themeDarkBtn, segLp(host, true));
-        segTrack.addView(themeSystemBtn, segLp(host, true));
-        segTrack.addView(themeLightBtn, segLp(host, false));
-        themeDarkBtn.setOnClickListener(v -> applyThemeMode(AppPreferences.THEME_DARK));
-        themeSystemBtn.setOnClickListener(v -> applyThemeMode(AppPreferences.THEME_SYSTEM));
-        themeLightBtn.setOnClickListener(v -> applyThemeMode(AppPreferences.THEME_LIGHT));
-        themeCard.addView(segTrack);
-        TextView themeHint = theme.label(host, "车机投屏界面同步支持自动跟随车灯切换白天与黑夜视觉", 11, theme.textSecondary, false);
-        themeHint.setPadding(UiTheme.dp(host, 4), UiTheme.dp(host, 8), UiTheme.dp(host, 4), UiTheme.dp(host, 2));
-        themeCard.addView(themeHint);
+        themeSystemRow = theme.createM3ListRow(
+            host, CarBridgeIcons.Kind.PALETTE, theme.primaryContainer, theme.onPrimaryContainer,
+            "跟随手机系统（推荐）", "自动与手机的日间 / 夜间模式保持一致", "", false,
+            () -> applyThemeMode(AppPreferences.THEME_SYSTEM));
+        themeLightRow = theme.createM3ListRow(
+            host, CarBridgeIcons.Kind.SUN, theme.surfaceLow, theme.primary,
+            "始终浅色", "清爽明亮的浅色外观，白天更易阅读", "", false,
+            () -> applyThemeMode(AppPreferences.THEME_LIGHT));
+        themeDarkRow = theme.createM3ListRow(
+            host, CarBridgeIcons.Kind.MOON, theme.surfaceLow, theme.primary,
+            "始终深色", "低亮度深色外观，夜间行车不刺眼", "", false,
+            () -> applyThemeMode(AppPreferences.THEME_DARK));
+
+        themeCard.addView(themeSystemRow.root);
+        themeCard.addView(theme.divider(host));
+        themeCard.addView(themeLightRow.root);
+        themeCard.addView(theme.divider(host));
+        themeCard.addView(themeDarkRow.root);
         pageAppearanceView.addView(themeCard);
+
+        TextView themeHint = theme.label(host,
+            "提示：车机上的投屏画面会自动跟随车辆大灯切换白天与夜间主题，不受手机外观限制。",
+            12, theme.textSecondary, 400);
+        themeHint.setLineSpacing(UiTheme.dp(host, 3), 1f);
+        themeHint.setPadding(UiTheme.dp(host, 8), UiTheme.dp(host, 12), UiTheme.dp(host, 8), 0);
+        pageAppearanceView.addView(themeHint);
         root.addView(pageAppearanceView);
+
+        // ==================== PAGE 4: ABOUT & HELP ====================
+        pageAboutView = new LinearLayout(host);
+        pageAboutView.setOrientation(LinearLayout.VERTICAL);
+
+        // Brand Header Card
+        LinearLayout brandCard = theme.card(host, 20);
+        brandCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout brandIcon = new LinearLayout(host);
+        brandIcon.setGravity(Gravity.CENTER);
+        brandIcon.setBackground(theme.roundedBg(host, theme.primaryContainer, Color.TRANSPARENT, 0, 18));
+        ImageView bi = new ImageView(host);
+        bi.setImageDrawable(CarBridgeIcons.create(host, CarBridgeIcons.Kind.CAR, 28, theme.onPrimaryContainer));
+        brandIcon.addView(bi, new LinearLayout.LayoutParams(UiTheme.dp(host, 28), UiTheme.dp(host, 28)));
+        LinearLayout.LayoutParams biLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 56), UiTheme.dp(host, 56));
+        biLp.bottomMargin = UiTheme.dp(host, 12);
+        brandCard.addView(brandIcon, biLp);
+
+        brandCard.addView(theme.label(host, "CarBridge", 20, theme.textPrimary, 700));
+        TextView brandDesc = theme.label(host, "让安卓手机轻松连接无线 CarPlay 车机", 13, theme.textSecondary, 400);
+        brandDesc.setPadding(0, UiTheme.dp(host, 4), 0, UiTheme.dp(host, 10));
+        brandCard.addView(brandDesc);
+
+        TextView brandVerChip = theme.badge(
+            host, "v" + Version.NAME + " · Build " + resolveVersionCode(),
+            theme.surfaceLow, theme.primary);
+        brandCard.addView(brandVerChip);
+        pageAboutView.addView(brandCard);
+
+        // Group 1: 版本与开源信息
+        pageAboutView.addView(theme.sectionTitle(host, "版本与项目信息"));
+        LinearLayout infoCard = theme.m3ListCard(host);
+
+        aboutCheckUpdateRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.UPDATE,
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            "检查更新",
+            "打开应用时会自动检查，也可随时手动查看新版",
+            "检查",
+            true,
+            this::runManualUpdateCheck);
+
+        aboutVersionRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.INFO,
+            theme.surfaceLow,
+            theme.primary,
+            "版本信息",
+            "v" + Version.NAME + " (Build " + resolveVersionCode() + ")",
+            "",
+            false,
+            this::onVersionRowTapped);
+
+        UiTheme.M3ListRow authorRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.USER,
+            theme.surfaceLow,
+            theme.primary,
+            "作者",
+            UpdateCheckerPolicy.AUTHOR_NAME,
+            "",
+            false,
+            null);
+
+        UiTheme.M3ListRow repoRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.LINK,
+            theme.surfaceLow,
+            theme.primary,
+            "开源仓库地址",
+            UpdateCheckerPolicy.REPO_WEB_URL,
+            "打开",
+            true,
+            () -> UpdateDialogHelper.openUrl(host, UpdateCheckerPolicy.REPO_WEB_URL));
+        repoRow.subtitleView.setTextColor(theme.primary);
+
+        infoCard.addView(aboutCheckUpdateRow.root);
+        infoCard.addView(theme.divider(host));
+        infoCard.addView(aboutVersionRow.root);
+        infoCard.addView(theme.divider(host));
+        infoCard.addView(authorRow.root);
+        infoCard.addView(theme.divider(host));
+        infoCard.addView(repoRow.root);
+        pageAboutView.addView(infoCard);
+
+        // Group 2: 帮助与支持
+        pageAboutView.addView(theme.sectionTitle(host, "帮助与支持"));
+        LinearLayout helpCard = theme.m3ListCard(host);
+
+        UiTheme.M3ListRow guideRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.BOOK,
+            theme.secondaryContainer,
+            theme.onSecondaryContainer,
+            "新手使用指南",
+            "5 步图解说明，第一次用也能快速连上车机",
+            "",
+            true,
+            () -> VisualGuideSheet.show(host, theme, 0, new VisualGuideSheet.Actions() {
+                @Override
+                public void onOpenModePage() {
+                    if (hostActions != null) hostActions.onOpenProjectionModePage();
+                }
+
+                @Override
+                public void onOpenWirelessDebugWizard() {
+                    ShizukuWizardDialog.show(host, theme);
+                }
+
+                @Override
+                public void onOpenEnvironmentPage() {
+                    if (hostActions != null) hostActions.onOpenEnvironmentPage();
+                }
+
+                @Override
+                public void onOpenVehiclePairing() {
+                    if (hostActions != null) hostActions.onOpenVehiclePicker();
+                }
+            }));
+
+        aboutExportLogRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.SHIELD,
+            theme.surfaceLow,
+            theme.textSecondary,
+            "导出最近一次连接日志",
+            "连接遇到异常时可导出记录用于排查",
+            "",
+            true,
+            () -> { if (hostActions != null) hostActions.onExportDiagnosticLog(); });
+
+        aboutDevLabDivider = theme.divider(host);
+        aboutDevLabRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.WRENCH,
+            theme.warnBg,
+            theme.warn,
+            "开发者实验室",
+            "调试主机、协议探测与底层实时日志",
+            "进入",
+            true,
+            () -> { if (hostActions != null) hostActions.onOpenDeveloperLab(); });
+
+        helpCard.addView(guideRow.root);
+        helpCard.addView(theme.divider(host));
+        helpCard.addView(aboutExportLogRow.root);
+        helpCard.addView(aboutDevLabDivider);
+        helpCard.addView(aboutDevLabRow.root);
+        pageAboutView.addView(helpCard);
+
+        root.addView(pageAboutView);
 
         addView(root);
         applyPageVisibility();
         refresh();
     }
 
+    private long resolveVersionCode() {
+        try {
+            PackageInfo pi = host.getPackageManager().getPackageInfo(host.getPackageName(), 0);
+            return pi.getLongVersionCode();
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private void onVersionRowTapped() {
+        long now = System.currentTimeMillis();
+        if (now - lastVersionTapMs > 1800L) {
+            versionTapCount = 0;
+        }
+        lastVersionTapMs = now;
+        versionTapCount++;
+
+        boolean unlocked = AppPreferences.isDeveloperModeEnabled(host);
+        if (versionTapCount >= 5) {
+            versionTapCount = 0;
+            boolean next = !unlocked;
+            AppPreferences.setDeveloperModeEnabled(host, next);
+            Toast.makeText(host,
+                next ? "已显示「开发者实验室」入口" : "已隐藏「开发者实验室」入口",
+                Toast.LENGTH_SHORT).show();
+            refresh();
+        } else if (versionTapCount >= 3) {
+            int left = 5 - versionTapCount;
+            Toast.makeText(host,
+                "再点 " + left + " 次即可" + (unlocked ? "隐藏" : "显示") + "开发者实验室",
+                Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void runManualUpdateCheck() {
+        if (checkingUpdate) return;
+        checkingUpdate = true;
+        aboutCheckUpdateRow.subtitleView.setText("正在连接 GitHub 检查最新版本...");
+        aboutCheckUpdateRow.trailingText.setText("检查中");
+        aboutCheckUpdateRow.trailingText.setVisibility(View.VISIBLE);
+
+        GitHubReleaseUpdater.checkAsync(host, true, result -> {
+            checkingUpdate = false;
+            if (host.isFinishing() || host.isDestroyed() || result == null) return;
+            if (result.status == GitHubReleaseUpdater.Status.UPDATE_AVAILABLE && result.release != null) {
+                aboutCheckUpdateRow.subtitleView.setText("发现新版本 v" + result.release.version + "，点击查看详情");
+                aboutCheckUpdateRow.trailingText.setText("有新版");
+                aboutCheckUpdateRow.trailingText.setTextColor(theme.primary);
+                UpdateDialogHelper.show(host, theme, result.release);
+            } else if (result.status == GitHubReleaseUpdater.Status.UP_TO_DATE) {
+                aboutCheckUpdateRow.subtitleView.setText("当前已是最新版本 (v" + Version.NAME + ")");
+                aboutCheckUpdateRow.trailingText.setText("最新");
+                aboutCheckUpdateRow.trailingText.setTextColor(theme.success);
+                Toast.makeText(host, "当前已是最新版本", Toast.LENGTH_SHORT).show();
+            } else {
+                aboutCheckUpdateRow.subtitleView.setText(result.message);
+                aboutCheckUpdateRow.trailingText.setText("重试");
+                aboutCheckUpdateRow.trailingText.setTextColor(theme.warn);
+                Toast.makeText(host, result.message, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     private void openPage(int page) {
         currentPage = page;
         applyPageVisibility();
         post(() -> scrollTo(0, 0));
+        if (hostActions != null) {
+            hostActions.onSubPageStateChanged();
+        }
     }
 
-    /** Handles system Back button inside nested settings subpages. */
+    public boolean isInSubPage() {
+        return currentPage != PAGE_MAIN;
+    }
+
     public boolean handleBackPressed() {
         if (currentPage != PAGE_MAIN) {
             openPage(PAGE_MAIN);
@@ -560,21 +797,21 @@ public final class SettingsTabView extends ScrollView {
         subpageHeader.setVisibility(currentPage != PAGE_MAIN ? VISIBLE : GONE);
         pageDisplayView.setVisibility(currentPage == PAGE_DISPLAY ? VISIBLE : GONE);
         pageAudioView.setVisibility(currentPage == PAGE_AUDIO ? VISIBLE : GONE);
-        pagePermissionsView.setVisibility(currentPage == PAGE_PERMISSIONS ? VISIBLE : GONE);
         pageAppearanceView.setVisibility(currentPage == PAGE_APPEARANCE ? VISIBLE : GONE);
+        pageAboutView.setVisibility(currentPage == PAGE_ABOUT ? VISIBLE : GONE);
 
         switch (currentPage) {
             case PAGE_DISPLAY:
-                subpageTitle.setText("显示与车机桌面");
+                subpageTitle.setText("显示与画面");
                 break;
             case PAGE_AUDIO:
-                subpageTitle.setText("音频与语音交互");
-                break;
-            case PAGE_PERMISSIONS:
-                subpageTitle.setText("权限与后台引擎");
+                subpageTitle.setText("声音与语音");
                 break;
             case PAGE_APPEARANCE:
-                subpageTitle.setText("外观与主题");
+                subpageTitle.setText("外观主题");
+                break;
+            case PAGE_ABOUT:
+                subpageTitle.setText("关于与帮助");
                 break;
             default:
                 subpageTitle.setText("");
@@ -590,25 +827,15 @@ public final class SettingsTabView extends ScrollView {
             18, theme.textSecondary));
         boolean vdOn = CarDisplayController.isVirtualDisplayModeEnabled();
         mirrorCompatSubtitle.setText(vdOn
-            ? (mirrorCompatExpanded ? "独立虚拟屏已开启，以下仅在回退整机镜像时生效" : "独立虚拟屏已开启，点此展开整机镜像选项")
-            : "当前处于整机镜像模式，以下参数生效中");
-    }
-
-    private LinearLayout wrapDivider(Context ctx) {
-        LinearLayout wrap = new LinearLayout(ctx);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.addView(theme.divider(ctx));
-        return wrap;
-    }
-
-    private static LinearLayout.LayoutParams segLp(Context ctx, boolean gap) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, UiTheme.dp(ctx, 40), 1f);
-        if (gap) lp.rightMargin = UiTheme.dp(ctx, 4);
-        return lp;
+            ? (mirrorCompatExpanded ? "当前使用独立车机屏，以下仅在改用直接投屏时生效" : "当前使用独立车机屏，通常无需调整")
+            : "当前处于直接投屏模式，以下选项正在生效");
     }
 
     public void refresh() {
         boolean idle = !engine.isBusy();
+        suppressVdSwitchEvent = true;
+        vdModeRow.toggle.setChecked(CarDisplayController.isVirtualDisplayModeEnabled());
+        suppressVdSwitchEvent = false;
         vdModeRow.toggle.setEnabled(idle);
         splitModeRow.toggle.setEnabled(idle);
         autoSplitLaunchRow.toggle.setEnabled(idle);
@@ -622,104 +849,74 @@ public final class SettingsTabView extends ScrollView {
         wifiAudioRow.toggle.setEnabled(idle);
         independentNavAudioRow.toggle.setEnabled(idle);
         carMicUplinkRow.toggle.setEnabled(idle);
+        telephonyCallBridgeRow.toggle.setEnabled(idle);
         btHfpRow.toggle.setEnabled(idle);
 
         updateMirrorCompatVisibility();
 
         displayScaleRow.valueBadge.setText(formatDisplayScaleBadge(AppPreferences.loadDisplayScaleMode(host)));
         primaryZoomRow.valueBadge.setText(formatPrimaryZoomBadge(AppPreferences.loadPrimaryCardZoom(host)));
-        boolean mediaAccessOk = CarMediaSessionTracker.isNotificationAccessEnabled(host);
-        styleBadge(mediaAccessRow, mediaAccessOk ? "已开启" : "去开启", mediaAccessOk);
-
-        boolean daemonOn = CarDisplayController.isDaemonConnected();
-        boolean daemonOutdated = daemonOn && CarDisplayController.isDaemonProtocolOutdated();
-        boolean adbPaired = BuiltinAdbEngine.isPaired(host);
-        boolean shzRun = ShizukuClient.isBinderAlive();
-        if (daemonOn && !daemonOutdated) {
-            styleBadge(shizukuRow, "已激活", true);
-        } else if (daemonOutdated) {
-            styleBadge(shizukuRow, "旧版·待升级", false);
-        } else if (adbPaired) {
-            styleBadge(shizukuRow, "已配对·待激活", false);
-        } else if (shzRun) {
-            styleBadge(shizukuRow, "Shizuku 待激活", false);
-        } else {
-            styleBadge(shizukuRow, "去配对", false);
-        }
-
         scaleModeRow.valueBadge.setText(SCALE_LABELS[AppPreferences.loadMirrorScaleIndex(host)]);
 
-        boolean notifOk = isNotificationsEnabled();
-        styleBadge(notifRow, notifOk ? "已开启" : "去开启", notifOk);
-
-        boolean batOk = isBatteryIgnored();
-        styleBadge(batteryRow, batOk ? "不受限制" : "建议设置", batOk);
-
-        boolean accOk = CarPlayAccessibilityService.isServiceEnabled();
-        styleBadge(accessRow, accOk ? "运行中" : "未开启", accOk);
-
-        String savedMac = AppPreferences.loadControllerBtMac(host);
-        String normMac = RtspRunState.normalizeControllerDeviceId(savedMac);
-        if (normMac != null && normMac.length() >= 5) {
-            styleBadge(btMacRow, "已配置 (**" + normMac.substring(normMac.length() - 6) + ")", true);
-        } else {
-            styleBadge(btMacRow, "建议填写", false);
-        }
-
+        // Appearance selection checkmarks
         int themeMode = AppPreferences.loadThemeMode(host);
-        styleSegButton(themeDarkBtn, themeMode == AppPreferences.THEME_DARK);
-        styleSegButton(themeSystemBtn, themeMode == AppPreferences.THEME_SYSTEM);
-        styleSegButton(themeLightBtn, themeMode == AppPreferences.THEME_LIGHT);
+        updateThemeChoiceRow(themeSystemRow, themeMode == AppPreferences.THEME_SYSTEM);
+        updateThemeChoiceRow(themeLightRow, themeMode == AppPreferences.THEME_LIGHT);
+        updateThemeChoiceRow(themeDarkRow, themeMode == AppPreferences.THEME_DARK);
 
-        boolean hasLog = engine.hasReport();
-        styleBadge(menuExportLogRow, !idle ? "会话中" : (hasLog ? "导出 JSON" : "暂无日志"), idle && hasLog);
-        String dbgHost = AppPreferences.loadDebugRtspHost(host);
-        menuDevLabRow.valueBadge.setText(dbgHost.isEmpty() ? "进入" : dbgHost);
-        menuDevLabRow.valueBadge.setBackground(theme.roundedBg(host, theme.elevated, Color.TRANSPARENT, 0, 99));
-        menuDevLabRow.valueBadge.setTextColor(dbgHost.isEmpty() ? theme.textPrimary : theme.primary);
+        // Main menu 6 concise plain-language subtitles
+        BluetoothDevice selCar = engine.getSelectedDevice();
+        HeadunitProfileRegistry.HeadunitProfile effProfile = engine.getEffectiveHeadunitProfile();
+        menuCarRow.subtitleView.setText(selCar != null
+            ? (effProfile.brandName + " · " + engine.formatDeviceTitle(selCar))
+            : (effProfile.displayName + " · 未选择车辆"));
 
-        // Main menu live summary badges
         boolean vdEnabled = CarDisplayController.isVirtualDisplayModeEnabled();
-        styleBadge(menuDisplayRow,
-            vdEnabled ? (AppPreferences.loadHighFpsMode(host) ? "虚拟屏·60fps" : "虚拟屏·30fps") : "整机镜像",
-            vdEnabled);
+        boolean daemonReady = CarDisplayController.isDaemonConnected()
+            && !CarDisplayController.isDaemonProtocolOutdated();
+        boolean notifOk = isNotificationsEnabled();
+        boolean batOk = isBatteryIgnored();
+        boolean accOk = CarPlayAccessibilityService.isServiceEnabled();
+        boolean mediaOk = CarMediaSessionTracker.isNotificationAccessEnabled(host);
+        boolean macOk = RtspRunState.normalizeControllerDeviceId(AppPreferences.loadControllerBtMac(host)) != null;
+        int readyCnt = vdEnabled
+            ? ((daemonReady ? 1 : 0) + (macOk ? 1 : 0) + (notifOk ? 1 : 0) + (batOk ? 1 : 0) + (mediaOk ? 1 : 0) + (accOk ? 1 : 0))
+            : ((notifOk ? 1 : 0) + (batOk ? 1 : 0) + (accOk ? 1 : 0));
+        int totalCnt = vdEnabled ? 6 : 3;
+        menuPrepRow.subtitleView.setText((vdEnabled ? "独立车机屏" : "直接投屏")
+            + " · " + (readyCnt == totalCnt ? "已全部就绪" : ("准备进度 " + readyCnt + "/" + totalCnt)));
+
+        menuDisplayRow.subtitleView.setText(
+            (AppPreferences.loadSplitScreenEnabled(host) ? "分屏显示" : "单屏显示")
+                + " · " + (AppPreferences.loadHighFpsMode(host) ? "60fps 流畅" : "30fps 省电"));
 
         boolean wifiAud = AppPreferences.loadCarPlayWifiAudio(host);
         boolean micUp = AppPreferences.loadCarMicUplink(host);
-        styleBadge(menuAudioRow,
-            (wifiAud ? "Wi-Fi音频" : "蓝牙") + (micUp ? "+麦" : ""),
-            wifiAud);
-
-        int permOkCount = (notifOk ? 1 : 0) + (batOk ? 1 : 0) + (accOk ? 1 : 0)
-            + (mediaAccessOk ? 1 : 0) + (daemonOn ? 1 : 0);
-        styleBadge(menuPermRow, permOkCount + "/5 就绪", permOkCount == 5);
+        menuAudioRow.subtitleView.setText(
+            (wifiAud ? "车机高音质通道" : "原车蓝牙通道") + (micUp ? " · 方向盘语音" : ""));
 
         String themeLabel = themeMode == AppPreferences.THEME_DARK
-            ? "车机深色"
-            : (themeMode == AppPreferences.THEME_LIGHT ? "浅色白天" : "跟随系统");
-        menuThemeRow.valueBadge.setText(themeLabel);
-        menuThemeRow.valueBadge.setBackground(theme.roundedBg(host, theme.elevated, Color.TRANSPARENT, 0, 99));
-        menuThemeRow.valueBadge.setTextColor(theme.textPrimary);
+            ? "始终深色"
+            : (themeMode == AppPreferences.THEME_LIGHT ? "始终浅色" : "跟随手机系统");
+        menuThemeRow.subtitleView.setText(themeLabel);
+
+        // About & Help dynamic state
+        boolean hasLog = engine.hasReport();
+        aboutExportLogRow.trailingText.setText(!idle ? "连接中" : (hasLog ? "可导出" : "暂无"));
+        aboutExportLogRow.trailingText.setVisibility(View.VISIBLE);
+        aboutExportLogRow.trailingText.setTextColor(idle && hasLog ? theme.primary : theme.textSecondary);
+
+        boolean devUnlocked = AppPreferences.isDeveloperModeEnabled(host);
+        aboutDevLabDivider.setVisibility(devUnlocked ? View.VISIBLE : View.GONE);
+        aboutDevLabRow.root.setVisibility(devUnlocked ? View.VISIBLE : View.GONE);
     }
 
-    private void styleBadge(UiTheme.NavRow row, String text, boolean ok) {
-        row.valueBadge.setText(text);
-        row.valueBadge.setBackground(theme.roundedBg(host,
-            ok ? theme.successBg : theme.warnBg, Color.TRANSPARENT, 0, 99));
-        row.valueBadge.setTextColor(ok ? theme.success : theme.warn);
-    }
-
-    private void styleSegButton(Button btn, boolean active) {
-        btn.setTextSize(13);
-        if (active) {
-            btn.setBackground(theme.rippleBg(host, theme.primary, Color.TRANSPARENT, 0, 12));
-            btn.setTextColor(theme.onPrimary);
-            btn.getPaint().setFakeBoldText(true);
-        } else {
-            btn.setBackground(theme.rippleBg(host, Color.TRANSPARENT, Color.TRANSPARENT, 0, 12));
-            btn.setTextColor(theme.textSecondary);
-            btn.getPaint().setFakeBoldText(false);
-        }
+    private void updateThemeChoiceRow(UiTheme.M3ListRow row, boolean selected) {
+        row.trailingText.setText(selected ? "✓" : "");
+        row.trailingText.setVisibility(selected ? View.VISIBLE : View.GONE);
+        row.trailingText.setTextColor(theme.primary);
+        row.trailingText.setTextSize(16);
+        row.titleView.setTextColor(selected ? theme.primary : theme.textPrimary);
     }
 
     private void applyThemeMode(int mode) {
@@ -730,42 +927,38 @@ public final class SettingsTabView extends ScrollView {
 
     private void showScaleModePicker() {
         int current = AppPreferences.loadMirrorScaleIndex(host);
-        new AlertDialog.Builder(host)
-            .setTitle("选择整机镜像画面适配模式")
-            .setSingleChoiceItems(SCALE_LABELS, current, (dialog, which) -> {
+        BottomSheetDialogHelper.showSingleChoice(
+            host, theme, "选择直接投屏画面比例",
+            "仅在直接投屏模式下生效",
+            SCALE_LABELS, current, which -> {
                 AppPreferences.saveMirrorScaleIndex(host, which);
-                dialog.dismiss();
                 refresh();
-            })
-            .setNegativeButton("关闭", null)
-            .show();
+            });
     }
 
     private static String formatDisplayScaleBadge(int mode) {
-        return mode == CarDisplayLayout.DISPLAY_SCALE_MODE_TABLET_WIDE ? "平板宽视野" : "车载大字";
+        return mode == CarDisplayLayout.DISPLAY_SCALE_MODE_TABLET_WIDE ? "宽视野" : "车载大字";
     }
 
     private void showDisplayScalePicker() {
         int cur = AppPreferences.loadDisplayScaleMode(host);
         int selected = (cur == CarDisplayLayout.DISPLAY_SCALE_MODE_TABLET_WIDE) ? 1 : 0;
-        new AlertDialog.Builder(host)
-            .setTitle("选择车机显示比例与渲染模式")
-            .setSingleChoiceItems(DISPLAY_SCALE_MODE_LABELS, selected, (dialog, which) -> {
+        BottomSheetDialogHelper.showSingleChoice(
+            host, theme, "文字与图标大小",
+            "切换后将在下次连接车机时生效",
+            DISPLAY_SCALE_MODE_LABELS, selected, which -> {
                 int mode = (which == 1)
                     ? CarDisplayLayout.DISPLAY_SCALE_MODE_TABLET_WIDE
                     : CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE;
                 AppPreferences.saveDisplayScaleMode(host, mode);
-                dialog.dismiss();
                 refresh();
-            })
-            .setNegativeButton("取消", null)
-            .show();
+            });
     }
 
     private static String formatPrimaryZoomBadge(float zoom) {
         if (zoom >= 1.18f) return "1.20× 放大";
-        if (zoom >= 1.08f) return "1.12× 轻放大";
-        return "1.0× 原画";
+        if (zoom >= 1.08f) return "1.12× 稍大";
+        return "1.0× 标准";
     }
 
     private void showPrimaryZoomPicker() {
@@ -773,87 +966,13 @@ public final class SettingsTabView extends ScrollView {
         int selected = 0;
         if (cur >= 1.18f) selected = 2;
         else if (cur >= 1.08f) selected = 1;
-        new AlertDialog.Builder(host)
-            .setTitle("左屏导航画面放大比例")
-            .setSingleChoiceItems(PRIMARY_ZOOM_LABELS, selected, (dialog, which) -> {
+        BottomSheetDialogHelper.showSingleChoice(
+            host, theme, "导航画面放大比例",
+            "只放大车机上的导航画面，不影响手机字号",
+            PRIMARY_ZOOM_LABELS, selected, which -> {
                 AppPreferences.savePrimaryCardZoom(host, PRIMARY_ZOOM_VALUES[which]);
-                dialog.dismiss();
                 refresh();
-            })
-            .setNegativeButton("取消", null)
-            .show();
-    }
-
-    private void openNotificationListenerSettings() {
-        try {
-            host.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-        } catch (Throwable ignored) {
-            openAppDetails();
-        }
-    }
-
-    private void showBtMacDialog() {
-        EditText input = new EditText(host);
-        input.setSingleLine(true);
-        input.setHint("例如 AA:BB:CC:DD:EE:FF（留空使用默认标识）");
-        input.setText(AppPreferences.loadControllerBtMac(host));
-        LinearLayout box = new LinearLayout(host);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = UiTheme.dp(host, 18);
-        box.setPadding(pad, UiTheme.dp(host, 8), pad, 0);
-        box.addView(input);
-
-        new AlertDialog.Builder(host)
-            .setTitle("本机蓝牙 MAC 地址")
-            .setMessage("填入手机真实蓝牙 MAC，可确保宝马将蓝牙配对与 Wi-Fi CarPlay 识别为同一设备；可在系统「关于手机 → 状态信息 → 蓝牙地址」查看。")
-            .setView(box)
-            .setPositiveButton("保存", (d, w) -> {
-                String raw = input.getText().toString().trim();
-                if (raw.isEmpty()) {
-                    AppPreferences.saveControllerBtMac(host, "");
-                    Toast.makeText(host, "已清空本机蓝牙 MAC 覆写", Toast.LENGTH_SHORT).show();
-                    refresh();
-                    return;
-                }
-                String norm = RtspRunState.normalizeControllerDeviceId(raw);
-                if (norm == null) {
-                    Toast.makeText(host, "MAC 格式无效，示例 AA:BB:CC:DD:EE:FF", Toast.LENGTH_LONG).show();
-                    return;
-                }
-                AppPreferences.saveControllerBtMac(host, norm);
-                Toast.makeText(host, "已保存本机蓝牙 MAC", Toast.LENGTH_SHORT).show();
-                refresh();
-            })
-            .setNeutralButton("去关于手机查看", (d, w) -> {
-                try {
-                    host.startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
-                } catch (Throwable ignored) {}
-            })
-            .setNegativeButton("取消", null)
-            .show();
-    }
-
-    private void openNotificationSettings() {
-        if (Build.VERSION.SDK_INT >= 33
-                && host.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            if (hostActions != null) hostActions.onRequestNotificationPermission();
-            return;
-        }
-        try {
-            Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-            i.putExtra(Settings.EXTRA_APP_PACKAGE, host.getPackageName());
-            host.startActivity(i);
-        } catch (Throwable t) {
-            openAppDetails();
-        }
-    }
-
-    private void openAppDetails() {
-        try {
-            host.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.fromParts("package", host.getPackageName(), null)));
-        } catch (Throwable ignored) {}
+            });
     }
 
     private boolean isNotificationsEnabled() {

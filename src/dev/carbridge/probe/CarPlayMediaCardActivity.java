@@ -35,6 +35,9 @@ import java.util.Map;
 import dev.carbridge.probe.data.CarDisplayController;
 import dev.carbridge.probe.data.CarMediaSessionTracker;
 import dev.carbridge.probe.domain.CarDisplayLayout;
+import dev.carbridge.probe.ui.CarBridgeIcons;
+import dev.carbridge.probe.ui.CarUiTokens;
+import dev.carbridge.probe.ui.UiTheme;
 
 /**
  * Apple CarPlay Dashboard Secondary Right-Card Activity: displays live MediaSession "Now Playing"
@@ -45,12 +48,12 @@ import dev.carbridge.probe.domain.CarDisplayLayout;
 public final class CarPlayMediaCardActivity extends Activity
         implements CarDisplayController.StateListener, CarMediaSessionTracker.Listener {
 
-    private static final int BG_CARD_SHELL = 0xFF0D121E;
-    private static final int BG_PANEL = 0xFF151C2C;
-    private static final int BG_ELEVATED = 0xFF1E283D;
+    private static final int BG_CARD_SHELL = CarUiTokens.NIGHT_BG;
+    private static final int BG_PANEL = CarUiTokens.NIGHT_CARD;
+    private static final int BG_ELEVATED = CarUiTokens.NIGHT_ELEVATED;
     private static final int BG_PRESSED = 0xFF2B3B59;
-    private static final int APPLE_BLUE = 0xFF0A84FF;
-    private static final int APPLE_GREEN = 0xFF30D158;
+    private static final int APPLE_BLUE = CarUiTokens.NIGHT_ACCENT;
+    private static final int APPLE_GREEN = CarUiTokens.NIGHT_SUCCESS;
     private static final int BORDER_SUBTLE = 0xFF28344A;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -64,7 +67,7 @@ public final class CarPlayMediaCardActivity extends Activity
     private TextView appSourceTv;
     private TextView npClockTv;
     private ImageView albumArtIv;
-    private TextView artPlaceholderTv;
+    private ImageView artPlaceholderIv;
     private TextView trackTitleTv;
     private TextView trackArtistTv;
     private View progressFillView;
@@ -72,7 +75,7 @@ public final class CarPlayMediaCardActivity extends Activity
     private TextView elapsedTv;
     private TextView durationTv;
 
-    private Button playBtn;
+    private ImageView playBtn;
     private LinearLayout quickAppsContainer;
     private Button openMusicAppBtn;
     private Button screenPowerBtn;
@@ -88,7 +91,7 @@ public final class CarPlayMediaCardActivity extends Activity
     private String lastAppSourceStr = "";
     private String lastTrackTitleStr = "";
     private String lastTrackArtistStr = "";
-    private String lastPlayText = "";
+    private Boolean lastPlayIconPause = null;
     private String lastElapsedStr = "";
     private String lastDurationStr = "";
     private int lastProgressBucket = -1;
@@ -172,29 +175,26 @@ public final class CarPlayMediaCardActivity extends Activity
         LinearLayout statusLine = new LinearLayout(this);
         statusLine.setOrientation(LinearLayout.HORIZONTAL);
         statusLine.setGravity(Gravity.CENTER_VERTICAL);
-        TextView dot = new TextView(this);
-        dot.setText("● ");
-        dot.setTextSize(16);
-        dot.setTextColor(APPLE_GREEN);
-        statusLine.addView(dot);
+        statusLine.addView(createStatusDot(APPLE_GREEN));
         TextView subTitle = new TextView(this);
         subTitle.setText("CarPlay 媒体与车联控制");
         subTitle.setTextSize(20);
-        subTitle.getPaint().setFakeBoldText(true);
-        subTitle.setTextColor(0xFFB8C4D8);
+        subTitle.setTypeface(UiTheme.font(600));
+        subTitle.setTextColor(CarUiTokens.NIGHT_TEXT_SECONDARY);
         statusLine.addView(subTitle);
         idleHeaderBox.addView(statusLine);
 
         bigClockTv = new TextView(this);
         bigClockTv.setTextSize(54);
-        bigClockTv.setTextColor(Color.WHITE);
-        bigClockTv.getPaint().setFakeBoldText(true);
+        bigClockTv.setTextColor(CarUiTokens.NIGHT_TEXT_PRIMARY);
+        bigClockTv.setTypeface(UiTheme.font(700));
+        UiTheme.applyTabularNums(bigClockTv);
         idleHeaderBox.addView(bigClockTv);
 
         dateTv = new TextView(this);
         dateTv.setTextSize(22);
-        dateTv.getPaint().setFakeBoldText(true);
-        dateTv.setTextColor(0xFFC4CFDF);
+        dateTv.setTypeface(UiTheme.font(600));
+        dateTv.setTextColor(CarUiTokens.NIGHT_TEXT_SECONDARY);
         idleHeaderBox.addView(dateTv);
 
         accessHintTv = new TextView(this);
@@ -217,22 +217,19 @@ public final class CarPlayMediaCardActivity extends Activity
         LinearLayout npTopRow = new LinearLayout(this);
         npTopRow.setOrientation(LinearLayout.HORIZONTAL);
         npTopRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView npDot = new TextView(this);
-        npDot.setText("● ");
-        npDot.setTextSize(16);
-        npDot.setTextColor(APPLE_GREEN);
-        npTopRow.addView(npDot);
+        npTopRow.addView(createStatusDot(APPLE_GREEN));
 
         appSourceTv = new TextView(this);
         appSourceTv.setTextSize(20);
-        appSourceTv.getPaint().setFakeBoldText(true);
-        appSourceTv.setTextColor(0xFFB8C4D8);
+        appSourceTv.setTypeface(UiTheme.font(600));
+        appSourceTv.setTextColor(CarUiTokens.NIGHT_TEXT_SECONDARY);
         npTopRow.addView(appSourceTv, new LinearLayout.LayoutParams(0, -2, 1f));
 
         npClockTv = new TextView(this);
         npClockTv.setTextSize(22);
-        npClockTv.getPaint().setFakeBoldText(true);
-        npClockTv.setTextColor(Color.WHITE);
+        npClockTv.setTypeface(UiTheme.font(700));
+        UiTheme.applyTabularNums(npClockTv);
+        npClockTv.setTextColor(CarUiTokens.NIGHT_TEXT_PRIMARY);
         npTopRow.addView(npClockTv);
         nowPlayingBox.addView(npTopRow);
 
@@ -251,12 +248,11 @@ public final class CarPlayMediaCardActivity extends Activity
         albumArtIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         artFrame.addView(albumArtIv, new LinearLayout.LayoutParams(-1, -1));
 
-        artPlaceholderTv = new TextView(this);
-        artPlaceholderTv.setText("🎵");
-        artPlaceholderTv.setTextSize(54);
-        artPlaceholderTv.setGravity(Gravity.CENTER);
-        artPlaceholderTv.setVisibility(View.GONE);
-        artFrame.addView(artPlaceholderTv, new LinearLayout.LayoutParams(-1, -1));
+        artPlaceholderIv = new ImageView(this);
+        artPlaceholderIv.setScaleType(ImageView.ScaleType.CENTER);
+        artPlaceholderIv.setImageDrawable(CarBridgeIcons.create(this, CarBridgeIcons.Kind.MUSIC_NOTE, 54, APPLE_BLUE));
+        artPlaceholderIv.setVisibility(View.GONE);
+        artFrame.addView(artPlaceholderIv, new LinearLayout.LayoutParams(-1, -1));
 
         LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(140), dp(140));
         artLp.rightMargin = dp(16);
@@ -267,16 +263,16 @@ public final class CarPlayMediaCardActivity extends Activity
 
         trackTitleTv = new TextView(this);
         trackTitleTv.setTextSize(30);
-        trackTitleTv.getPaint().setFakeBoldText(true);
-        trackTitleTv.setTextColor(Color.WHITE);
+        trackTitleTv.setTypeface(UiTheme.font(700));
+        trackTitleTv.setTextColor(CarUiTokens.NIGHT_TEXT_PRIMARY);
         trackTitleTv.setMaxLines(2);
         trackTitleTv.setEllipsize(TextUtils.TruncateAt.END);
         metaCol.addView(trackTitleTv);
 
         trackArtistTv = new TextView(this);
         trackArtistTv.setTextSize(22);
-        trackArtistTv.getPaint().setFakeBoldText(true);
-        trackArtistTv.setTextColor(0xFFC4CFDF);
+        trackArtistTv.setTypeface(UiTheme.font(600));
+        trackArtistTv.setTextColor(CarUiTokens.NIGHT_TEXT_SECONDARY);
         trackArtistTv.setSingleLine(true);
         trackArtistTv.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams artistLp = new LinearLayout.LayoutParams(-1, -2);
@@ -308,19 +304,21 @@ public final class CarPlayMediaCardActivity extends Activity
         trLp.topMargin = dp(6);
         elapsedTv = new TextView(this);
         elapsedTv.setTextSize(18);
-        elapsedTv.getPaint().setFakeBoldText(true);
-        elapsedTv.setTextColor(0xFFB8C4D8);
+        elapsedTv.setTypeface(UiTheme.font(600));
+        UiTheme.applyTabularNums(elapsedTv);
+        elapsedTv.setTextColor(CarUiTokens.NIGHT_TEXT_SECONDARY);
         durationTv = new TextView(this);
         durationTv.setTextSize(18);
-        durationTv.getPaint().setFakeBoldText(true);
-        durationTv.setTextColor(0xFFB8C4D8);
+        durationTv.setTypeface(UiTheme.font(600));
+        UiTheme.applyTabularNums(durationTv);
+        durationTv.setTextColor(CarUiTokens.NIGHT_TEXT_SECONDARY);
         timeRow.addView(elapsedTv, new LinearLayout.LayoutParams(0, -2, 1f));
         timeRow.addView(durationTv);
         nowPlayingBox.addView(timeRow, trLp);
 
         root.addView(nowPlayingBox, new LinearLayout.LayoutParams(-1, -2));
 
-        // 2. Universal Media Transport Card (>= 80dp circular targets)
+        // 2. Universal Media Transport Card (>= 80dp circular vector targets)
         LinearLayout mediaBox = new LinearLayout(this);
         mediaBox.setOrientation(LinearLayout.HORIZONTAL);
         mediaBox.setGravity(Gravity.CENTER);
@@ -329,13 +327,16 @@ public final class CarPlayMediaCardActivity extends Activity
         LinearLayout.LayoutParams mediaLp = new LinearLayout.LayoutParams(-1, -2);
         mediaLp.topMargin = dp(12);
 
-        Button prevBtn = createTransportButton("⏮", BG_ELEVATED, BG_PRESSED, 80);
+        ImageView prevBtn = createTransportIconButton(CarBridgeIcons.Kind.SKIP_PREV, BG_ELEVATED, BG_PRESSED, 80, 32);
+        prevBtn.setContentDescription("上一曲");
         prevBtn.setOnClickListener(v -> CarMediaSessionTracker.skipPrevious(this));
 
-        playBtn = createTransportButton("⏯", APPLE_BLUE, 0xFF0E6CE0, 88);
+        playBtn = createTransportIconButton(CarBridgeIcons.Kind.PLAY, APPLE_BLUE, 0xFF0E6CE0, 88, 36);
+        playBtn.setContentDescription("播放/暂停");
         playBtn.setOnClickListener(v -> CarMediaSessionTracker.playPause(this));
 
-        Button nextBtn = createTransportButton("⏭", BG_ELEVATED, BG_PRESSED, 80);
+        ImageView nextBtn = createTransportIconButton(CarBridgeIcons.Kind.SKIP_NEXT, BG_ELEVATED, BG_PRESSED, 80, 32);
+        nextBtn.setContentDescription("下一曲");
         nextBtn.setOnClickListener(v -> CarMediaSessionTracker.skipNext(this));
 
         mediaBox.addView(prevBtn, new LinearLayout.LayoutParams(dp(80), dp(80)));
@@ -364,9 +365,13 @@ public final class CarPlayMediaCardActivity extends Activity
         openMusicAppBtn.setText("展开完整 App");
         openMusicAppBtn.setTextColor(Color.WHITE);
         openMusicAppBtn.setTextSize(20);
-        openMusicAppBtn.getPaint().setFakeBoldText(true);
+        openMusicAppBtn.setTypeface(UiTheme.font(600));
+        openMusicAppBtn.setGravity(Gravity.CENTER);
+        openMusicAppBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(
+            CarBridgeIcons.create(this, CarBridgeIcons.Kind.EXPAND, 22, Color.WHITE), null, null, null);
+        openMusicAppBtn.setCompoundDrawablePadding(dp(8));
         openMusicAppBtn.setMinimumHeight(dp(76));
-        openMusicAppBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        openMusicAppBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
         openMusicAppBtn.setFocusable(true);
         openMusicAppBtn.setBackground(createInteractiveBg(BG_ELEVATED, BG_PRESSED, 20));
         openMusicAppBtn.setVisibility(View.GONE);
@@ -384,9 +389,11 @@ public final class CarPlayMediaCardActivity extends Activity
         screenPowerBtn.setAllCaps(false);
         screenPowerBtn.setTextColor(Color.WHITE);
         screenPowerBtn.setTextSize(20);
-        screenPowerBtn.getPaint().setFakeBoldText(true);
+        screenPowerBtn.setTypeface(UiTheme.font(600));
+        screenPowerBtn.setGravity(Gravity.CENTER);
+        screenPowerBtn.setCompoundDrawablePadding(dp(8));
         screenPowerBtn.setMinimumHeight(dp(76));
-        screenPowerBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        screenPowerBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
         screenPowerBtn.setFocusable(true);
         screenPowerBtn.setBackground(createInteractiveBg(BG_ELEVATED, BG_PRESSED, 20));
         screenPowerBtn.setOnClickListener(v -> {
@@ -416,16 +423,27 @@ public final class CarPlayMediaCardActivity extends Activity
         return d;
     }
 
-    private Button createTransportButton(String symbol, int normalColor, int pressedColor, int sizeDp) {
-        Button btn = new Button(this);
-        btn.setText(symbol);
-        btn.setAllCaps(false);
-        btn.setTextColor(Color.WHITE);
-        btn.setTextSize(30);
+    private View createStatusDot(int color) {
+        View dot = new View(this);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setShape(GradientDrawable.OVAL);
+        gd.setColor(color);
+        dot.setBackground(gd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(10), dp(10));
+        lp.rightMargin = dp(10);
+        dot.setLayoutParams(lp);
+        return dot;
+    }
+
+    private ImageView createTransportIconButton(
+            CarBridgeIcons.Kind iconKind, int normalColor, int pressedColor, int sizeDp, int iconDp) {
+        ImageView btn = new ImageView(this);
+        btn.setScaleType(ImageView.ScaleType.CENTER);
+        btn.setImageDrawable(CarBridgeIcons.create(this, iconKind, iconDp, Color.WHITE));
         btn.setMinimumWidth(dp(sizeDp));
         btn.setMinimumHeight(dp(sizeDp));
-        btn.setPadding(0, 0, 0, 0);
         btn.setFocusable(true);
+        btn.setClickable(true);
         btn.setBackground(createInteractiveBg(normalColor, pressedColor, sizeDp / 2));
         return btn;
     }
@@ -447,7 +465,14 @@ public final class CarPlayMediaCardActivity extends Activity
         if (lastScreenOff == null || lastScreenOff.booleanValue() != off) {
             lastScreenOff = Boolean.valueOf(off);
             if (screenPowerBtn != null) {
-                screenPowerBtn.setText(off ? "☀️ 点亮手机屏" : "🌙 熄灭手机屏");
+                screenPowerBtn.setText(off ? "点亮手机屏" : "熄灭手机屏");
+                screenPowerBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    CarBridgeIcons.create(
+                        this,
+                        off ? CarBridgeIcons.Kind.SUN : CarBridgeIcons.Kind.MOON,
+                        22,
+                        Color.WHITE),
+                    null, null, null);
             }
         }
 
@@ -489,18 +514,21 @@ public final class CarPlayMediaCardActivity extends Activity
                 if (snap.albumArt != null) {
                     albumArtIv.setImageBitmap(snap.albumArt);
                     if (albumArtIv.getVisibility() != View.VISIBLE) albumArtIv.setVisibility(View.VISIBLE);
-                    if (artPlaceholderTv.getVisibility() != View.GONE) artPlaceholderTv.setVisibility(View.GONE);
+                    if (artPlaceholderIv.getVisibility() != View.GONE) artPlaceholderIv.setVisibility(View.GONE);
                 } else {
                     albumArtIv.setImageDrawable(null);
                     if (albumArtIv.getVisibility() != View.GONE) albumArtIv.setVisibility(View.GONE);
-                    if (artPlaceholderTv.getVisibility() != View.VISIBLE) artPlaceholderTv.setVisibility(View.VISIBLE);
+                    if (artPlaceholderIv.getVisibility() != View.VISIBLE) artPlaceholderIv.setVisibility(View.VISIBLE);
                 }
             }
 
-            String nextPlayText = snap.isPlaying ? "⏸" : "▶";
-            if (!nextPlayText.equals(lastPlayText)) {
-                lastPlayText = nextPlayText;
-                playBtn.setText(nextPlayText);
+            if (lastPlayIconPause == null || lastPlayIconPause.booleanValue() != snap.isPlaying) {
+                lastPlayIconPause = Boolean.valueOf(snap.isPlaying);
+                playBtn.setImageDrawable(CarBridgeIcons.create(
+                    this,
+                    snap.isPlaying ? CarBridgeIcons.Kind.PAUSE : CarBridgeIcons.Kind.PLAY,
+                    36,
+                    Color.WHITE));
             }
 
             int bucket = 1;
@@ -545,9 +573,10 @@ public final class CarPlayMediaCardActivity extends Activity
                 lastHasAccess = Boolean.valueOf(snap.hasAccess);
                 accessHintTv.setVisibility(snap.hasAccess ? View.GONE : View.VISIBLE);
             }
-            if (!"⏯".equals(lastPlayText)) {
-                lastPlayText = "⏯";
-                playBtn.setText("⏯");
+            if (lastPlayIconPause == null || lastPlayIconPause.booleanValue()) {
+                lastPlayIconPause = Boolean.FALSE;
+                playBtn.setImageDrawable(CarBridgeIcons.create(
+                    this, CarBridgeIcons.Kind.PLAY, 36, Color.WHITE));
             }
             nextTickerDelayMs = 15_000L;
         }
@@ -621,8 +650,8 @@ public final class CarPlayMediaCardActivity extends Activity
         TextView name = new TextView(this);
         name.setText(app.label);
         name.setTextSize(24);
-        name.getPaint().setFakeBoldText(true);
-        name.setTextColor(Color.WHITE);
+        name.setTypeface(UiTheme.font(600));
+        name.setTextColor(CarUiTokens.NIGHT_TEXT_PRIMARY);
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.END);
         row.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -630,7 +659,7 @@ public final class CarPlayMediaCardActivity extends Activity
         TextView chevron = new TextView(this);
         chevron.setText("打开 ›");
         chevron.setTextSize(20);
-        chevron.getPaint().setFakeBoldText(true);
+        chevron.setTypeface(UiTheme.font(600));
         chevron.setTextColor(APPLE_BLUE);
         row.addView(chevron);
 
@@ -646,7 +675,7 @@ public final class CarPlayMediaCardActivity extends Activity
     private StateListDrawable createInteractiveBg(int normalColor, int pressedColor, int radiusDp) {
         GradientDrawable focused = new GradientDrawable();
         focused.setColor(BG_ELEVATED);
-        focused.setStroke(dp(3), APPLE_BLUE);
+        focused.setStroke(dp(3), CarUiTokens.FOCUS_RING_BLUE);
         focused.setCornerRadius(dp(radiusDp));
 
         GradientDrawable pressed = new GradientDrawable();

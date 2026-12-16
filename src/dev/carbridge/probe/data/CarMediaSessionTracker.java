@@ -16,6 +16,8 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.KeyEvent;
 
+import dev.carbridge.probe.domain.MediaControlPolicy;
+
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -363,42 +365,19 @@ public final class CarMediaSessionTracker {
     }
 
     public static void playPause(Context ctx) {
-        MediaController mc = resolveBestController(ctx);
-        if (mc != null) {
-            try {
-                PlaybackState ps = mc.getPlaybackState();
-                MediaController.TransportControls tc = mc.getTransportControls();
-                if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) {
-                    tc.pause();
-                } else {
-                    tc.play();
-                }
-                return;
-            } catch (Throwable ignored) {}
-        }
-        CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+        playPauseWithRoute(ctx);
+    }
+
+    public static String playPauseWithRoute(Context ctx) {
+        return dispatchCommand(ctx, MediaControlPolicy.Command.PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
     }
 
     public static void play(Context ctx) {
-        MediaController mc = resolveBestController(ctx);
-        if (mc != null) {
-            try {
-                mc.getTransportControls().play();
-                return;
-            } catch (Throwable ignored) {}
-        }
-        CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY);
+        dispatchCommand(ctx, MediaControlPolicy.Command.PLAY, KeyEvent.KEYCODE_MEDIA_PLAY);
     }
 
     public static void pause(Context ctx) {
-        MediaController mc = resolveBestController(ctx);
-        if (mc != null) {
-            try {
-                mc.getTransportControls().pause();
-                return;
-            } catch (Throwable ignored) {}
-        }
-        CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+        dispatchCommand(ctx, MediaControlPolicy.Command.PAUSE, KeyEvent.KEYCODE_MEDIA_PAUSE);
     }
 
     /**
@@ -421,10 +400,21 @@ public final class CarMediaSessionTracker {
                             PlaybackState ps = mc.getPlaybackState();
                             if (ps != null && (ps.getState() == PlaybackState.STATE_PLAYING
                                     || ps.getState() == PlaybackState.STATE_BUFFERING)) {
-                                mc.getTransportControls().pause();
+                                String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
+                                String tag = safeControllerTag(mc);
+                                boolean paused = false;
+                                if (MediaControlPolicy.prefersNotificationOrSystemKey(pkg, tag)) {
+                                    paused = CarMediaNotificationListener.dispatchMediaNotificationAction(
+                                        pkg, MediaControlPolicy.Command.PAUSE);
+                                    if (!paused) {
+                                        paused = CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+                                    }
+                                }
+                                if (!paused) {
+                                    mc.getTransportControls().pause();
+                                }
                                 pausedCount++;
-                                String pkg = mc.getPackageName();
-                                if (pkg != null && !pkg.isEmpty()) {
+                                if (!pkg.isEmpty()) {
                                     if (pkgs.length() > 0) pkgs.append(',');
                                     pkgs.append(pkg);
                                 }
@@ -442,7 +432,9 @@ public final class CarMediaSessionTracker {
         try {
             AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
             if (am != null && am.isMusicActive()) {
-                CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+                if (!CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)) {
+                    CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+                }
                 return "fallbackKey=true";
             }
         } catch (Throwable ignored) {}
@@ -450,25 +442,107 @@ public final class CarMediaSessionTracker {
     }
 
     public static void skipNext(Context ctx) {
-        MediaController mc = resolveBestController(ctx);
-        if (mc != null) {
-            try {
-                mc.getTransportControls().skipToNext();
-                return;
-            } catch (Throwable ignored) {}
-        }
-        CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT);
+        skipNextWithRoute(ctx);
+    }
+
+    public static String skipNextWithRoute(Context ctx) {
+        return dispatchCommand(ctx, MediaControlPolicy.Command.NEXT, KeyEvent.KEYCODE_MEDIA_NEXT);
     }
 
     public static void skipPrevious(Context ctx) {
+        skipPreviousWithRoute(ctx);
+    }
+
+    public static String skipPreviousWithRoute(Context ctx) {
+        return dispatchCommand(ctx, MediaControlPolicy.Command.PREVIOUS, KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+    }
+
+    private static String dispatchCommand(
+            Context ctx, MediaControlPolicy.Command command, int fallbackKeyCode) {
         MediaController mc = resolveBestController(ctx);
         if (mc != null) {
+            String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
+            String tag = safeControllerTag(mc);
+            PlaybackState ps = null;
             try {
-                mc.getTransportControls().skipToPrevious();
-                return;
+                ps = mc.getPlaybackState();
+            } catch (Throwable ignored) {}
+            boolean isPlaying = (ps != null && ps.getState() == PlaybackState.STATE_PLAYING);
+            int effectiveKeyCode = fallbackKeyCode;
+            if (command == MediaControlPolicy.Command.PLAY_PAUSE) {
+                effectiveKeyCode = isPlaying
+                    ? KeyEvent.KEYCODE_MEDIA_PAUSE
+                    : KeyEvent.KEYCODE_MEDIA_PLAY;
+            }
+
+            if (MediaControlPolicy.prefersNotificationOrSystemKey(pkg, tag)) {
+                if (CarMediaNotificationListener.dispatchMediaNotificationAction(pkg, command)) {
+                    return "notif_action:" + pkg;
+                }
+                if (CarDisplayController.dispatchSystemMediaKey(effectiveKeyCode)) {
+                    return "daemon_key:" + pkg;
+                }
+                if (dispatchMediaButtonToController(mc, effectiveKeyCode)) {
+                    return "media_btn:" + pkg;
+                }
+                CarDisplayController.dispatchMediaKey(effectiveKeyCode);
+                return "audio_key:" + pkg;
+            }
+
+            try {
+                MediaController.TransportControls tc = mc.getTransportControls();
+                switch (command) {
+                    case PLAY_PAUSE:
+                        if (isPlaying) {
+                            tc.pause();
+                        } else {
+                            tc.play();
+                        }
+                        break;
+                    case PLAY:
+                        tc.play();
+                        break;
+                    case PAUSE:
+                        tc.pause();
+                        break;
+                    case NEXT:
+                        tc.skipToNext();
+                        break;
+                    case PREVIOUS:
+                        tc.skipToPrevious();
+                        break;
+                }
+                return "transport:" + pkg;
             } catch (Throwable ignored) {}
         }
-        CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+
+        if (CarDisplayController.dispatchSystemMediaKey(fallbackKeyCode)) {
+            return "daemon_key:none";
+        }
+        CarDisplayController.dispatchMediaKey(fallbackKeyCode);
+        return "audio_key:none";
+    }
+
+    private static boolean dispatchMediaButtonToController(MediaController mc, int keyCode) {
+        if (mc == null || keyCode <= 0) return false;
+        try {
+            long now = SystemClock.uptimeMillis();
+            boolean d = mc.dispatchMediaButtonEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
+            boolean u = mc.dispatchMediaButtonEvent(new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keyCode, 0));
+            return d || u;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String safeControllerTag(MediaController mc) {
+        if (mc == null) return "";
+        try {
+            String t = mc.getTag();
+            return t != null ? t : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     private static String safeMetaStr(MediaMetadata meta, String key) {

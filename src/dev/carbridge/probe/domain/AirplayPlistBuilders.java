@@ -484,6 +484,10 @@ final class AirplayPlistBuilders {
     }
 
     public static byte[] buildModesChangedPlist(boolean takeScreen, boolean takeAudio) {
+        return buildModesChangedPlist(takeScreen, takeAudio, false);
+    }
+
+    public static byte[] buildModesChangedPlist(boolean takeScreen, boolean takeAudio, boolean phoneCallActive) {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("type", "modesChanged");
 
@@ -506,7 +510,7 @@ final class AirplayPlistBuilders {
         List<Map<String, Object>> appStates = new ArrayList<>();
         Map<String, Object> phoneCall = new LinkedHashMap<>();
         phoneCall.put("appStateID", 2L);
-        phoneCall.put("entity", 0L);
+        phoneCall.put("entity", phoneCallActive ? 1L : 0L);
         appStates.add(phoneCall);
 
         Map<String, Object> turnByTurn = new LinkedHashMap<>();
@@ -586,6 +590,18 @@ final class AirplayPlistBuilders {
         Map<String, Object> root = new LinkedHashMap<>();
         Map<String, Object> stream = new LinkedHashMap<>();
         stream.put("type", streamType);
+        root.put("streams", Collections.singletonList(stream));
+        return BinaryPlistWriter.write(root);
+    }
+
+    /** Builds a stream-scoped TEARDOWN binary plist for {@code MainHighAudio (type=102)}. */
+    public static byte[] buildMainAudioTeardownPlist(long streamConnectionId) {
+        Map<String, Object> stream = new LinkedHashMap<>();
+        stream.put("type", CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO);
+        if (streamConnectionId > 0L) {
+            stream.put("streamConnectionID", streamConnectionId);
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
         root.put("streams", Collections.singletonList(stream));
         return BinaryPlistWriter.write(root);
     }
@@ -690,6 +706,16 @@ final class AirplayPlistBuilders {
         root.put("type", "suggestUI");
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("urls", cleanUrls);
+        root.put("params", params);
+        return BinaryPlistWriter.write(root);
+    }
+
+    /** Builds a CarPlay {@code POST /command} {@code duckAudio} / {@code unduckAudio} binary plist. */
+    public static byte[] buildDuckAudioCommandPlist(boolean duck, int durationMs) {
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("type", duck ? "duckAudio" : "unduckAudio");
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("durationMs", Integer.valueOf(Math.max(50, Math.min(2000, durationMs))));
         root.put("params", params);
         return BinaryPlistWriter.write(root);
     }
