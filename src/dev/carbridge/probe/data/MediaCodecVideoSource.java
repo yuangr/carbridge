@@ -46,7 +46,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     private static final String MIME = "video/avc";
     private static final String MIME_HEVC = "video/hevc";
     private static final long DEQUEUE_FIRST_TIMEOUT_US = 100_000L;
-    private static final long DEQUEUE_POLL_TIMEOUT_US = 6_000L;
+    private static final long DEQUEUE_POLL_TIMEOUT_US = DaemonRecoveryPolicy.VIDEO_DEQUEUE_POLL_TIMEOUT_US;
     private static volatile boolean highFpsMode = true;
 
     public static void setHighFpsMode(boolean enabled) {
@@ -214,7 +214,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
             if (android.os.Build.VERSION.SDK_INT >= 30 && inputSurface != null) {
                 try {
                     inputSurface.setFrameRate(
-                        altScreenMode ? 30f : (highFpsMode ? 60f : 30f),
+                        altScreenMode ? (float) VideoBitrateAdapter.CLUSTER_FPS : (highFpsMode ? 60f : 30f),
                         Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                 } catch (Throwable ignored) {}
             }
@@ -329,24 +329,28 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     }
 
     private int nominalBitrateBps() {
-        boolean hiFps = !altScreenMode && highFpsMode;
+        if (altScreenMode) {
+            return hevcMode
+                ? VideoBitrateAdapter.CLUSTER_HEVC_TARGET_BITRATE_BPS
+                : VideoBitrateAdapter.CLUSTER_TARGET_BITRATE_BPS;
+        }
         if (hevcMode) {
-            return hiFps
+            return highFpsMode
                 ? VideoBitrateAdapter.HIGH_FPS_HEVC_TARGET_BITRATE_BPS
                 : VideoBitrateAdapter.LOW_FPS_HEVC_TARGET_BITRATE_BPS;
         }
-        return hiFps
+        return highFpsMode
             ? VideoBitrateAdapter.HIGH_FPS_TARGET_BITRATE_BPS
             : VideoBitrateAdapter.LOW_FPS_TARGET_BITRATE_BPS;
     }
 
     private MediaFormat createBaseVideoFormat(boolean wantScreen, int bitrateMode) {
         boolean hiFps = !altScreenMode && highFpsMode;
-        int fps = hiFps ? 60 : 30;
+        int fps = altScreenMode ? VideoBitrateAdapter.CLUSTER_FPS : (hiFps ? 60 : 30);
         int bitRate = nominalBitrateBps();
         int iFrameSec = DaemonRecoveryPolicy.VIDEO_IFRAME_INTERVAL_SEC;
         long repeatAfterUs = hiFps ? 1_500_000L : 2_000_000L;
-        float maxFpsHeadroom = hiFps ? 62.0f : 32.0f;
+        float maxFpsHeadroom = altScreenMode ? 26.0f : (hiFps ? 62.0f : 32.0f);
 
         MediaFormat format = MediaFormat.createVideoFormat(activeMime, width, height);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);

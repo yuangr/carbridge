@@ -3190,7 +3190,7 @@ public final class StreamSetupProbe {
                 }
                 if (sentNals == 0) {
                     long idleSleepMs = (st.videoStream != null && st.videoStream.describe().startsWith("mediacodec:"))
-                        ? 1L : 10L;
+                        ? DaemonRecoveryPolicy.VIDEO_PUMP_IDLE_SLEEP_MS : 10L;
                     try {
                         Thread.sleep(idleSleepMs);
                     } catch (InterruptedException ie) {

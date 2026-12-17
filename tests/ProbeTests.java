@@ -1,3 +1,6 @@
+// Copyright (C) 2026 yuangr / CarBridge Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import dev.carbridge.probe.domain.Iap2Inspector;
 import dev.carbridge.probe.domain.ProbeSession;
 import dev.carbridge.probe.domain.ConnectionError;
@@ -54,6 +57,7 @@ import dev.carbridge.probe.domain.CarPlayAudioStreamer;
 import dev.carbridge.probe.domain.CarPlayHidDecoder;
 import dev.carbridge.probe.domain.CarPlayTouchMapper;
 import dev.carbridge.probe.domain.HeadlessScreenState;
+import dev.carbridge.probe.domain.MediaControlPolicy;
 import dev.carbridge.probe.domain.NtpTimingResponder;
 import dev.carbridge.probe.domain.OnboardingEvaluator;
 import dev.carbridge.probe.domain.AdbProtocol;
@@ -4710,6 +4714,7 @@ public final class ProbeTests {
         runRound168Tests();
         runRound169Tests();
         runRound170Tests();
+        runRound171Tests();
     }
 
     private static String bytesToHex(byte[] data) {
@@ -16850,6 +16855,81 @@ public final class ProbeTests {
         Iap2VehicleLocationHelper.FusedLocationFix fix9 = fuser.fuse(locSess.snapshot(), 11_100L);
         ok(fix0 != null && fix0.satellitesUsed == 0 && fix9 != null && fix9.satellitesUsed == 9,
             "R170: FusedLocationFix propagates satellitesUsed from $GPGGA accurately");
+    }
+
+    private static void runRound171Tests() {
+        // 1. Headless screen-off auto-brightness pause & BRIGHT wakelock policy (Samsung Android 17 fix)
+        ok(DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff("1")
+                && DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff(" 1\n")
+                && !DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff("0")
+                && !DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff(null)
+                && !DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff("")
+                && !DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff("null"),
+            "R171: Auto-brightness pause triggers strictly when screen_brightness_mode == 1");
+        ok(DaemonRecoveryPolicy.resolveDisplayWakeLockBright(true)
+                && !DaemonRecoveryPolicy.resolveDisplayWakeLockBright(false),
+            "R171: Physical screen-off upgrades wakelock to SCREEN_BRIGHT_WAKE_LOCK to avoid 30s dim brightness ramp");
+        ok(DaemonRecoveryPolicy.HEADLESS_BRIGHTNESS_SETTLE_DELAY_MS >= 50L
+                && DaemonRecoveryPolicy.HEADLESS_POWER_OFF_MANUAL_SETTLE_DELAY_MS >= 250L
+                && DaemonRecoveryPolicy.HEADLESS_POWER_OFF_FINAL_DELAY_MS >= 400L
+                && DaemonRecoveryPolicy.HEADLESS_POWER_OFF_PRE_ASSERT_DELAY_MS == 90L
+                && DaemonRecoveryPolicy.HEADLESS_POWER_OFF_FIRST_DELAY_MS == 250L
+                && DaemonRecoveryPolicy.HEADLESS_POWER_OFF_SECOND_DELAY_MS == 350L,
+            "R171: Headless screen-off settle delays added without breaking prior timing guarantees");
+
+        // 2. HeadlessScreenState zero-regression verification (power button, timeout guard, manual toggle)
+        HeadlessScreenState hs = new HeadlessScreenState();
+        ok(hs.onSystemScreenOff(true, 1000L, HeadlessScreenState.SLEEP_REASON_POWER_BUTTON)
+                == HeadlessScreenState.Action.ENTER_HEADLESS_OFF
+                && hs.isPhysicalScreenOff(),
+            "R171: Power button press enters headless screen-off cleanly");
+        ok(hs.onSystemScreenOff(true, 7000L, HeadlessScreenState.SLEEP_REASON_TIMEOUT)
+                == HeadlessScreenState.Action.REASSERT_HEADLESS_OFF
+                && hs.isPhysicalScreenOff(),
+            "R171: Lockscreen timeout while headless-off re-asserts off without waking phone");
+        ok(hs.onSystemScreenOff(true, 9000L, HeadlessScreenState.SLEEP_REASON_POWER_BUTTON)
+                == HeadlessScreenState.Action.RESTORE_PHYSICAL_ON
+                && !hs.isPhysicalScreenOff(),
+            "R171: Second power button press restores physical display ON");
+        ok(hs.onManualToggle(true, 11000L) == HeadlessScreenState.Action.ENTER_HEADLESS_OFF
+                && hs.isPhysicalScreenOff()
+                && hs.onManualToggle(true, 12000L) == HeadlessScreenState.Action.RESTORE_PHYSICAL_ON
+                && !hs.isPhysicalScreenOff(),
+            "R171: Manual screen-off button toggles off and back on cleanly");
+
+        // 3. Thermal reduction policies (static repaint, 24fps/2Mbps cluster, 20ms codec poll) + zero main-display regression
+        ok(DaemonRecoveryPolicy.STATIC_REPAINT_INTERVAL_MS == 1000L
+                && DaemonRecoveryPolicy.CLUSTER_FRAME_INTERVAL_NS == 41_600_000L
+                && DaemonRecoveryPolicy.VIDEO_DEQUEUE_POLL_TIMEOUT_US == 20_000L
+                && DaemonRecoveryPolicy.VIDEO_PUMP_IDLE_SLEEP_MS == 2L,
+            "R171: Thermal cadence constants match 1Hz static keepalive, 24fps cluster, and 20ms codec wait");
+        ok(VideoBitrateAdapter.CLUSTER_TARGET_BITRATE_BPS == 2_000_000
+                && VideoBitrateAdapter.CLUSTER_HEVC_TARGET_BITRATE_BPS == 1_500_000
+                && VideoBitrateAdapter.CLUSTER_FPS == 24
+                && VideoBitrateAdapter.HIGH_FPS_TARGET_BITRATE_BPS == 4_200_000
+                && VideoBitrateAdapter.HIGH_FPS_HEVC_TARGET_BITRATE_BPS == 3_200_000,
+            "R171: Cluster bitrate/fps optimized while preserving main-screen 60fps 4.2Mbps/3.2Mbps targets");
+        DaemonRecoveryPolicy.VirtualSurfaceSpec amapDpi = DaemonRecoveryPolicy.computeDensityMatchedSurface(
+            1880, 792, 224, 450);
+        ok(amapDpi.dpi == 450,
+            "R171: Host 450dpi CONFIG_DENSITY matching for Amap navigation continuity stays strictly intact");
+
+        // 4. Media notification listener filter prevents 1Hz navigation/IM notification IPC storms
+        ok(!MediaControlPolicy.shouldRefreshMediaSessionForNotification(
+                "com.autonavi.minimap", "navigation", "", false, false, false),
+            "R171: High-frequency Amap navigation notification does not spam MediaSessionManager");
+        ok(!MediaControlPolicy.shouldRefreshMediaSessionForNotification(
+                "com.tencent.mm", "msg", "", false, false, false),
+            "R171: IM/system notifications do not spam MediaSessionManager");
+        ok(MediaControlPolicy.shouldRefreshMediaSessionForNotification(
+                "com.apple.android.music", "transport", "android.app.Notification$MediaStyle", true, true, false),
+            "R171: MediaStyle / Media3 notifications immediately refresh media session");
+        ok(MediaControlPolicy.shouldRefreshMediaSessionForNotification(
+                "com.tencent.qqmusic", null, "", false, true, false),
+            "R171: Supported lyric player notifications immediately refresh media session");
+        ok(MediaControlPolicy.shouldRefreshMediaSessionForNotification(
+                "com.custom.player", null, "", false, false, true),
+            "R171: Notifications from the active media package immediately refresh media session");
     }
 
     private static byte[] buildLocInfoControl(String nmea) {

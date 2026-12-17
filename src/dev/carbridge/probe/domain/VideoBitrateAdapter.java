@@ -20,6 +20,10 @@ public final class VideoBitrateAdapter {
     public static final int HIGH_FPS_HEVC_TARGET_BITRATE_BPS = 3_200_000;
     public static final int LOW_FPS_HEVC_TARGET_BITRATE_BPS = 2_200_000;
     public static final int MIN_HEVC_BITRATE_BPS = 1_200_000;
+    public static final int CLUSTER_TARGET_BITRATE_BPS = 2_000_000;
+    public static final int CLUSTER_HEVC_TARGET_BITRATE_BPS = 1_500_000;
+    public static final int CLUSTER_MIN_BITRATE_BPS = 1_000_000;
+    public static final int CLUSTER_FPS = 24;
     public static final long MODERATE_STALL_WRITE_MS = 60L;
     public static final long SEVERE_STALL_WRITE_MS = 250L;
     public static final long CLEAN_WRITE_MS = 15L;

@@ -467,6 +467,16 @@ public final class CarPlaySessionService extends Service {
                     }
                     lastDisplayGuardMs = SystemClock.elapsedRealtime();
                     ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
+                    try {
+                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_FINAL_DELAY_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (!screenState.isPhysicalScreenOff()) {
+                        return;
+                    }
+                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
+                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
                 }
             } else {
                 independentPowerGroupMode = false;
@@ -474,6 +484,16 @@ public final class CarPlaySessionService extends Service {
                 ok = CarDisplayController.setPhysicalScreenOff(true);
                 try {
                     Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_PRE_ASSERT_DELAY_MS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (!screenState.isPhysicalScreenOff()) {
+                    return;
+                }
+                lastDisplayGuardMs = SystemClock.elapsedRealtime();
+                ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
+                try {
+                    Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_MANUAL_SETTLE_DELAY_MS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
@@ -564,20 +584,32 @@ public final class CarPlaySessionService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private int displayWakeLockLevel = 0;
+
     @SuppressWarnings("deprecation")
     private synchronized void syncDisplayWakeLock() {
         try {
             boolean needAwake = keepDisplayAwake || sPhysicalScreenOff;
             if (needAwake) {
-                if (displayWakeLock == null) {
+                int desiredLevel = DaemonRecoveryPolicy.resolveDisplayWakeLockBright(sPhysicalScreenOff)
+                    ? PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                    : PowerManager.SCREEN_DIM_WAKE_LOCK;
+                if (displayWakeLock == null || displayWakeLockLevel != desiredLevel) {
                     PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                     if (pm != null) {
-                        displayWakeLock = pm.newWakeLock(
-                            PowerManager.SCREEN_DIM_WAKE_LOCK, "CarBridge:CarDisplayAwake");
-                        displayWakeLock.setReferenceCounted(false);
+                        PowerManager.WakeLock prev = displayWakeLock;
+                        PowerManager.WakeLock next = pm.newWakeLock(desiredLevel, "CarBridge:CarDisplayAwake");
+                        next.setReferenceCounted(false);
+                        next.acquire();
+                        displayWakeLock = next;
+                        displayWakeLockLevel = desiredLevel;
+                        if (prev != null) {
+                            try {
+                                if (prev.isHeld()) prev.release();
+                            } catch (Throwable ignored) {}
+                        }
                     }
-                }
-                if (displayWakeLock != null && !displayWakeLock.isHeld()) {
+                } else if (!displayWakeLock.isHeld()) {
                     displayWakeLock.acquire();
                 }
             } else if (displayWakeLock != null) {
@@ -600,6 +632,7 @@ public final class CarPlaySessionService extends Service {
                 if (displayWakeLock.isHeld()) displayWakeLock.release();
             } catch (Throwable ignored) {}
             displayWakeLock = null;
+            displayWakeLockLevel = 0;
         }
         if (wifiLock != null) {
             try {

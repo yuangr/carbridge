@@ -133,6 +133,31 @@ public final class MediaControlPolicy {
         return -1;
     }
 
+    /**
+     * Returns {@code true} only when a posted or removed Android notification is relevant to
+     * media playback or lyrics, preventing high-frequency non-media notifications (such as 1 Hz
+     * navigation updates, IM messages, or system battery/status ticks) from triggering redundant
+     * {@code MediaSessionManager.getActiveSessions()} IPC polls on every tick.
+     */
+    public static boolean shouldRefreshMediaSessionForNotification(
+            String packageName,
+            String category,
+            String template,
+            boolean hasMediaSessionExtra,
+            boolean supportsNotificationLyrics,
+            boolean matchesActiveMediaPackage) {
+        if (hasMediaSessionExtra || supportsNotificationLyrics || matchesActiveMediaPackage) {
+            return true;
+        }
+        if (category != null && "transport".equalsIgnoreCase(category.trim())) {
+            return true;
+        }
+        if (template != null && template.contains("MediaStyle")) {
+            return true;
+        }
+        return false;
+    }
+
     private static boolean matchesCommandTitle(String normalizedTitle, Command command) {
         switch (command) {
             case PREVIOUS:

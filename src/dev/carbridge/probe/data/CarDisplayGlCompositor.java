@@ -55,7 +55,7 @@ import dev.carbridge.probe.ui.CarUiTokens;
 public final class CarDisplayGlCompositor {
 
     private static final int EGL_RECORDABLE_ANDROID = 0x3142;
-    private static final long STATIC_REPAINT_INTERVAL_MS = 350L;
+    private static final long STATIC_REPAINT_INTERVAL_MS = DaemonRecoveryPolicy.STATIC_REPAINT_INTERVAL_MS;
     private static final int MEDIA_TEX_W = 960;
     private static final int MEDIA_TEX_H = 765;
     private static final int HOME_TEX_W = 1440;
@@ -213,7 +213,7 @@ public final class CarDisplayGlCompositor {
     private String lastClusterOverlayFingerprint = "";
     private long lastClusterRenderNs = 0L;
     private long lastClusterSwapPtsNs = 0L;
-    private static final long CLUSTER_MIN_INTERVAL_NS = 33_000_000L;
+    private static final long CLUSTER_MIN_INTERVAL_NS = DaemonRecoveryPolicy.CLUSTER_FRAME_INTERVAL_NS;
 
     private int oesTexPrimary;
     private int programId;

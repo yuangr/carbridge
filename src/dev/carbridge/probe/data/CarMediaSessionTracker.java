@@ -116,6 +116,7 @@ public final class CarMediaSessionTracker {
     private static final int IAP2_ARTWORK_MAX_DIM_PX = 320;
     private static final int IAP2_ARTWORK_MAX_BYTES = 262_144;
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
+    private static volatile String lastActiveMediaPackage = "";
     private static final ConcurrentHashMap<String, String> APP_LABEL_CACHE = new ConcurrentHashMap<>();
     private static final Object IAP2_ART_CACHE_LOCK = new Object();
     private static String cachedIap2ArtTrackKey = "";
@@ -220,6 +221,10 @@ public final class CarMediaSessionTracker {
         if (l != null) LISTENERS.remove(l);
     }
 
+    public static String getLastActiveMediaPackage() {
+        return lastActiveMediaPackage;
+    }
+
     public static void notifyChanged() {
         for (Listener l : LISTENERS) {
             try {
@@ -254,6 +259,8 @@ public final class CarMediaSessionTracker {
                 PlaybackState ps = mc.getPlaybackState();
                 MediaMetadata meta = mc.getMetadata();
                 if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) {
+                    String p = mc.getPackageName();
+                    if (p != null && !p.isEmpty()) lastActiveMediaPackage = p;
                     return mc;
                 }
                 if (fallback == null && meta != null) {
@@ -263,7 +270,12 @@ public final class CarMediaSessionTracker {
                     }
                 }
             }
-            return fallback != null ? fallback : list.get(0);
+            MediaController chosen = fallback != null ? fallback : list.get(0);
+            if (chosen != null) {
+                String p = chosen.getPackageName();
+                if (p != null && !p.isEmpty()) lastActiveMediaPackage = p;
+            }
+            return chosen;
         } catch (SecurityException se) {
             return null;
         } catch (Throwable t) {

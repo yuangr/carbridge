@@ -64,6 +64,7 @@ import dev.carbridge.probe.domain.AudioPcmProcessor;
 import dev.carbridge.probe.domain.CarDisplayLayout;
 import dev.carbridge.probe.domain.CarPlayTelephonyProtocol;
 import dev.carbridge.probe.domain.AdbPairingParser;
+import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.HeadlessScreenState;
 import dev.carbridge.probe.domain.IpcSecurityPolicy;
 
@@ -110,6 +111,7 @@ public final class CarDisplayDaemon {
     private VirtualDisplay secondaryVirtualDisplay;
     private int secondaryDisplayId = Display.INVALID_DISPLAY;
     private String savedOriginalFontScale = null;
+    private String savedOriginalBrightnessMode = null;
     private volatile boolean physicalDisplayForcedOff = false;
     private final Object powerLock = new Object();
     private PowerManager.WakeLock headlessDisplayWakeLock;
@@ -544,6 +546,9 @@ public final class CarDisplayDaemon {
         if (physicalDisplayForcedOff) {
             setPhysicalDisplayPower(true);
         }
+        synchronized (powerLock) {
+            restoreOriginalBrightnessModeLocked();
+        }
         releaseSecondaryDisplayLocked();
         if (activeVirtualDisplay != null) {
             try { activeVirtualDisplay.setSurface(null); } catch (Throwable ignored) {}
@@ -595,18 +600,60 @@ public final class CarDisplayDaemon {
         }
     }
 
+    /**
+     * Temporarily pauses automatic adaptive brightness ({@code screen_brightness_mode 1 -> 0}) while
+     * Display 0 is hardware-blanked. On Samsung One UI / Android 17, any {@code setDisplayBrightness}
+     * update from the ambient light sensor immediately flips SurfaceFlinger Display 0 from
+     * {@code powerMode=OFF} back to {@code powerMode=ON}.
+     */
+    private boolean pauseAutoBrightnessLocked() {
+        if (savedOriginalBrightnessMode != null) {
+            return false;
+        }
+        String raw = readShellOutput(1200L, "/system/bin/settings", "get", "system", "screen_brightness_mode");
+        if (!DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff(raw)) {
+            return false;
+        }
+        if (runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_mode", "0")) {
+            savedOriginalBrightnessMode = "1";
+            return true;
+        }
+        return false;
+    }
+
+    private void restoreOriginalBrightnessModeLocked() {
+        String orig = savedOriginalBrightnessMode;
+        if (orig != null) {
+            savedOriginalBrightnessMode = null;
+            runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_mode", orig);
+        }
+    }
+
     /** Cuts or restores hardware power to Display 0 without sleeping PowerGroup 0. */
     private boolean setPhysicalDisplayPower(boolean on) {
-        boolean ok = runShellCmd(2000L, "/system/bin/cmd", "display", on ? "power-reset" : "power-off", "0");
-        if (!ok) {
-            ok = setPhysicalDisplayPowerViaReflection(on);
+        synchronized (powerLock) {
+            if (!on) {
+                boolean pausedAuto = pauseAutoBrightnessLocked();
+                if (pausedAuto) {
+                    try {
+                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_BRIGHTNESS_SETTLE_DELAY_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+            boolean ok = runShellCmd(2000L, "/system/bin/cmd", "display", on ? "power-reset" : "power-off", "0");
+            if (!ok) {
+                ok = setPhysicalDisplayPowerViaReflection(on);
+            }
+            if (on) {
+                physicalDisplayForcedOff = false;
+                restoreOriginalBrightnessModeLocked();
+            } else if (ok) {
+                physicalDisplayForcedOff = true;
+            }
+            return ok;
         }
-        if (on) {
-            physicalDisplayForcedOff = false;
-        } else if (ok) {
-            physicalDisplayForcedOff = true;
-        }
-        return ok;
     }
 
     private static boolean setPhysicalDisplayPowerViaReflection(boolean on) {
@@ -668,9 +715,11 @@ public final class CarDisplayDaemon {
 
     /**
      * Acquires or releases a UID 2000 ({@code com.android.shell}) display-scoped
-     * {@code SCREEN_DIM_WAKE_LOCK} bound to {@code activeDisplayId}. Unlike an unprivileged app
+     * {@code SCREEN_BRIGHT_WAKE_LOCK} bound to {@code activeDisplayId}. Unlike an unprivileged app
      * wakelock, a UID 2000 screen wakelock is honored by {@code PowerManagerService} even while
-     * Keyguard is active, preventing Samsung's 6-second lockscreen timeout with zero polling.
+     * Keyguard is active, preventing Samsung's 6-second lockscreen timeout with zero polling; using
+     * {@code SCREEN_BRIGHT_WAKE_LOCK} also prevents the 30-second BRIGHT->DIM brightness ramp from
+     * waking SurfaceFlinger Display 0 out of {@code powerMode=OFF} while OLED stays off (0 mW).
      */
     @SuppressWarnings("deprecation")
     private boolean setHeadlessWakeLock(boolean enable) {
@@ -698,10 +747,10 @@ public final class CarDisplayDaemon {
                     Method newWl3 = PowerManager.class.getMethod(
                         "newWakeLock", int.class, String.class, int.class);
                     wl = (PowerManager.WakeLock) newWl3.invoke(
-                        pm, PowerManager.SCREEN_DIM_WAKE_LOCK, "CarBridge:HeadlessDisplay", targetDid);
+                        pm, PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "CarBridge:HeadlessDisplay", targetDid);
                 } catch (Throwable ignored) {}
                 if (wl == null) {
-                    wl = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "CarBridge:HeadlessDisplay");
+                    wl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "CarBridge:HeadlessDisplay");
                 }
                 if (wl == null) return false;
                 wl.setReferenceCounted(false);

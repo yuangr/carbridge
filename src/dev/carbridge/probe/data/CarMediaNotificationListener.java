@@ -118,8 +118,27 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
         if (activeInstance == null) activeInstance = this;
         maybeExtractNotificationLyric(sbn);
         maybeExtractAmapTrafficLight(sbn);
-        CarMediaSessionTracker.notifyChanged();
+        if (isMediaOrLyricNotification(sbn)) {
+            CarMediaSessionTracker.notifyChanged();
+        }
         maybeSampleAmapNavigationNotification(sbn);
+    }
+
+    private static boolean isMediaOrLyricNotification(StatusBarNotification sbn) {
+        if (sbn == null) return false;
+        String pkg = sbn.getPackageName();
+        Notification n = sbn.getNotification();
+        String category = n != null ? n.category : null;
+        Bundle extras = n != null ? n.extras : null;
+        String template = extras != null ? extras.getString(Notification.EXTRA_TEMPLATE, "") : "";
+        boolean hasMediaSessionExtra = extras != null
+            && (extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
+                || extras.containsKey("androidx.media3.session"));
+        boolean supportsLyrics = MusicLyricsHelper.supportsNotificationLyrics(pkg);
+        String activePkg = CarMediaSessionTracker.getLastActiveMediaPackage();
+        boolean matchesActive = pkg != null && !pkg.isEmpty() && pkg.equals(activePkg);
+        return MediaControlPolicy.shouldRefreshMediaSessionForNotification(
+            pkg, category, template, hasMediaSessionExtra, supportsLyrics, matchesActive);
     }
 
     private static void maybeExtractNotificationLyric(StatusBarNotification sbn) {
@@ -172,7 +191,9 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
     @Override
     public void onNotificationRemoved(StatusBarNotification sbn) {
         if (activeInstance == null) activeInstance = this;
-        CarMediaSessionTracker.notifyChanged();
+        if (isMediaOrLyricNotification(sbn)) {
+            CarMediaSessionTracker.notifyChanged();
+        }
     }
 
     @SuppressWarnings("deprecation")

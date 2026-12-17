@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import dev.carbridge.probe.domain.CarPlayTouchMapper;
+import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.ProbeSession;
 
 /**
@@ -45,7 +46,7 @@ import dev.carbridge.probe.domain.ProbeSession;
 public final class GlFullScreenMirrorBridge {
 
     private static final int EGL_RECORDABLE_ANDROID = 0x3142;
-    private static final long STATIC_REPAINT_INTERVAL_MS = 350L;
+    private static final long STATIC_REPAINT_INTERVAL_MS = DaemonRecoveryPolicy.STATIC_REPAINT_INTERVAL_MS;
     private static final long MIN_FRAME_INTERVAL_NS = 33_333_333L;
 
     private static final String VERTEX_SHADER =

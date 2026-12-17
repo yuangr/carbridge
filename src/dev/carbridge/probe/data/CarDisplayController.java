@@ -1010,6 +1010,7 @@ public final class CarDisplayController {
                 boolean nonInteractive = pm != null && !pm.isInteractive();
                 if (nonInteractive || CarPlaySessionService.isPhysicalScreenOff()) {
                     asleepWake = nonInteractive;
+                    setHeadlessWakeLock(true);
                     setPhysicalScreenOff(true);
                     if (nonInteractive) {
                         wakeUpDevice();
@@ -1027,6 +1028,12 @@ public final class CarDisplayController {
                         setPhysicalScreenOff(true);
                         try {
                             Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_SECOND_DELAY_MS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                        setPhysicalScreenOff(true);
+                        try {
+                            Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_FINAL_DELAY_MS);
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                         }

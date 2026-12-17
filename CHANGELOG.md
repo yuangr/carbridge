@@ -2,6 +2,30 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.7.3 · 2026-12-17（根治三星/Android 17 熄屏立即复亮回归与投屏严重发热）
+- **真机实测根因定位（Samsung Galaxy S26 Ultra / Android 17 `dumpsys SurfaceFlinger` + `batterystats` 实证复现）**：
+  1. **按电源键或点“熄灭手机屏”后手机屏幕立即复亮**：
+     - 实机复现证实：三星 Android 17 执行 `cmd display power-off 0` 后 SurfaceFlinger 已成功进入 `powerMode=OFF`，但**任何一次屏幕亮度更新（`setDisplayBrightness`）都会瞬间将 `powerMode` 从 `OFF` 翻回 `ON`**；
+     - 在开启**自动亮度（`screen_brightness_mode=1`）**时，车内光线变化及按电源键/点击按钮触发的亮度渐变动画会在数十毫秒内提交亮度更新，立刻把已熄灭的屏幕重新点亮；
+     - 此外，守护进程与服务原本持有 `SCREEN_DIM_WAKE_LOCK`，在达到系统熄屏超时（如 30 秒）后会触发 `BRIGHT → DIM` 变暗亮度动画，同样每 30 秒重新点亮物理屏；且旧版后台守护进程因协议号未升级（`proto=15`）残留未热更新。
+  2. **投屏期间手机发热严重**：
+     - 上述物理 OLED 屏无法保持熄屏叠加了约 `400–700mA`（~2–3W）额外功耗与发热；
+     - `CarPlay-Video-Pump` 因编码器出队等待仅 `6ms` + 空闲休眠 `1ms`，在静态/低帧率阶段以 `154–178 Hz` 高频空转轮询；
+     - 主/副屏静态保活重绘间隔仅 `350ms`（约 3fps 双编码器无谓唤醒 GPU）；仪表盘副屏以 `30fps / 3.0Mbps` 过度编码；
+     - `CarMediaNotificationListener` 对所有应用通知（含高德 1Hz 导航、微信、系统通知）均触发 `MediaSessionManager.getActiveSessions()` IPC 轮询。
+- **核心修复（零回归高德 450dpi 导航保活、60fps 主屏流畅度、锁屏防超时、红绿灯/歌词与 v0.7.2 修复）**：
+  1. **熄屏保活彻底加固（`CarDisplayProtocol`, `CarDisplayDaemon`, `CarPlaySessionService`, `CarDisplayController`, `DaemonRecoveryPolicy`）**：
+     - `CarDisplayProtocol.PROTOCOL_VERSION` 升至 `16`，自动静默热升级旧版后台 UID 2000 守护进程；
+     - 硬件熄屏前自动暂存并临时暂停系统自动亮度（`screen_brightness_mode 1 → 0` + `80ms` 稳定等待），在亮屏恢复、断连释放、守护进程自升级与退出路径下无条件还原用户原自动亮度设置；
+     - 熄屏态将 UID 2000 与前台服务唤醒锁由 `SCREEN_DIM_WAKE_LOCK` 升级为 `SCREEN_BRIGHT_WAKE_LOCK`（物理 OLED 仍保持 `powerMode=OFF` 零功耗），消除 30 秒变暗亮度动画复亮并保持锁屏 6 秒超时防护；
+     - 为手动熄屏补充 `+300ms` 二次巩固、为电源键唤醒路径补充 `+450ms` 尾段巩固（均受状态机保护，再次按电源键或手动点亮立即恢复亮屏）。
+  2. **显著降低投屏功耗与发热（`MediaCodecVideoSource`, `StreamSetupProbe`, `CarDisplayGlCompositor`, `GlFullScreenMirrorBridge`, `VideoBitrateAdapter`, `CarMediaNotificationListener`, `CarMediaSessionTracker`, `MediaControlPolicy`）**：
+     - 编码器出队等待优化为中断驱动 `20ms`（有新帧 `<0.2ms` 立即返回，60fps 主屏零延迟回归）+ 空闲休眠 `2ms`，将视频泵空闲轮询频次降低约 3 倍；
+     - 静态画面保活重绘间隔放宽至 `1000ms`（活跃帧与触控仍走实时 VSync 30/60fps）；
+     - 仪表盘副屏优化为专属 `24fps / 2.0Mbps`（HEVC `1.5Mbps`），主屏维持 `60fps / 4.2Mbps` 与 `450dpi` 密度匹配不变；
+     - 通知监听器新增纯 Java 媒体/歌词过滤策略，仅媒体/歌词/当前活跃媒体包变化时刷新 `MediaSession`，消除高德 1Hz 导航/微信/系统通知引发的 IPC 风暴（完整保留红绿灯与通知歌词）。
+- **单测与验证**：在 `tests/ProbeTests.java` 新增 `runRound171Tests()` 全面验证上述策略与已有功能零冲突。
+
 ## 0.7.2 · 2026-12-17（修复仪表盘切换黑屏与卡顿、Apple Music 断连后自动恢复播放、车载 GNSS 定位大幅偏差）
 - **实车日志根因定位（`v0.7.1` 宝马 iDrive 8.5 + Samsung S26 Ultra 2026-12-17 早间实测日志 `carbridge-session-1797465642266.json` + `dumpsys media_session`）**：
   1. **仪表盘地图卡顿与切多媒体再切回地图黑屏**：

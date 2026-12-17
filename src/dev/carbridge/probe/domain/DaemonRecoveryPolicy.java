@@ -34,6 +34,20 @@ public final class DaemonRecoveryPolicy {
     public static final long HEADLESS_POWER_OFF_FIRST_DELAY_MS = 250L;
     /** Second delay to catch asynchronous OEM DisplayPowerController/LocalDisplayAdapter ON commits. */
     public static final long HEADLESS_POWER_OFF_SECOND_DELAY_MS = 350L;
+    /** Final safety settle delay after wakeUpDevice() for slow OEM wake brightness ramps (e.g. Samsung One UI). */
+    public static final long HEADLESS_POWER_OFF_FINAL_DELAY_MS = 450L;
+    /** Second settle delay after manual screen-off to override any in-flight brightness ramp on Display 0. */
+    public static final long HEADLESS_POWER_OFF_MANUAL_SETTLE_DELAY_MS = 300L;
+    /** Short settle delay after pausing auto-brightness before asserting HWC Display 0 power-off. */
+    public static final long HEADLESS_BRIGHTNESS_SETTLE_DELAY_MS = 80L;
+    /** Static keepalive GL repaint interval (1 Hz) to avoid needless dual-encoder GPU wakeups when idle. */
+    public static final long STATIC_REPAINT_INTERVAL_MS = 1000L;
+    /** Cluster map GL compositor cadence (~24 fps) balancing smooth guidance with lower GPU/encoder heat. */
+    public static final long CLUSTER_FRAME_INTERVAL_NS = 41_600_000L;
+    /** Interrupt-driven MediaCodec dequeueOutputBuffer wait (20ms): zero latency on active frames, 3x fewer idle wakeups. */
+    public static final long VIDEO_DEQUEUE_POLL_TIMEOUT_US = 20_000L;
+    /** Brief sleep after an empty MediaCodec video pump poll to keep CPU cores out of busy-spin. */
+    public static final long VIDEO_PUMP_IDLE_SLEEP_MS = 2L;
     /** Minimum debounce spacing for the car-screen media card screen-power toggle button. */
     public static final long MEDIA_SCREEN_POWER_DEBOUNCE_MS = 650L;
     /** Minimum cooldown between DisplayListener automatic re-blanking interventions while headless off. */
@@ -410,6 +424,28 @@ public final class DaemonRecoveryPolicy {
             return false;
         }
         return (nowMs - lastManualDisconnectMs) < MANUAL_DISCONNECT_COOLDOWN_MS;
+    }
+
+    /**
+     * Returns true when the headless screen-off wakelock should use {@code SCREEN_BRIGHT_WAKE_LOCK}
+     * rather than {@code SCREEN_DIM_WAKE_LOCK}. On Samsung One UI / Android 17, {@code SCREEN_DIM_WAKE_LOCK}
+     * transitions from BRIGHT to DIM after {@code screen_off_timeout} (e.g. 30s), committing a
+     * {@code setDisplayBrightness} update that flips SurfaceFlinger Display 0 from {@code powerMode=OFF}
+     * back to {@code powerMode=ON}. Keeping the logical wakelock BRIGHT prevents the dim animation
+     * completely while HWC Display 0 hardware remains powered OFF (0 mW).
+     */
+    public static boolean resolveDisplayWakeLockBright(boolean physicalScreenOff) {
+        return physicalScreenOff;
+    }
+
+    /**
+     * Returns true when {@code settings get system screen_brightness_mode} indicates automatic
+     * adaptive brightness ({@code "1"}) is active and must be temporarily paused while Display 0 is
+     * hardware-blanked, preventing ambient-light brightness updates from waking the panel back ON.
+     */
+    public static boolean shouldPauseAutoBrightnessForScreenOff(String rawBrightnessMode) {
+        if (rawBrightnessMode == null) return false;
+        return "1".equals(rawBrightnessMode.trim());
     }
 
     /** Remaining auto-connect cooldown in whole rounded-up seconds, or {@code 0} when expired. */
