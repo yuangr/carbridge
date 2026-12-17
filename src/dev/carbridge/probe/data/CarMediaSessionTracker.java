@@ -505,15 +505,35 @@ public final class CarMediaSessionTracker {
                                     || ps.getState() == PlaybackState.STATE_BUFFERING)) {
                                 String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
                                 String tag = safeControllerTag(mc);
-                                boolean paused = false;
+                                // Always issue idempotent non-toggling pause paths first so strict
+                                // AndroidX Media3 sessions (e.g. Apple Music) stop permanently and
+                                // can never be accidentally toggled back to PLAYING.
+                                boolean sysKeySent = false;
                                 if (MediaControlPolicy.prefersNotificationOrSystemKey(pkg, tag)) {
-                                    paused = CarMediaNotificationListener.dispatchMediaNotificationAction(
-                                        pkg, MediaControlPolicy.Command.PAUSE);
-                                    if (!paused) {
-                                        paused = CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+                                    sysKeySent = CarDisplayController.dispatchSystemMediaKey(
+                                        KeyEvent.KEYCODE_MEDIA_PAUSE);
+                                    try {
+                                        mc.getTransportControls().pause();
+                                    } catch (Throwable ignored) {}
+                                    if (!sysKeySent) {
+                                        dispatchMediaButtonToController(mc, KeyEvent.KEYCODE_MEDIA_PAUSE);
+                                        CarMediaNotificationListener.dispatchMediaNotificationAction(
+                                            pkg, MediaControlPolicy.Command.PAUSE);
+                                    } else {
+                                        // Verify state briefly before touching notification PendingIntent
+                                        // (Media3 notification PendingIntents can behave as toggle if stale).
+                                        try { Thread.sleep(60L); } catch (InterruptedException ie) {
+                                            Thread.currentThread().interrupt();
+                                        }
+                                        PlaybackState afterPs = null;
+                                        try { afterPs = mc.getPlaybackState(); } catch (Throwable ignored) {}
+                                        if (afterPs != null && (afterPs.getState() == PlaybackState.STATE_PLAYING
+                                                || afterPs.getState() == PlaybackState.STATE_BUFFERING)) {
+                                            CarMediaNotificationListener.dispatchMediaNotificationAction(
+                                                pkg, MediaControlPolicy.Command.PAUSE);
+                                        }
                                     }
-                                }
-                                if (!paused) {
+                                } else {
                                     mc.getTransportControls().pause();
                                 }
                                 pausedCount++;

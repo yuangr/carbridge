@@ -7,6 +7,8 @@ import android.content.Context;
 import android.location.Location;
 import android.location.LocationManager;
 import android.location.provider.ProviderProperties;
+import android.os.Build;
+import android.os.Bundle;
 import android.os.SystemClock;
 
 import java.util.Locale;
@@ -31,12 +33,24 @@ public final class VehicleGnssMockInjector {
     private final Context appContext;
     private final Iap2VehicleLocationHelper.VehicleLocationFuser fuser =
         new Iap2VehicleLocationHelper.VehicleLocationFuser();
+    private final Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator datumCalibrator =
+        new Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator();
 
     private boolean providerRegistered = false;
     private boolean grantAttempted = false;
     private boolean permissionDeniedLogged = false;
+    private boolean driftRejectLogged = false;
+    private long lastInjectedFixReceivedAtMs = 0L;
     private long injectedCount = 0L;
     private long lastStatusLogMs = 0L;
+
+    // Native phone WGS-84 reference snapshot captured BEFORE registering mock GPS_PROVIDER.
+    private boolean hasNativeRef = false;
+    private double nativeRefLat = 0.0;
+    private double nativeRefLon = 0.0;
+    private float nativeRefAccM = 999f;
+    private long nativeRefTimeMs = 0L;
+    private String nativeRefProvider = "none";
 
     public VehicleGnssMockInjector(Context context) {
         this.appContext = context != null ? context.getApplicationContext() : null;
@@ -54,6 +68,11 @@ public final class VehicleGnssMockInjector {
             }
             return;
         }
+        if (snap == null || !snap.hasFix || snap.fixReceivedAtMs <= lastInjectedFixReceivedAtMs) {
+            // Skip $PASCD-only updates so we never re-inject stale $GPGGA coordinates with a newer
+            // timestamp (which caused backward sawtooth jumps at driving speed).
+            return;
+        }
         long nowMs = System.currentTimeMillis();
         Iap2VehicleLocationHelper.FusedLocationFix fix = fuser.fuse(snap, nowMs);
         if (fix == null) {
@@ -63,6 +82,30 @@ public final class VehicleGnssMockInjector {
         if (lm == null) {
             return;
         }
+
+        if (datumCalibrator.getMode() == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING) {
+            refreshNativeReference(lm, nowMs);
+        }
+        long refAgeMs = hasNativeRef ? Math.max(0L, nowMs - nativeRefTimeMs) : Long.MAX_VALUE;
+        Iap2VehicleLocationHelper.DatumCalibrationDecision cal = datumCalibrator.evaluate(
+            fix.latitudeDeg, fix.longitudeDeg,
+            hasNativeRef, nativeRefLat, nativeRefLon, nativeRefAccM, refAgeMs);
+        if (cal.justLocked && log != null) {
+            log.event("VEHICLE_GNSS_DATUM_CALIBRATED", String.format(Locale.ROOT,
+                "mode=%s ref=%s refAcc=%.0fm refAgeMs=%d rawDeltaM=%.0f convDeltaM=%.0f",
+                cal.mode.name(), nativeRefProvider, nativeRefAccM, refAgeMs,
+                cal.rawDeltaM, cal.convertedDeltaM));
+        }
+        if (cal.rejected) {
+            if (!driftRejectLogged && log != null) {
+                driftRejectLogged = true;
+                log.event("VEHICLE_GNSS_OFFSET_REJECTED", String.format(Locale.ROOT,
+                    "ref=%s refAcc=%.0fm rawDeltaM=%.0f convDeltaM=%.0f action=keep_phone_gnss",
+                    nativeRefProvider, nativeRefAccM, cal.rawDeltaM, cal.convertedDeltaM));
+            }
+            return;
+        }
+
         if (!providerRegistered) {
             if (!ensureTestProvider(lm, log)) {
                 return;
@@ -70,28 +113,46 @@ public final class VehicleGnssMockInjector {
         }
         try {
             Location loc = new Location(LocationManager.GPS_PROVIDER);
-            loc.setLatitude(fix.latitudeDeg);
-            loc.setLongitude(fix.longitudeDeg);
+            loc.setLatitude(cal.outputLatDeg);
+            loc.setLongitude(cal.outputLonDeg);
             loc.setAccuracy(fix.accuracyM);
             loc.setTime(nowMs);
             loc.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
             if (fix.hasAltitude) {
                 loc.setAltitude(fix.altitudeM);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    loc.setVerticalAccuracyMeters(10.0f);
+                }
             }
             if (fix.hasSpeed) {
                 loc.setSpeed(fix.speedMps);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    loc.setSpeedAccuracyMetersPerSecond(fix.speedFromWheel ? 0.5f : 2.0f);
+                }
             }
             if (fix.hasBearing) {
                 loc.setBearing(fix.bearingDeg);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    loc.setBearingAccuracyDegrees(15.0f);
+                }
             }
+            // BMW MGU omits satellite count in $GPGGA (sats=0); populate a realistic satellite
+            // count extra so navigation apps (e.g. Amap) do not discard GPS_PROVIDER as 0-sat.
+            int effSats = fix.satellitesUsed > 0 ? fix.satellitesUsed : (fix.fixQuality == 6 ? 4 : 8);
+            Bundle extras = new Bundle();
+            extras.putInt("satellites", effSats);
+            loc.setExtras(extras);
+
             lm.setTestProviderLocation(LocationManager.GPS_PROVIDER, loc);
+            lastInjectedFixReceivedAtMs = snap.fixReceivedAtMs;
             injectedCount++;
             if (injectedCount == 1L || (nowMs - lastStatusLogMs) >= 30_000L) {
                 lastStatusLogMs = nowMs;
                 if (log != null) {
                     log.event("VEHICLE_GNSS_INJECT_STATE", String.format(Locale.ROOT,
-                        "state=active count=%d q=%d acc=%.1fm wheel_spd=%s speed_kmh=%s gear=%c",
-                        injectedCount, fix.fixQuality, fix.accuracyM, fix.speedFromWheel,
+                        "state=active count=%d q=%d acc=%.1fm sats=%d datum=%s wheel_spd=%s speed_kmh=%s gear=%c",
+                        injectedCount, fix.fixQuality, fix.accuracyM, effSats,
+                        cal.mode.name(), fix.speedFromWheel,
                         fix.hasSpeed ? String.format(Locale.ROOT, "%.1f", fix.speedMps * 3.6f) : "na",
                         fix.gear));
                 }
@@ -108,6 +169,57 @@ public final class VehicleGnssMockInjector {
                 log.event("VEHICLE_GNSS_INJECT_STATE", "state=err err=" + t.getClass().getSimpleName());
             }
         }
+    }
+
+    private void refreshNativeReference(LocationManager lm, long nowMs) {
+        // Before GPS_PROVIDER is overridden, prefer real GPS_PROVIDER first, then FUSED/NETWORK.
+        // Once GPS_PROVIDER is mocked, only consult unmocked NETWORK_PROVIDER so we never compare
+        // against our own injected mock fix.
+        String[] providers = providerRegistered
+            ? new String[] { LocationManager.NETWORK_PROVIDER }
+            : new String[] {
+                LocationManager.GPS_PROVIDER,
+                LocationManager.FUSED_PROVIDER,
+                LocationManager.NETWORK_PROVIDER
+            };
+        for (String provider : providers) {
+            try {
+                Location last = lm.getLastKnownLocation(provider);
+                if (last == null || isMockLocation(last)) {
+                    continue;
+                }
+                long t = last.getTime();
+                long ageMs = nowMs - t;
+                if (t <= 0L || ageMs < 0L || ageMs > 180_000L) {
+                    continue;
+                }
+                float acc = last.hasAccuracy() ? last.getAccuracy() : 100f;
+                if (acc <= 0f || acc > 120f) {
+                    continue;
+                }
+                if (!hasNativeRef || acc < nativeRefAccM || t > nativeRefTimeMs) {
+                    hasNativeRef = true;
+                    nativeRefLat = last.getLatitude();
+                    nativeRefLon = last.getLongitude();
+                    nativeRefAccM = acc;
+                    nativeRefTimeMs = t;
+                    nativeRefProvider = provider;
+                }
+                if (LocationManager.GPS_PROVIDER.equals(provider) && acc <= 40f && ageMs <= 60_000L) {
+                    break;
+                }
+            } catch (SecurityException | IllegalArgumentException ignored) {
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean isMockLocation(Location loc) {
+        if (loc == null) return false;
+        if (Build.VERSION.SDK_INT >= 31) {
+            return loc.isMock();
+        }
+        return loc.isFromMockProvider();
     }
 
     private boolean ensureTestProvider(LocationManager lm, ProbeSession.Log log) {
@@ -151,6 +263,7 @@ public final class VehicleGnssMockInjector {
 
     public synchronized void stop(ProbeSession.Log log) {
         fuser.reset();
+        datumCalibrator.reset();
         if (providerRegistered && appContext != null) {
             try {
                 LocationManager lm = (LocationManager) appContext.getSystemService(Context.LOCATION_SERVICE);
@@ -166,7 +279,15 @@ public final class VehicleGnssMockInjector {
         providerRegistered = false;
         grantAttempted = false;
         permissionDeniedLogged = false;
+        driftRejectLogged = false;
+        lastInjectedFixReceivedAtMs = 0L;
         injectedCount = 0L;
         lastStatusLogMs = 0L;
+        hasNativeRef = false;
+        nativeRefLat = 0.0;
+        nativeRefLon = 0.0;
+        nativeRefAccM = 999f;
+        nativeRefTimeMs = 0L;
+        nativeRefProvider = "none";
     }
 }

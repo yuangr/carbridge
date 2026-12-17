@@ -213,7 +213,7 @@ public final class CarDisplayGlCompositor {
     private String lastClusterOverlayFingerprint = "";
     private long lastClusterRenderNs = 0L;
     private long lastClusterSwapPtsNs = 0L;
-    private static final long CLUSTER_MIN_INTERVAL_NS = 66_000_000L;
+    private static final long CLUSTER_MIN_INTERVAL_NS = 33_000_000L;
 
     private int oesTexPrimary;
     private int programId;
@@ -510,6 +510,16 @@ public final class CarDisplayGlCompositor {
                 renderClusterFrameLocked(System.nanoTime(), true);
                 ensureEglCurrentLocked();
             }
+        });
+    }
+
+    /** Forces an immediate cluster GL redraw (e.g. when BMW sends {@code forceKeyFrame} or {@code showUI}). */
+    public void requestClusterRedraw() {
+        if (released || glHandler == null) return;
+        glHandler.post(() -> {
+            if (released || clusterEglSurface == EGL14.EGL_NO_SURFACE) return;
+            renderClusterFrameLocked(System.nanoTime(), true);
+            ensureEglCurrentLocked();
         });
     }
 

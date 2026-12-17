@@ -722,9 +722,20 @@ final class AirplayPlistBuilders {
 
     /** Builds a stream-scoped TEARDOWN binary plist for secondary {@code altScreen (type=111)}. */
     public static byte[] buildAltScreenTeardownBinaryPlist(long streamConnectionId) {
+        return buildAltScreenTeardownBinaryPlist(null, streamConnectionId);
+    }
+
+    /**
+     * Builds a stream-scoped TEARDOWN binary plist for secondary {@code altScreen (type=111)}
+     * including the display {@code uuid} expected by BMW MGU22 / iDrive 8.5.
+     */
+    public static byte[] buildAltScreenTeardownBinaryPlist(String altDisplayUuid, long streamConnectionId) {
         Map<String, Object> root = new LinkedHashMap<>();
         Map<String, Object> stream = new LinkedHashMap<>();
         stream.put("type", 111);
+        if (altDisplayUuid != null && !altDisplayUuid.trim().isEmpty()) {
+            stream.put("uuid", altDisplayUuid.trim());
+        }
         if (streamConnectionId > 0L) {
             stream.put("streamConnectionID", streamConnectionId);
         }

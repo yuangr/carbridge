@@ -240,6 +240,8 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenReopenRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenTeardownPending =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicInteger activeAltVideoPort =
         new java.util.concurrent.atomic.AtomicInteger(0);
     final java.util.concurrent.atomic.AtomicReference<java.net.Socket> activeAltVideoTcp =

@@ -322,6 +322,14 @@ public final class CarDisplayController {
         }
     }
 
+    /** Triggers an immediate cluster GL redraw so sync-frame requests emit a real IDR immediately. */
+    public static void requestClusterRedraw() {
+        CarDisplayGlCompositor comp = activeCompositor;
+        if (comp != null) {
+            comp.requestClusterRedraw();
+        }
+    }
+
     /** Launches Amap navigation/POI search onto the CarPlay virtual display without logging the query text. */
     public static boolean launchAmapVoiceNavigation(String query, ProbeSession.Log log) {
         Context ctx = appContext;
@@ -1801,7 +1809,7 @@ public final class CarDisplayController {
     }
 
     /**
-     * Pauses active phone media sessions once per disconnect (1200ms debounce) before
+     * Pauses active phone media sessions once per disconnect (3000ms debounce) before
      * {@code REMOTE_SUBMIX} capture stops and phone speaker volume is restored.
      */
     public static void pauseActiveMediaForDisconnect(ProbeSession.Log log) {
@@ -1809,7 +1817,7 @@ public final class CarDisplayController {
         if (ctx == null) return;
         long now = SystemClock.elapsedRealtime();
         synchronized (AUDIO_VOL_LOCK) {
-            if (lastDisconnectPauseMs > 0L && (now - lastDisconnectPauseMs) < 1200L) {
+            if (lastDisconnectPauseMs > 0L && (now - lastDisconnectPauseMs) < 3000L) {
                 return;
             }
             lastDisconnectPauseMs = now;
@@ -1821,7 +1829,7 @@ public final class CarDisplayController {
                 effLog.event("MEDIA_PAUSED_ON_DISCONNECT", paused);
             }
             try {
-                Thread.sleep(80L);
+                Thread.sleep(100L);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
@@ -1990,15 +1998,21 @@ public final class CarDisplayController {
 
     private static void silenceNonSessionAudioOnDisconnect(Context ctx) {
         if (ctx == null) return;
+        final int disconnectGen = SESSION_GENERATION.get();
         try {
             final AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
+            // CRITICAL: Use permanent AUDIOFOCUS_GAIN (delivers AUDIOFOCUS_LOSS) rather than
+            // AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE (delivers AUDIOFOCUS_LOSS_TRANSIENT), because
+            // AndroidX Media3 apps like Apple Music automatically RESUME playback as soon as a
+            // transient focus request is abandoned!
             final AudioFocusRequest req = new AudioFocusRequest.Builder(
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build())
+                .setOnAudioFocusChangeListener(change -> {})
                 .build();
             int res = am.requestAudioFocus(req);
             if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -2006,8 +2020,23 @@ public final class CarDisplayController {
                     try {
                         am.abandonAudioFocusRequest(req);
                     } catch (Throwable ignored) {}
-                }, 900L);
+                }, 1500L);
             }
+            // Post-disconnect verification guard: if any player (e.g. Apple Music) is still active
+            // 450ms after disconnect and no replacement CarPlay session started, fire an idempotent
+            // system KEYCODE_MEDIA_PAUSE (never toggles paused playback back on).
+            MAIN.postDelayed(() -> {
+                if (sessionMounted || SESSION_GENERATION.get() != disconnectGen) {
+                    return;
+                }
+                try {
+                    if (am.isMusicActive()) {
+                        if (!dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)) {
+                            dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, 450L);
         } catch (Throwable ignored) {}
     }
 

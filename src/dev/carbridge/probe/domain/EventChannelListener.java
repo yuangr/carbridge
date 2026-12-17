@@ -366,24 +366,34 @@ public final class EventChannelListener {
                 st.altShowUiOptions = ClusterMapLayout.parseShowUiOptions(urlStr);
             }
             st.altScreenShowUiReceived.set(true);
-            st.altScreenStopRequested.set(false);
             st.altScreenKeyFrameRequested.set(true);
             VideoFrameSource altSrc = st.altVideoSource;
             if (altSrc != null) {
                 try { altSrc.requestKeyFrame(); } catch (Throwable ignored) {}
             }
-            if (!st.altScreenActive.get()) {
+            if (!st.altScreenActive.get() || st.altScreenTeardownPending.get()) {
                 st.altScreenReopenRequested.set(true);
+            } else {
+                st.altScreenStopRequested.set(false);
             }
             StreamSetupProbe.notifyClusterShowUi(st);
             log.event("RTSP_ALT_SCREEN_SHOW_UI",
                 "收到车机 showUI：仪表盘副屏地图窗口已就绪 showCompass="
                     + st.altShowUiOptions.showCompass + " showEta=" + st.altShowUiOptions.showEta
-                    + " active=" + st.altScreenActive.get());
+                    + " active=" + st.altScreenActive.get()
+                    + " teardownPending=" + st.altScreenTeardownPending.get());
         } else if ("stopUI".equals(typeObj)) {
+            boolean hadAltStream = st.altScreenActive.get()
+                || st.activeAltVideoTcp.get() != null
+                || st.altScreenSetupAttempted.get();
             st.altScreenStopRequested.set(true);
+            st.altScreenReopenRequested.set(false);
             st.altScreenActive.set(false);
-            log.event("RTSP_ALT_SCREEN_STOP_UI", "收到车机 stopUI：停止仪表盘副屏地图推流");
+            if (hadAltStream) {
+                st.altScreenTeardownPending.set(true);
+            }
+            log.event("RTSP_ALT_SCREEN_STOP_UI",
+                "收到车机 stopUI：停止仪表盘副屏地图推流 (teardownScheduled=" + hadAltStream + ")");
         } else if ("requestSiri".equals(typeObj)) {
             int siriAction = -1;
             Object paramsObj = eventDict.get("params");

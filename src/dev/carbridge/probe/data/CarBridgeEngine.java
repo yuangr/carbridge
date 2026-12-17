@@ -1775,7 +1775,8 @@ public final class CarBridgeEngine {
         if (ticker != null) { ticker.cancel(false); ticker = null; }
         if (deadline != null) { deadline.cancel(false); deadline = null; }
         if (!"CARPLAY_WIFI_CONFIG_RECEIVED".equals(result)) {
-            CarDisplayController.detachAndRelease(null);
+            ProbeSession.Log syncDisconnectLog = reports::event;
+            CarDisplayController.detachAndRelease(syncDisconnectLog);
             CarPlayAccessibilityService.setForceLandscape(false, null);
             ScreenCaptureService.stopCapture(appContext);
             CarPlaySessionService.stop(appContext);

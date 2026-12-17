@@ -4709,6 +4709,7 @@ public final class ProbeTests {
         runRound167Tests();
         runRound168Tests();
         runRound169Tests();
+        runRound170Tests();
     }
 
     private static String bytesToHex(byte[] data) {
@@ -16727,13 +16728,15 @@ public final class ProbeTests {
                 && logs.stream().noneMatch(l -> l.startsWith("RTSP_FORCE_KEYFRAME_RECEIVED|")),
             "R169: forceKeyFrame(altDisplayUuid) routes to altScreen and does not misroute to main screen");
 
-        // 2. stopUI followed by late showUI re-arms both IDR keyframe and altScreen reopen
+        // 2. stopUI schedules TEARDOWN; rapid showUI keeps teardownPending + arms reopen & IDR
         Map<String, Object> stopEvt = new LinkedHashMap<>();
         stopEvt.put("type", "stopUI");
         stopEvt.put("params", Collections.singletonMap("uuid", "dd44b566-fa53-4893-b573-b6344b262958"));
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEvt, "127.0.0.1", st, log);
-        ok(st.altScreenStopRequested.get() && !st.altScreenActive.get(),
-            "R169: stopUI marks altScreen stopped");
+        ok(st.altScreenStopRequested.get()
+                && !st.altScreenActive.get()
+                && st.altScreenTeardownPending.get(),
+            "R169: stopUI marks altScreen stopped and schedules stream-scoped TEARDOWN");
 
         st.altScreenKeyFrameRequested.set(false);
         Map<String, Object> showEvt = new LinkedHashMap<>();
@@ -16743,10 +16746,10 @@ public final class ProbeTests {
         showParams.put("url", "maps:/car/instrumentcluster/map?showCompass=1&showEta=1");
         showEvt.put("params", showParams);
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEvt, "127.0.0.1", st, log);
-        ok(!st.altScreenStopRequested.get()
+        ok(st.altScreenTeardownPending.get()
                 && st.altScreenKeyFrameRequested.get()
                 && st.altScreenReopenRequested.get(),
-            "R169: showUI after stopUI clears stop flag, requests IDR keyframe, and schedules altScreen reopen");
+            "R169: rapid showUI after stopUI keeps teardownPending while requesting IDR and altScreen reopen");
 
         // 3. Main-screen forceKeyFrame (different UUID) still routes to main screen
         logs.clear();
@@ -16756,6 +16759,97 @@ public final class ProbeTests {
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", mainFk, "127.0.0.1", st, log);
         ok(logs.stream().anyMatch(l -> l.startsWith("RTSP_FORCE_KEYFRAME_RECEIVED|")),
             "R169: Main-screen forceKeyFrame continues routing to main video stream");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void runRound170Tests() {
+        // 1. Alt-screen TEARDOWN binary plist includes type=111 and display uuid (optional streamConnectionID)
+        String altUuid = "dd44b566-fa53-4893-b573-b6344b262958";
+        byte[] tdPlist = RtspMessage.buildAltScreenTeardownBinaryPlist(altUuid, 0L);
+        Object parsedTd = BinaryPlistReader.parse(tdPlist);
+        ok(parsedTd instanceof Map, "R170: altScreen TEARDOWN bplist parses as dict");
+        List<Object> streams = (List<Object>) ((Map<String, Object>) parsedTd).get("streams");
+        ok(streams != null && streams.size() == 1 && streams.get(0) instanceof Map,
+            "R170: altScreen TEARDOWN bplist contains single stream dict");
+        Map<String, Object> s0 = (Map<String, Object>) streams.get(0);
+        ok(((Number) s0.get("type")).intValue() == 111
+                && altUuid.equals(s0.get("uuid"))
+                && !s0.containsKey("streamConnectionID"),
+            "R170: altScreen TEARDOWN encodes type=111 + uuid and omits streamConnectionID when 0");
+
+        byte[] tdPlistWithId = RtspMessage.buildAltScreenTeardownBinaryPlist(altUuid, 204L);
+        Map<String, Object> s0WithId = (Map<String, Object>) ((List<Object>) ((Map<String, Object>)
+            BinaryPlistReader.parse(tdPlistWithId)).get("streams")).get(0);
+        ok(((Number) s0WithId.get("streamConnectionID")).longValue() == 204L
+                && altUuid.equals(s0WithId.get("uuid")),
+            "R170: altScreen TEARDOWN includes streamConnectionID when > 0");
+
+        // 2. WGS-84 <-> GCJ-02 conversion accuracy inside Mainland China and pass-through outside
+        double njLat = 32.190817;
+        double njLon = 118.670588;
+        ok(Iap2VehicleLocationHelper.isInChinaMainland(njLat, njLon)
+                && !Iap2VehicleLocationHelper.isInChinaMainland(37.7749, -122.4194),
+            "R170: Mainland China bounding box classifies Nanjing inside and SF outside");
+        double[] njGcj = Iap2VehicleLocationHelper.wgs84ToGcj02(njLat, njLon);
+        double[] njBack = Iap2VehicleLocationHelper.gcj02ToWgs84(njGcj[0], njGcj[1]);
+        ok(Math.abs(njGcj[0] - njLat) > 0.001 || Math.abs(njGcj[1] - njLon) > 0.001,
+            "R170: WGS-84 -> GCJ-02 produces expected Mainland China offset");
+        ok(Math.abs(njBack[0] - njLat) < 0.00001 && Math.abs(njBack[1] - njLon) < 0.00001,
+            "R170: GCJ-02 -> WGS-84 iterative inverse recovers Nanjing coordinates within <1m");
+        double[] sfConv = Iap2VehicleLocationHelper.gcj02ToWgs84(37.7749, -122.4194);
+        ok(sfConv[0] == 37.7749 && sfConv[1] == -122.4194,
+            "R170: Outside Mainland China coordinates pass through unchanged");
+
+        // 3. VehicleGnssDatumCalibrator: GCJ-02 car head unit auto-locks GCJ02_TO_WGS84
+        Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator gcjCal =
+            new Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator();
+        Iap2VehicleLocationHelper.DatumCalibrationDecision dGcj = gcjCal.evaluate(
+            njGcj[0], njGcj[1], true, njLat, njLon, 12.0f, 3_000L);
+        ok(dGcj.mode == Iap2VehicleLocationHelper.GnssDatumMode.GCJ02_TO_WGS84
+                && dGcj.justLocked
+                && !dGcj.rejected
+                && dGcj.rawDeltaM > 300.0
+                && dGcj.convertedDeltaM < 5.0
+                && Math.abs(dGcj.outputLatDeg - njLat) < 0.00001
+                && Math.abs(dGcj.outputLonDeg - njLon) < 0.00001,
+            "R170: Calibrator detects China-spec GCJ-02 car GNSS and converts back to WGS-84");
+        String dStr = dGcj.toString();
+        ok(!dStr.contains("32.19") && !dStr.contains("118.67"),
+            "R170: DatumCalibrationDecision.toString() never leaks raw coordinates");
+
+        // 4. VehicleGnssDatumCalibrator: WGS-84 car head unit auto-locks WGS84 untouched
+        Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator wgsCal =
+            new Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator();
+        Iap2VehicleLocationHelper.DatumCalibrationDecision dWgs = wgsCal.evaluate(
+            njLat + 0.00003, njLon + 0.00002, true, njLat, njLon, 12.0f, 3_000L);
+        ok(dWgs.mode == Iap2VehicleLocationHelper.GnssDatumMode.WGS84
+                && dWgs.justLocked
+                && !dWgs.rejected
+                && Math.abs(dWgs.outputLatDeg - (njLat + 0.00003)) < 1e-9,
+            "R170: Calibrator detects WGS-84 car GNSS and keeps coordinates untouched");
+
+        // 5. VehicleGnssDatumCalibrator: gross car GNSS drift (>=250m in both datums) is rejected
+        Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator driftCal =
+            new Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator();
+        Iap2VehicleLocationHelper.DatumCalibrationDecision dDrift = driftCal.evaluate(
+            njLat + 0.015, njLon + 0.015, true, njLat, njLon, 8.0f, 2_000L);
+        ok(dDrift.rejected
+                && dDrift.mode == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING,
+            "R170: Grossly drifted car GNSS is rejected without locking datum");
+
+        // 6. FusedLocationFix propagates satellitesUsed from $GPGGA (0 when omitted, >0 when present)
+        Iap2VehicleLocationHelper.LocationSession locSess = new Iap2VehicleLocationHelper.LocationSession();
+        Iap2VehicleLocationHelper.VehicleLocationFuser fuser = new Iap2VehicleLocationHelper.VehicleLocationFuser();
+        String ggaNoSatBody = "GPGGA,000050.00,3211.4490,N,11840.2353,E,1,,,35.2,M,,M,,";
+        byte[] ggaNoSatMsg = buildLocInfoControl("$" + ggaNoSatBody + "*" + nmeaXorHex(ggaNoSatBody));
+        locSess.onLocationInformation(ggaNoSatMsg, 0, ggaNoSatMsg.length, 10_000L);
+        Iap2VehicleLocationHelper.FusedLocationFix fix0 = fuser.fuse(locSess.snapshot(), 10_100L);
+        String gga9SatBody = "GPGGA,000051.00,3211.4500,N,11840.2360,E,1,09,0.9,35.2,M,,M,,";
+        byte[] gga9SatMsg = buildLocInfoControl("$" + gga9SatBody + "*" + nmeaXorHex(gga9SatBody));
+        locSess.onLocationInformation(gga9SatMsg, 0, gga9SatMsg.length, 11_000L);
+        Iap2VehicleLocationHelper.FusedLocationFix fix9 = fuser.fuse(locSess.snapshot(), 11_100L);
+        ok(fix0 != null && fix0.satellitesUsed == 0 && fix9 != null && fix9.satellitesUsed == 9,
+            "R170: FusedLocationFix propagates satellitesUsed from $GPGGA accurately");
     }
 
     private static byte[] buildLocInfoControl(String nmea) {

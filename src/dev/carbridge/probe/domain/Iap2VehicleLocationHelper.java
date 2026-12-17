@@ -640,6 +640,7 @@ public final class Iap2VehicleLocationHelper {
         public final boolean hasBearing;
         public final float accuracyM;
         public final int fixQuality;
+        public final int satellitesUsed;
         public final char gear;
         public final long fixAgeMs;
 
@@ -648,7 +649,7 @@ public final class Iap2VehicleLocationHelper {
                 double altitudeM, boolean hasAltitude,
                 float speedMps, boolean hasSpeed, boolean speedFromWheel,
                 float bearingDeg, boolean hasBearing,
-                float accuracyM, int fixQuality, char gear, long fixAgeMs) {
+                float accuracyM, int fixQuality, int satellitesUsed, char gear, long fixAgeMs) {
             this.latitudeDeg = latitudeDeg;
             this.longitudeDeg = longitudeDeg;
             this.altitudeM = altitudeM;
@@ -660,6 +661,7 @@ public final class Iap2VehicleLocationHelper {
             this.hasBearing = hasBearing;
             this.accuracyM = accuracyM;
             this.fixQuality = fixQuality;
+            this.satellitesUsed = satellitesUsed;
             this.gear = gear;
             this.fixAgeMs = fixAgeMs;
         }
@@ -787,8 +789,189 @@ public final class Iap2VehicleLocationHelper {
                 snap.altitudeM, snap.hasAltitude,
                 speedMps, hasSpeed, speedFromWheel,
                 bearingDeg, hasBearing,
-                accuracyM, snap.fixQuality, snap.gear, fixAgeMs);
+                accuracyM, snap.fixQuality, snap.satellitesUsed, snap.gear, fixAgeMs);
         }
+    }
+
+    /** Coordinate datum detected for incoming vehicle iAP2 {@code $GPGGA}/{@code $GPRMC} fixes. */
+    public enum GnssDatumMode {
+        AUTO_PENDING,
+        WGS84,
+        GCJ02_TO_WGS84
+    }
+
+    /** Sanitized calibration outcome (never logs coordinates in {@link #toString()}). */
+    public static final class DatumCalibrationDecision {
+        public final GnssDatumMode mode;
+        public final double outputLatDeg;
+        public final double outputLonDeg;
+        public final double rawDeltaM;
+        public final double convertedDeltaM;
+        public final boolean rejected;
+        public final boolean justLocked;
+
+        DatumCalibrationDecision(
+                GnssDatumMode mode,
+                double outputLatDeg,
+                double outputLonDeg,
+                double rawDeltaM,
+                double convertedDeltaM,
+                boolean rejected,
+                boolean justLocked) {
+            this.mode = mode;
+            this.outputLatDeg = outputLatDeg;
+            this.outputLonDeg = outputLonDeg;
+            this.rawDeltaM = rawDeltaM;
+            this.convertedDeltaM = convertedDeltaM;
+            this.rejected = rejected;
+            this.justLocked = justLocked;
+        }
+
+        @Override
+        public String toString() {
+            return String.format(Locale.ROOT,
+                "DatumCalibrationDecision(mode=%s rawDeltaM=%.0f convDeltaM=%.0f rejected=%s locked=%s)",
+                mode, rawDeltaM, convertedDeltaM, rejected, justLocked);
+        }
+    }
+
+    /**
+     * Pure-Java auto-calibrator comparing vehicle iAP2 GNSS coordinates against a native Android
+     * WGS-84 reference fix before overriding {@code GPS_PROVIDER}:
+     * <ul>
+     *   <li>Detects China-spec head units emitting GCJ-02 coordinates in {@code $GPGGA} (which
+     *       would otherwise suffer a ~300–600m double-offset in Amap) and converts them back to
+     *       WGS-84 cleanly.</li>
+     *   <li>Keeps WGS-84 head units untouched.</li>
+     *   <li>Rejects grossly drifted/stale car fixes (&gt;=250m from a fresh phone GPS fix in both
+     *       WGS-84 and GCJ-02) rather than corrupting phone navigation.</li>
+     * </ul>
+     */
+    public static final class VehicleGnssDatumCalibrator {
+        public static final double GCJ_MIN_RAW_DELTA_M = 120.0;
+        public static final double GROSS_DRIFT_REJECT_M = 250.0;
+
+        private GnssDatumMode lockedMode = GnssDatumMode.AUTO_PENDING;
+
+        public synchronized void reset() {
+            lockedMode = GnssDatumMode.AUTO_PENDING;
+        }
+
+        public synchronized GnssDatumMode getMode() {
+            return lockedMode;
+        }
+
+        public synchronized DatumCalibrationDecision evaluate(
+                double carLat,
+                double carLon,
+                boolean hasRef,
+                double refLat,
+                double refLon,
+                float refAccM,
+                long refAgeMs) {
+            double rawDeltaM = -1.0;
+            double convDeltaM = -1.0;
+            boolean inChina = isInChinaMainland(carLat, carLon);
+            double[] wgsFromGcj = inChina ? gcj02ToWgs84(carLat, carLon) : new double[] { carLat, carLon };
+            boolean justLocked = false;
+
+            if (hasRef && Double.isFinite(refLat) && Double.isFinite(refLon)
+                    && refAccM >= 0.0f && refAccM <= 120.0f
+                    && refAgeMs >= 0L && refAgeMs <= 180_000L) {
+                rawDeltaM = haversineMeters(refLat, refLon, carLat, carLon);
+                convDeltaM = inChina
+                    ? haversineMeters(refLat, refLon, wgsFromGcj[0], wgsFromGcj[1])
+                    : rawDeltaM;
+
+                if (lockedMode == GnssDatumMode.AUTO_PENDING) {
+                    double matchLimit = Math.max(85.0, refAccM * 1.15);
+                    if (inChina && rawDeltaM >= GCJ_MIN_RAW_DELTA_M
+                            && convDeltaM <= matchLimit
+                            && convDeltaM < rawDeltaM * 0.40) {
+                        lockedMode = GnssDatumMode.GCJ02_TO_WGS84;
+                        justLocked = true;
+                    } else if (rawDeltaM <= Math.max(100.0, refAccM * 1.15)
+                            && (!inChina || rawDeltaM < convDeltaM * 0.65)) {
+                        lockedMode = GnssDatumMode.WGS84;
+                        justLocked = true;
+                    } else if (refAgeMs <= 20_000L && refAccM <= 40.0f
+                            && rawDeltaM >= GROSS_DRIFT_REJECT_M
+                            && convDeltaM >= GROSS_DRIFT_REJECT_M) {
+                        return new DatumCalibrationDecision(
+                            lockedMode, carLat, carLon, rawDeltaM, convDeltaM, true, false);
+                    }
+                }
+            }
+
+            if (lockedMode == GnssDatumMode.GCJ02_TO_WGS84) {
+                return new DatumCalibrationDecision(
+                    lockedMode, wgsFromGcj[0], wgsFromGcj[1], rawDeltaM, convDeltaM, false, justLocked);
+            }
+            return new DatumCalibrationDecision(
+                lockedMode, carLat, carLon, rawDeltaM, convDeltaM, false, justLocked);
+        }
+    }
+
+    /** Returns {@code true} if coordinates lie within Mainland China GCJ-02 bounding box. */
+    public static boolean isInChinaMainland(double latDeg, double lonDeg) {
+        return lonDeg >= 72.004 && lonDeg <= 137.8347 && latDeg >= 0.8293 && latDeg <= 55.8271;
+    }
+
+    /** Converts WGS-84 coordinates to GCJ-02 (unchanged outside Mainland China). */
+    public static double[] wgs84ToGcj02(double wgsLat, double wgsLon) {
+        if (!isInChinaMainland(wgsLat, wgsLon)) {
+            return new double[] { wgsLat, wgsLon };
+        }
+        double[] d = gcjDelta(wgsLat, wgsLon);
+        return new double[] { wgsLat + d[0], wgsLon + d[1] };
+    }
+
+    /**
+     * Converts GCJ-02 coordinates back to WGS-84 via 3-step fixed-point iteration (&lt;0.01m error),
+     * unchanged outside Mainland China.
+     */
+    public static double[] gcj02ToWgs84(double gcjLat, double gcjLon) {
+        if (!isInChinaMainland(gcjLat, gcjLon)) {
+            return new double[] { gcjLat, gcjLon };
+        }
+        double wgsLat = gcjLat;
+        double wgsLon = gcjLon;
+        for (int i = 0; i < 3; i++) {
+            double[] est = wgs84ToGcj02(wgsLat, wgsLon);
+            wgsLat += (gcjLat - est[0]);
+            wgsLon += (gcjLon - est[1]);
+        }
+        return new double[] { wgsLat, wgsLon };
+    }
+
+    private static double[] gcjDelta(double lat, double lon) {
+        final double a = 6378245.0;
+        final double ee = 0.00669342162296594323;
+        double dLat = transformGcjLat(lon - 105.0, lat - 35.0);
+        double dLon = transformGcjLon(lon - 105.0, lat - 35.0);
+        double radLat = lat / 180.0 * Math.PI;
+        double magic = Math.sin(radLat);
+        magic = 1.0 - ee * magic * magic;
+        double sqrtMagic = Math.sqrt(magic);
+        dLat = (dLat * 180.0) / ((a * (1.0 - ee)) / (magic * sqrtMagic) * Math.PI);
+        dLon = (dLon * 180.0) / (a / sqrtMagic * Math.cos(radLat) * Math.PI);
+        return new double[] { dLat, dLon };
+    }
+
+    private static double transformGcjLat(double x, double y) {
+        double ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+        ret += (20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0 / 3.0;
+        ret += (20.0 * Math.sin(y * Math.PI) + 40.0 * Math.sin(y / 3.0 * Math.PI)) * 2.0 / 3.0;
+        ret += (160.0 * Math.sin(y / 12.0 * Math.PI) + 320.0 * Math.sin(y * Math.PI / 30.0)) * 2.0 / 3.0;
+        return ret;
+    }
+
+    private static double transformGcjLon(double x, double y) {
+        double ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+        ret += (20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0 / 3.0;
+        ret += (20.0 * Math.sin(x * Math.PI) + 40.0 * Math.sin(x / 3.0 * Math.PI)) * 2.0 / 3.0;
+        ret += (150.0 * Math.sin(x / 12.0 * Math.PI) + 300.0 * Math.sin(x / 30.0 * Math.PI)) * 2.0 / 3.0;
+        return ret;
     }
 
     static double haversineMeters(double lat1Deg, double lon1Deg, double lat2Deg, double lon2Deg) {

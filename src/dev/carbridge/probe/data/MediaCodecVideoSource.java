@@ -214,7 +214,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
             if (android.os.Build.VERSION.SDK_INT >= 30 && inputSurface != null) {
                 try {
                     inputSurface.setFrameRate(
-                        highFpsMode ? 60f : 30f,
+                        altScreenMode ? 30f : (highFpsMode ? 60f : 30f),
                         Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                 } catch (Throwable ignored) {}
             }
@@ -329,18 +329,19 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     }
 
     private int nominalBitrateBps() {
+        boolean hiFps = !altScreenMode && highFpsMode;
         if (hevcMode) {
-            return highFpsMode
+            return hiFps
                 ? VideoBitrateAdapter.HIGH_FPS_HEVC_TARGET_BITRATE_BPS
                 : VideoBitrateAdapter.LOW_FPS_HEVC_TARGET_BITRATE_BPS;
         }
-        return highFpsMode
+        return hiFps
             ? VideoBitrateAdapter.HIGH_FPS_TARGET_BITRATE_BPS
             : VideoBitrateAdapter.LOW_FPS_TARGET_BITRATE_BPS;
     }
 
     private MediaFormat createBaseVideoFormat(boolean wantScreen, int bitrateMode) {
-        boolean hiFps = highFpsMode;
+        boolean hiFps = !altScreenMode && highFpsMode;
         int fps = hiFps ? 60 : 30;
         int bitRate = nominalBitrateBps();
         int iFrameSec = DaemonRecoveryPolicy.VIDEO_IFRAME_INTERVAL_SEC;
@@ -904,6 +905,9 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
             android.os.Bundle params = new android.os.Bundle();
             params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
             codec.setParameters(params);
+            if (clusterOutputAttached) {
+                CarDisplayController.requestClusterRedraw();
+            }
         } catch (Exception e) {
             event("MEDIACODEC_SYNC_REQUEST_FAILED", "class=" + e.getClass().getSimpleName());
         }

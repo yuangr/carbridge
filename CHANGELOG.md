@@ -2,6 +2,28 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.7.2 · 2026-12-17（修复仪表盘切换黑屏与卡顿、Apple Music 断连后自动恢复播放、车载 GNSS 定位大幅偏差）
+- **实车日志根因定位（`v0.7.1` 宝马 iDrive 8.5 + Samsung S26 Ultra 2026-12-17 早间实测日志 `carbridge-session-1797465642266.json` + `dumpsys media_session`）**：
+  1. **仪表盘地图卡顿与切多媒体再切回地图黑屏**：
+     - 切离仪表盘地图收到 `stopUI` 时未向车机发送流级 RTSP `TEARDOWN (type=111, uuid=altDisplayUuid)`，导致切回地图再次发起 `SETUP type=111` 时车机因旧流未释放返回 `400 Bad Request` 而黑屏；
+     - 副屏 GL 渲染被限帧在 `15fps`（`66ms`）但编码器配置为 `60fps`，且发送泵空闲轮询误触发阻塞式回退路径（日志出现 4 次 `VIDEO_SOURCE_FALLBACK_BLOCKED`），同时 `forceKeyFrame` 未主动驱动副屏 GL 重绘导致编码器未及时产出 IDR 关键帧。
+  2. **断连后 Apple Music 在手机端继续播放（回归根因）**：
+     - `dumpsys media_session` 实证 Apple Music 在断连 `+49ms` 时已成功暂停，但在 `+1139ms` 又被自动恢复播放；根因是 `CarDisplayController.silenceNonSessionAudioOnDisconnect()` 抢占了临时音频焦点 `AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE` 并在 900ms 后释放，导致 AndroidX Media3 播放器收到 `AUDIOFOCUS_LOSS_TRANSIENT` 结束回调后自动恢复播放！
+  3. **开启车载 GNSS 时定位偏差很大**：
+     - 宝马 MGU 实车日志显示 `$GPGGA` 持续省略卫星数（`sats=0`）与 `HDOP` 且无 `$GPRMC`；同时 `$PASCD` 轮速更新触发了旧 `$GPGGA` 坐标的重复注入（911s 注入 1923 次，行进中坐标锯齿回跳），且未对中规车机可能下发的 GCJ-02 坐标系或大幅漂移车机 GNSS 进行对比校验，易与高德地图二次加偏叠加产生数百米偏差。
+- **核心修复**：
+  1. **仪表盘副屏流畅度与视图切换恢复（`AirplayPlistBuilders`, `RtspMessage`, `RtspRunState`, `EventChannelListener`, `StreamSetupProbe`, `CarDisplayGlCompositor`, `CarDisplayController`, `MediaCodecVideoSource`）**：
+     - `stopUI` 立即调度流级 RTSP `TEARDOWN`（携带 `type=111` 与 `altDisplayUuid`），且 `SETUP type=111` 如遇 `400` 自动补发 `TEARDOWN` 并立即重试一次；
+     - 仪表盘副屏 GL 渲染与编码器统一对齐 `30fps`，移除副屏发送泵错误的阻塞回退路径，响应 `forceKeyFrame` 时主动触发副屏 GL 立即重绘输出真实 IDR 关键帧，并修复旧泵退出时的竞态清理。
+  2. **断连彻底静音不回弹（`CarDisplayController`, `CarMediaSessionTracker`, `CarBridgeEngine`）**：
+     - 断连音频焦点由临时 `AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE` 改为永久 `AUDIOFOCUS_GAIN`（向 Media3 下发永久 `AUDIOFOCUS_LOSS`，释放后绝不触发自动续播），并增加断连 `+450ms` 复检兜底与 3000ms 防抖；
+     - Media3/Apple Music 断连暂停优先走幂等系统级 `KEYCODE_MEDIA_PAUSE`，仅在 60ms 后仍处于播放态时才补发通知动作；断连释放传入同步会话日志记录器以便留痕验证。
+  3. **车载 GNSS 坐标系自动校准与防漂移（`Iap2VehicleLocationHelper`, `VehicleGnssMockInjector`）**：
+     - 跳过仅 `$PASCD` 轮速更新引起的旧坐标重复注入；
+     - 新增纯 Java `VehicleGnssDatumCalibrator`，在覆写 `GPS_PROVIDER` 前自动抓取手机原生 WGS-84 参考定位（`GPS/FUSED/NETWORK`），自动识别中规车机 GCJ-02 坐标系并迭代反算为 WGS-84（误差 `<0.01m`），对两种坐标系下均偏离手机实测定位 `≥250m` 的异常车机漂移自动拒注保护（全程绝不记录坐标）；
+     - 补全 `satellites` extra 与速度/方向/海拔精度字段，避免高德因 0 卫星丢弃车载定位。
+- **单测与验证**：更新 `runRound169Tests()` 并新增 `runRound170Tests()` 覆盖副屏 `TEARDOWN` bplist、`stopUI → showUI` 状态机、WGS-84/GCJ-02 往返精度、坐标系自动校准/漂移拦截与卫星数透传。
+
 ## 0.7.1 · 2026-12-16（修复宝马仪表盘副屏地图 `showUI` 后因 `forceKeyFrame` 误路由触发 `stopUI` 的问题）
 - **修复仪表盘副屏地图不显示 / 闪退**：`EventChannelListener` 按 `params.uuid` 区分主屏与副屏 `forceKeyFrame`，命中副屏 UUID 时精准路由至 `type=111` 仪表盘副屏流并立即重注 SPS/PPS 与 IDR 关键帧；收到延迟 `showUI` 时立即刷新副屏关键帧；支持 `stopUI` 关闭后再次收到 `showUI` 自动重建副屏推流。
 - **测试验证**：`tests/ProbeTests.java` 新增 `runRound169Tests()`，全量通过 **`4005`** 条纯 Java 断言。

@@ -374,5 +374,8 @@ public final class RtspMessage {
     public static byte[] buildAltScreenTeardownBinaryPlist(long streamConnectionId) {
         return AirplayPlistBuilders.buildAltScreenTeardownBinaryPlist(streamConnectionId);
     }
+    public static byte[] buildAltScreenTeardownBinaryPlist(String altDisplayUuid, long streamConnectionId) {
+        return AirplayPlistBuilders.buildAltScreenTeardownBinaryPlist(altDisplayUuid, streamConnectionId);
+    }
     private RtspMessage() {}
 }
