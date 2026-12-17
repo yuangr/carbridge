@@ -2,10 +2,27 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
-## 0.7.3 · 2026-12-17（根治三星/Android 17 熄屏立即复亮回归与投屏严重发热）
-- **真机实测根因定位（Samsung Galaxy S26 Ultra / Android 17 `dumpsys SurfaceFlinger` + `batterystats` 实证复现）**：
+## 0.7.4 · 2026-12-17（优化电源键熄屏闪烁、修复锁屏点亮后亮灭循环、精确旋钮焦点与音乐全屏显示）
+- **根因定位**：
+  1. **电源键熄屏时车机停顿约 0.5 秒且手机快闪一下**：`wakeUpVirtualDisplay()` 原先阻塞执行 3 次 `settings/cmd` 子进程并等待 `80ms` 才调用 `wakeUpDevice()`，导致车机主屏中断与手机端亮屏窗口超过 `120–150ms`。
+  2. **电源键熄屏后在车机端点击「点亮屏幕」陷入循环**：`RESTORE_PHYSICAL_ON` 在手机仍处于 Keyguard 锁屏态时即提前释放 UID 2000 唤醒锁且未刷新唤醒计时器，触发部分 Android 17 设备 6 秒锁屏超时并连续触发“灭→亮→灭”循环。
+  3. **旋钮焦点包住整条底部音乐播放条、音乐 App 初始仅半屏渲染**：播放条外层复合容器面积低于 35% 门槛被保留且无障碍遍历预算仅 `120` 漏扫深层按钮；第三方 App 跨屏启动/迁移缺少显式全屏窗口模式重置、显示焦点同步与首帧无点击焦点激活。
+- **核心修复**：
+  1. **毫秒级熄屏收敛（`CarDisplayProtocol`, `CarDisplayDaemon`, `CarPlaySessionService`, `DaemonRecoveryPolicy`）**：
+     - 协议升至 `v17`（自动热升级后台守护进程），自动亮度暂停/还原优先走进程内 `Settings.System`（`<1ms`）；
+     - 电源键路径优先极速 `wakeUpDevice()`，返回即刻通过进程内 `SurfaceControl` 反射抢先关断 Display 0 背光，并按 `15/45/120/300/550ms` 密集巩固。
+  2. **彻底消除锁屏点亮循环（`CarPlaySessionService`, `DaemonRecoveryPolicy`）**：
+     - 车机端执行 `RESTORE_PHYSICAL_ON` 时检测 `KeyguardManager.isKeyguardLocked()`：锁屏态保持 UID 2000 唤醒锁并唤醒计时器直至用户实际解锁（`ACTION_USER_PRESENT`）后再释放。
+  3. **旋钮精确聚焦单按钮（`KnobFocusNavigator`, `CarPlayAccessibilityService`）**：
+     - 无障碍节点扫描预算提升至 `600` / 深度 `24`（上限 `80` 节点）；`sortAndFilterNodes()` 自动剪枝内部包含 `≥2` 个更小独立可点击子控件的外层复合容器。
+  4. **音乐 App 全宽首帧即满屏（`CarDisplayDaemon`, `CarDisplayController`）**：
+     - 补齐 `ActivityOptions.setLaunchWindowingMode(1)`、跨屏任务 `setTaskWindowingMode` / `resizeTask` 全屏重置及 `setFocusedDisplay`，并在启动第三方 App 后 `+220ms` 注入一次无点击副作用的 `ACTION_HOVER_MOVE` 焦点激活。
+- **单测与验证**：`tests/ProbeTests.java` 新增 `runRound172Tests()` 全面验证上述策略，并守卫 450dpi 导航连续性、`HeadlessScreenState` 与 `v0.7.3` 降热参数零回归。
+
+## 0.7.3 · 2026-12-17（根治部分系统/Android 17 熄屏立即复亮回归与投屏严重发热）
+- **真机实测根因定位（高版本 Android 设备（Android 17） `dumpsys SurfaceFlinger` + `batterystats` 实证复现）**：
   1. **按电源键或点“熄灭手机屏”后手机屏幕立即复亮**：
-     - 实机复现证实：三星 Android 17 执行 `cmd display power-off 0` 后 SurfaceFlinger 已成功进入 `powerMode=OFF`，但**任何一次屏幕亮度更新（`setDisplayBrightness`）都会瞬间将 `powerMode` 从 `OFF` 翻回 `ON`**；
+     - 实机复现证实：Android 17 设备 执行 `cmd display power-off 0` 后 SurfaceFlinger 已成功进入 `powerMode=OFF`，但**任何一次屏幕亮度更新（`setDisplayBrightness`）都会瞬间将 `powerMode` 从 `OFF` 翻回 `ON`**；
      - 在开启**自动亮度（`screen_brightness_mode=1`）**时，车内光线变化及按电源键/点击按钮触发的亮度渐变动画会在数十毫秒内提交亮度更新，立刻把已熄灭的屏幕重新点亮；
      - 此外，守护进程与服务原本持有 `SCREEN_DIM_WAKE_LOCK`，在达到系统熄屏超时（如 30 秒）后会触发 `BRIGHT → DIM` 变暗亮度动画，同样每 30 秒重新点亮物理屏；且旧版后台守护进程因协议号未升级（`proto=15`）残留未热更新。
   2. **投屏期间手机发热严重**：
@@ -27,7 +44,7 @@
 - **单测与验证**：在 `tests/ProbeTests.java` 新增 `runRound171Tests()` 全面验证上述策略与已有功能零冲突。
 
 ## 0.7.2 · 2026-12-17（修复仪表盘切换黑屏与卡顿、Apple Music 断连后自动恢复播放、车载 GNSS 定位大幅偏差）
-- **实车日志根因定位（`v0.7.1` 宝马 iDrive 8.5 + Samsung S26 Ultra 2026-12-17 早间实测日志 `carbridge-session-1797465642266.json` + `dumpsys media_session`）**：
+- **实车日志根因定位（`v0.7.1` 宝马 iDrive 8.5 + 高版本 Android 设备 2026-12-17 早间实测日志 `carbridge-session-1797465642266.json` + `dumpsys media_session`）**：
   1. **仪表盘地图卡顿与切多媒体再切回地图黑屏**：
      - 切离仪表盘地图收到 `stopUI` 时未向车机发送流级 RTSP `TEARDOWN (type=111, uuid=altDisplayUuid)`，导致切回地图再次发起 `SETUP type=111` 时车机因旧流未释放返回 `400 Bad Request` 而黑屏；
      - 副屏 GL 渲染被限帧在 `15fps`（`66ms`）但编码器配置为 `60fps`，且发送泵空闲轮询误触发阻塞式回退路径（日志出现 4 次 `VIDEO_SOURCE_FALLBACK_BLOCKED`），同时 `forceKeyFrame` 未主动驱动副屏 GL 重绘导致编码器未及时产出 IDR 关键帧。
@@ -76,7 +93,7 @@
 
 ### 音频、微信语音与通话链路修复
 - **独立导航音频通道修复**：完整支持宝马 `type=101` 48kHz 单声道 OPUS 编码、发送 `duckAudio` / `unduckAudio` 联动车机音量旋钮，并增加异常自动注销 `AudioPolicy` 回退至主媒体通道的防静音兜底。
-- **微信语音 / VoIP 与通话优化**：通过 `AudioPolicy` 捕获微信语音条并自动对导航与背景音乐施加 `-12 dB` 闪避；修复 48kHz→16kHz 上行重采样、三星机型通话模式保持与 PCM 软拐点防爆音限幅。
+- **微信语音 / VoIP 与通话优化**：通过 `AudioPolicy` 捕获微信语音条并自动对导航与背景音乐施加 `-12 dB` 闪避；修复 48kHz→16kHz 上行重采样、部分机型通话模式保持与 PCM 软拐点防爆音限幅。
 
 ### 测试验证
 - `tests/ProbeTests.java` 全量通过 **`3991`** 条纯 Java 断言；已在 GitHub Actions CI 自动编译签名并通过覆盖升级校验。

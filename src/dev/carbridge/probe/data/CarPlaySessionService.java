@@ -3,6 +3,7 @@
 
 package dev.carbridge.probe.data;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -76,6 +77,11 @@ public final class CarPlaySessionService extends Service {
             String act = intent.getAction();
             if (Intent.ACTION_USER_PRESENT.equals(act)) {
                 CarDisplayController.onUserUnlockedForFrameRecovery();
+                if (DaemonRecoveryPolicy.shouldReleaseHeadlessWakeLockOnUserPresent(screenState.isPhysicalScreenOff())) {
+                    try {
+                        screenPowerExec.execute(() -> CarDisplayController.setHeadlessWakeLock(false));
+                    } catch (Throwable ignored) {}
+                }
                 if (CarDisplayController.isVirtualDisplaySessionMounted()
                         && !CarDisplayController.isVirtualDisplayActive()) {
                     CarDisplayController.triggerRecoveryIfNeeded();
@@ -437,46 +443,24 @@ public final class CarPlaySessionService extends Service {
                     independentPowerGroupMode = false;
                     ok = (wakeMode == CarDisplayProtocol.WAKE_MODE_SHARED_GROUP0);
                     modeLabel = "shared_group0_uid2000_wl";
-                    try {
-                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_PRE_ASSERT_DELAY_MS);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
+                    long[] fastDelays = new long[] {
+                        DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_2_MS,
+                        DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_3_MS,
+                        DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_4_MS,
+                        DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_5_MS
+                    };
+                    for (long delayMs : fastDelays) {
+                        try {
+                            Thread.sleep(delayMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                        if (!screenState.isPhysicalScreenOff()) {
+                            return;
+                        }
+                        lastDisplayGuardMs = SystemClock.elapsedRealtime();
+                        ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
                     }
-                    if (!screenState.isPhysicalScreenOff()) {
-                        return;
-                    }
-                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
-                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
-                    try {
-                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_FIRST_DELAY_MS);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                    }
-                    if (!screenState.isPhysicalScreenOff()) {
-                        return;
-                    }
-                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
-                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
-                    try {
-                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_SECOND_DELAY_MS);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                    }
-                    if (!screenState.isPhysicalScreenOff()) {
-                        return;
-                    }
-                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
-                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
-                    try {
-                        Thread.sleep(DaemonRecoveryPolicy.HEADLESS_POWER_OFF_FINAL_DELAY_MS);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                    }
-                    if (!screenState.isPhysicalScreenOff()) {
-                        return;
-                    }
-                    lastDisplayGuardMs = SystemClock.elapsedRealtime();
-                    ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
                 }
             } else {
                 independentPowerGroupMode = false;
@@ -520,18 +504,34 @@ public final class CarPlaySessionService extends Service {
                 ? "手机已熄屏 · 车机虚拟屏保持运行（再按电源键或点下方恢复）"
                 : "手机已熄屏 · 车机虚拟屏保持运行（再按电源键恢复手机屏）");
         } else if (action == HeadlessScreenState.Action.RESTORE_PHYSICAL_ON) {
+            boolean keyguardLocked = isKeyguardLockedSafe();
             independentPowerGroupMode = false;
             sPhysicalScreenOff = false;
             syncDisplayWakeLock();
             CarDisplayController.notifyExternalStateChanged();
-            CarDisplayController.setHeadlessWakeLock(false);
-            CarDisplayController.setPhysicalScreenOff(false);
-            if (!manual) {
+            if (DaemonRecoveryPolicy.shouldRetainHeadlessWakeLockOnRestore(keyguardLocked)) {
+                CarDisplayController.setHeadlessWakeLock(true);
+            } else {
+                CarDisplayController.setHeadlessWakeLock(false);
+            }
+            if (DaemonRecoveryPolicy.shouldWakeDeviceOnRestore(manual, keyguardLocked)) {
                 CarDisplayController.wakeUpDevice();
             }
+            CarDisplayController.setPhysicalScreenOff(false);
             CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
-                "action=RESTORE_PHYSICAL_ON manual=" + manual + " sleepReason=" + sleepReason);
+                "action=RESTORE_PHYSICAL_ON manual=" + manual
+                    + " sleepReason=" + sleepReason
+                    + " keyguard=" + keyguardLocked);
             refreshNotificationOnMain("车机独立虚拟屏推流中 · 支持熄屏保持");
+        }
+    }
+
+    private boolean isKeyguardLockedSafe() {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

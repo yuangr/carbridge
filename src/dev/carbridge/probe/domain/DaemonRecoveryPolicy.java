@@ -40,6 +40,14 @@ public final class DaemonRecoveryPolicy {
     public static final long HEADLESS_POWER_OFF_MANUAL_SETTLE_DELAY_MS = 300L;
     /** Short settle delay after pausing auto-brightness before asserting HWC Display 0 power-off. */
     public static final long HEADLESS_BRIGHTNESS_SETTLE_DELAY_MS = 80L;
+    /** Fast power-button post-wake re-assert delays (ms) to suppress visible OLED flash cleanly. */
+    public static final long HEADLESS_FAST_REASSERT_DELAY_1_MS = 15L;
+    public static final long HEADLESS_FAST_REASSERT_DELAY_2_MS = 45L;
+    public static final long HEADLESS_FAST_REASSERT_DELAY_3_MS = 120L;
+    public static final long HEADLESS_FAST_REASSERT_DELAY_4_MS = 300L;
+    public static final long HEADLESS_FAST_REASSERT_DELAY_5_MS = 550L;
+    /** Delay after launching a third-party app on VirtualDisplay before sending a zero-click focus hover. */
+    public static final long APP_LAUNCH_FOCUS_NUDGE_DELAY_MS = 220L;
     /** Static keepalive GL repaint interval (1 Hz) to avoid needless dual-encoder GPU wakeups when idle. */
     public static final long STATIC_REPAINT_INTERVAL_MS = 1000L;
     /** Cluster map GL compositor cadence (~24 fps) balancing smooth guidance with lower GPU/encoder heat. */
@@ -446,6 +454,31 @@ public final class DaemonRecoveryPolicy {
     public static boolean shouldPauseAutoBrightnessForScreenOff(String rawBrightnessMode) {
         if (rawBrightnessMode == null) return false;
         return "1".equals(rawBrightnessMode.trim());
+    }
+
+    /**
+     * Returns true when restoring physical screen ON while the device is still on Keyguard must
+     * retain the UID 2000 display wakelock so the OS lockscreen timeout (e.g. 6s) does not fire,
+     * sleep the shared display group, and trigger an on/off flicker loop.
+     */
+    public static boolean shouldRetainHeadlessWakeLockOnRestore(boolean keyguardLocked) {
+        return keyguardLocked;
+    }
+
+    /**
+     * Returns true when restoring physical screen ON should invoke {@code wakeUpDevice()} to refresh
+     * user-activity timers (always for power-button restore, and for manual restore on Keyguard).
+     */
+    public static boolean shouldWakeDeviceOnRestore(boolean manual, boolean keyguardLocked) {
+        return !manual || keyguardLocked;
+    }
+
+    /**
+     * Returns true when unlocking the phone ({@code ACTION_USER_PRESENT}) may safely release a
+     * previously retained UID 2000 headless wakelock (i.e. physical panel is not blanked off).
+     */
+    public static boolean shouldReleaseHeadlessWakeLockOnUserPresent(boolean physicalScreenOff) {
+        return !physicalScreenOff;
     }
 
     /** Remaining auto-connect cooldown in whole rounded-up seconds, or {@code 0} when expired. */

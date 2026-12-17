@@ -56,7 +56,9 @@ import dev.carbridge.probe.domain.ClusterMapLayout;
 import dev.carbridge.probe.domain.CarPlayAudioStreamer;
 import dev.carbridge.probe.domain.CarPlayHidDecoder;
 import dev.carbridge.probe.domain.CarPlayTouchMapper;
+import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.HeadlessScreenState;
+import dev.carbridge.probe.domain.KnobFocusNavigator;
 import dev.carbridge.probe.domain.MediaControlPolicy;
 import dev.carbridge.probe.domain.NtpTimingResponder;
 import dev.carbridge.probe.domain.OnboardingEvaluator;
@@ -4715,6 +4717,7 @@ public final class ProbeTests {
         runRound169Tests();
         runRound170Tests();
         runRound171Tests();
+        runRound172Tests();
     }
 
     private static String bytesToHex(byte[] data) {
@@ -16930,6 +16933,84 @@ public final class ProbeTests {
         ok(MediaControlPolicy.shouldRefreshMediaSessionForNotification(
                 "com.custom.player", null, "", false, false, true),
             "R171: Notifications from the active media package immediately refresh media session");
+    }
+
+    private static void runRound172Tests() {
+        // 1. Issue #1: Fast headless re-assert delays & app-launch focus nudge delay
+        ok(DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_1_MS > 0L
+                && DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_1_MS
+                    < DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_2_MS
+                && DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_2_MS
+                    < DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_3_MS
+                && DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_3_MS
+                    < DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_4_MS
+                && DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_4_MS
+                    < DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_5_MS
+                && DaemonRecoveryPolicy.APP_LAUNCH_FOCUS_NUDGE_DELAY_MS >= 150L,
+            "R172: Fast headless reassert schedule is strictly increasing and app launch hover nudge >= 150ms");
+
+        // 2. Issue #2: Keyguard restore keeps UID 2000 wakelock until ACTION_USER_PRESENT unlock
+        ok(DaemonRecoveryPolicy.shouldRetainHeadlessWakeLockOnRestore(true)
+                && !DaemonRecoveryPolicy.shouldRetainHeadlessWakeLockOnRestore(false),
+            "R172: Restoring physical screen on locked Keyguard retains UID 2000 wakelock to block 6s timeout loop");
+        ok(DaemonRecoveryPolicy.shouldWakeDeviceOnRestore(true, true)
+                && !DaemonRecoveryPolicy.shouldWakeDeviceOnRestore(true, false)
+                && DaemonRecoveryPolicy.shouldWakeDeviceOnRestore(false, false),
+            "R172: Manual restore while Keyguard-locked wakes PowerManager timer cleanly");
+        ok(DaemonRecoveryPolicy.shouldReleaseHeadlessWakeLockOnUserPresent(false)
+                && !DaemonRecoveryPolicy.shouldReleaseHeadlessWakeLockOnUserPresent(true),
+            "R172: Unlock releases Keyguard wakelock only when physical panel is ON");
+
+        // 3. Issue #3A: KnobFocusNavigator prunes outer wrapper containers while preserving cards and leaf buttons
+        java.util.List<KnobFocusNavigator.FocusNode> appleMusicNodes = java.util.Arrays.asList(
+            new KnobFocusNavigator.FocusNode(1014, 1492, 2954, 1672, "miniPlayerWrapper"),
+            new KnobFocusNavigator.FocusNode(1037, 1515, 1172, 1650, "prevBtn"),
+            new KnobFocusNavigator.FocusNode(1172, 1515, 1307, 1650, "playPauseBtn"),
+            new KnobFocusNavigator.FocusNode(1307, 1515, 1442, 1650, "nextBtn"),
+            new KnobFocusNavigator.FocusNode(1442, 1515, 1577, 1650, "lyricsBtn"),
+            new KnobFocusNavigator.FocusNode(1577, 1515, 1712, 1650, "queueBtn"),
+            new KnobFocusNavigator.FocusNode(96, 428, 668, 1179, "albumCard")
+        );
+        java.util.List<KnobFocusNavigator.FocusNode> prunedApple =
+            KnobFocusNavigator.sortAndFilterNodes(appleMusicNodes, 3968, 1728);
+        ok(prunedApple.size() == 6
+                && "albumCard".equals(prunedApple.get(0).label)
+                && "prevBtn".equals(prunedApple.get(1).label)
+                && "queueBtn".equals(prunedApple.get(5).label),
+            "R172: Outer Apple Music mini-player wrapper bar is pruned while all 5 individual buttons and cards stay");
+
+        java.util.List<KnobFocusNavigator.FocusNode> ytMusicNodes = java.util.Arrays.asList(
+            new KnobFocusNavigator.FocusNode(0, 1513, 3968, 1679, "ytBottomWrapper"),
+            new KnobFocusNavigator.FocusNode(20, 1520, 2800, 1670, "nowPlayingTile"),
+            new KnobFocusNavigator.FocusNode(3700, 1520, 3900, 1670, "homeShortcutBtn")
+        );
+        java.util.List<KnobFocusNavigator.FocusNode> prunedYt =
+            KnobFocusNavigator.sortAndFilterNodes(ytMusicNodes, 3968, 1728);
+        ok(prunedYt.size() == 2
+                && "nowPlayingTile".equals(prunedYt.get(0).label)
+                && "homeShortcutBtn".equals(prunedYt.get(1).label),
+            "R172: Full-width bottom control bar containing >=2 buttons is pruned cleanly");
+
+        java.util.List<KnobFocusNavigator.FocusNode> nestedSingle = java.util.Arrays.asList(
+            new KnobFocusNavigator.FocusNode(100, 200, 700, 800, "singleCard"),
+            new KnobFocusNavigator.FocusNode(560, 660, 680, 780, "cardPlayFab")
+        );
+        java.util.List<KnobFocusNavigator.FocusNode> keptSingle =
+            KnobFocusNavigator.sortAndFilterNodes(nestedSingle, 3968, 1728);
+        ok(keptSingle.size() == 2,
+            "R172: Clickable card containing only 1 sub-button is preserved without over-pruning");
+
+        // 4. Zero-regression sanity check on HeadlessScreenState + 450dpi density lock
+        HeadlessScreenState hs = new HeadlessScreenState();
+        ok(hs.onSystemScreenOff(true, 1000L, HeadlessScreenState.SLEEP_REASON_POWER_BUTTON)
+                == HeadlessScreenState.Action.ENTER_HEADLESS_OFF
+                && hs.onManualToggle(true, 3000L) == HeadlessScreenState.Action.RESTORE_PHYSICAL_ON
+                && !hs.isPhysicalScreenOff(),
+            "R172: Power-button off followed by car-screen manual restore transitions cleanly");
+        DaemonRecoveryPolicy.VirtualSurfaceSpec amapDpi =
+            DaemonRecoveryPolicy.computeDensityMatchedSurface(1880, 792, 224, 450);
+        ok(amapDpi.dpi == 450,
+            "R172: Host 450dpi density matching for Amap navigation continuity remains intact");
     }
 
     private static byte[] buildLocInfoControl(String nmea) {

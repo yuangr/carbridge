@@ -31,7 +31,8 @@ public final class CarDisplayProtocol {
     public static final int PROTOCOL_VERSION_COMM_NAV_DUCK = 14;
     public static final int PROTOCOL_VERSION_ONE_CLICK_GRANT = 15;
     public static final int PROTOCOL_VERSION_HEADLESS_BRIGHTNESS_GUARD = 16;
-    public static final int PROTOCOL_VERSION = 16;
+    public static final int PROTOCOL_VERSION_FAST_HEADLESS_FOCUS = 17;
+    public static final int PROTOCOL_VERSION = 17;
 
     public static final int WAKE_MODE_FAILED = 0;
     public static final int WAKE_MODE_INDEPENDENT_GROUP = 1;

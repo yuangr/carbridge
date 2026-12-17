@@ -20,6 +20,7 @@ public final class KnobFocusNavigator {
     private static final int MIN_NODE_PX = 24;
     private static final int ROW_BAND_PX = 48;
     private static final int DEDUP_TOLERANCE_PX = 10;
+    private static final int CONTAINER_CONTAIN_TOLERANCE_PX = 12;
 
     /** Immutable bounding box of a focusable/clickable UI node on the VirtualDisplay. */
     public static final class FocusNode {
@@ -99,7 +100,30 @@ public final class KnobFocusNavigator {
                 filtered.add(clamped);
             }
         }
-        filtered.sort(new Comparator<FocusNode>() {
+        // Prune composite wrapper containers (e.g. bottom mini-player bars) that enclose >=2 smaller
+        // independent clickable child buttons so rotary/tilt focus lands directly on each button.
+        List<FocusNode> pruned = new ArrayList<>(filtered.size());
+        for (int i = 0; i < filtered.size(); i++) {
+            FocusNode a = filtered.get(i);
+            long aArea = a.area();
+            int containedChildren = 0;
+            for (int j = 0; j < filtered.size(); j++) {
+                if (i == j) continue;
+                FocusNode b = filtered.get(j);
+                if (b.left >= a.left - CONTAINER_CONTAIN_TOLERANCE_PX
+                        && b.top >= a.top - CONTAINER_CONTAIN_TOLERANCE_PX
+                        && b.right <= a.right + CONTAINER_CONTAIN_TOLERANCE_PX
+                        && b.bottom <= a.bottom + CONTAINER_CONTAIN_TOLERANCE_PX
+                        && b.area() < (aArea * 85L) / 100L) {
+                    containedChildren++;
+                    if (containedChildren >= 2) break;
+                }
+            }
+            if (containedChildren < 2) {
+                pruned.add(a);
+            }
+        }
+        pruned.sort(new Comparator<FocusNode>() {
             @Override
             public int compare(FocusNode a, FocusNode b) {
                 int rowA = a.top / ROW_BAND_PX;
@@ -110,7 +134,7 @@ public final class KnobFocusNavigator {
                 return Integer.compare(a.top, b.top);
             }
         });
-        return filtered;
+        return pruned;
     }
 
     /** Clears active focus immediately (e.g. on touch input, Home overlay open, or Back). */

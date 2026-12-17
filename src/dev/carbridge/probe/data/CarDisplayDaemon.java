@@ -12,6 +12,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.AudioAttributes;
@@ -33,6 +34,7 @@ import android.os.Parcelable;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -602,7 +604,7 @@ public final class CarDisplayDaemon {
 
     /**
      * Temporarily pauses automatic adaptive brightness ({@code screen_brightness_mode 1 -> 0}) while
-     * Display 0 is hardware-blanked. On Samsung One UI / Android 17, any {@code setDisplayBrightness}
+     * Display 0 is hardware-blanked. On high-API OEM devices (e.g. Android 17), any {@code setDisplayBrightness}
      * update from the ambient light sensor immediately flips SurfaceFlinger Display 0 from
      * {@code powerMode=OFF} back to {@code powerMode=ON}.
      */
@@ -610,6 +612,21 @@ public final class CarDisplayDaemon {
         if (savedOriginalBrightnessMode != null) {
             return false;
         }
+        try {
+            int mode = Settings.System.getInt(
+                shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, -1);
+            if (mode == 0) {
+                return false;
+            }
+            if (mode == 1) {
+                boolean ok = Settings.System.putInt(
+                    shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
+                if (ok) {
+                    savedOriginalBrightnessMode = "1";
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
         String raw = readShellOutput(1200L, "/system/bin/settings", "get", "system", "screen_brightness_mode");
         if (!DaemonRecoveryPolicy.shouldPauseAutoBrightnessForScreenOff(raw)) {
             return false;
@@ -625,33 +642,47 @@ public final class CarDisplayDaemon {
         String orig = savedOriginalBrightnessMode;
         if (orig != null) {
             savedOriginalBrightnessMode = null;
+            try {
+                int mode = Integer.parseInt(orig.trim());
+                if (Settings.System.putInt(
+                        shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, mode)) {
+                    return;
+                }
+            } catch (Throwable ignored) {}
             runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_mode", orig);
         }
     }
 
     /** Cuts or restores hardware power to Display 0 without sleeping PowerGroup 0. */
     private boolean setPhysicalDisplayPower(boolean on) {
+        return setPhysicalDisplayPowerInternal(on, false);
+    }
+
+    private boolean setPhysicalDisplayPowerInternal(boolean on, boolean skipBrightnessSettle) {
         synchronized (powerLock) {
             if (!on) {
                 boolean pausedAuto = pauseAutoBrightnessLocked();
-                if (pausedAuto) {
+                if (pausedAuto && !skipBrightnessSettle) {
                     try {
                         Thread.sleep(DaemonRecoveryPolicy.HEADLESS_BRIGHTNESS_SETTLE_DELAY_MS);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
                 }
+                boolean reflOk = setPhysicalDisplayPowerViaReflection(false);
+                boolean cmdOk = runShellCmd(2000L, "/system/bin/cmd", "display", "power-off", "0");
+                boolean ok = reflOk || cmdOk;
+                if (ok) {
+                    physicalDisplayForcedOff = true;
+                }
+                return ok;
             }
-            boolean ok = runShellCmd(2000L, "/system/bin/cmd", "display", on ? "power-reset" : "power-off", "0");
+            boolean ok = runShellCmd(2000L, "/system/bin/cmd", "display", "power-reset", "0");
             if (!ok) {
-                ok = setPhysicalDisplayPowerViaReflection(on);
+                ok = setPhysicalDisplayPowerViaReflection(true);
             }
-            if (on) {
-                physicalDisplayForcedOff = false;
-                restoreOriginalBrightnessModeLocked();
-            } else if (ok) {
-                physicalDisplayForcedOff = true;
-            }
+            physicalDisplayForcedOff = false;
+            restoreOriginalBrightnessModeLocked();
             return ok;
         }
     }
@@ -801,8 +832,17 @@ public final class CarDisplayDaemon {
                 return CarDisplayProtocol.WAKE_MODE_INDEPENDENT_GROUP;
             }
         }
-        setPhysicalDisplayPower(false);
+        synchronized (powerLock) {
+            pauseAutoBrightnessLocked();
+        }
         boolean woke = wakeUpDevice();
+        setPhysicalDisplayPowerViaReflection(false);
+        try {
+            Thread.sleep(DaemonRecoveryPolicy.HEADLESS_FAST_REASSERT_DELAY_1_MS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        setPhysicalDisplayPowerInternal(false, true);
         return woke ? CarDisplayProtocol.WAKE_MODE_SHARED_GROUP0 : CarDisplayProtocol.WAKE_MODE_FAILED;
     }
 
@@ -1758,24 +1798,29 @@ public final class CarDisplayDaemon {
         if (targetDisplay <= 0) return false;
         long now = SystemClock.uptimeMillis();
         long safeDownTime = downTime > 0 ? downTime : now;
+        boolean isHover = action == MotionEvent.ACTION_HOVER_MOVE
+            || action == MotionEvent.ACTION_HOVER_ENTER
+            || action == MotionEvent.ACTION_HOVER_EXIT;
 
         MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[] {
             new MotionEvent.PointerProperties()
         };
         props[0].id = 0;
-        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        props[0].toolType = isHover ? MotionEvent.TOOL_TYPE_MOUSE : MotionEvent.TOOL_TYPE_FINGER;
 
         MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[] {
             new MotionEvent.PointerCoords()
         };
         coords[0].x = x;
         coords[0].y = y;
-        coords[0].pressure = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) ? 0f : 1f;
+        coords[0].pressure = (isHover || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+            ? 0f : 1f;
         coords[0].size = 1f;
 
+        int source = isHover ? InputDevice.SOURCE_MOUSE : InputDevice.SOURCE_TOUCHSCREEN;
         MotionEvent ev = MotionEvent.obtain(
             safeDownTime, now, action, 1, props, coords,
-            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            0, 0, 1f, 1f, 0, 0, source, 0);
         if (ev == null) return false;
         try {
             setDisplayIdMethod.invoke(ev, targetDisplay);
@@ -2356,6 +2401,9 @@ public final class CarDisplayDaemon {
 
                 ActivityOptions opts = ActivityOptions.makeBasic();
                 opts.setLaunchDisplayId(targetDisplay);
+                try {
+                    ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class).invoke(opts, 1);
+                } catch (Throwable ignored) {}
                 Bundle bOpts = opts.toBundle();
 
                 int res = (Integer) startAct.invoke(
@@ -2363,6 +2411,7 @@ public final class CarDisplayDaemon {
                     null, SHELL_PACKAGE, intent, null, null, null,
                     0, 0, null, bOpts, -2 /* UserHandle.USER_CURRENT */);
                 if (res >= 0) {
+                    setFocusedDisplayBestEffort(targetDisplay);
                     return true;
                 }
             } catch (Throwable ignored) {}
@@ -2476,6 +2525,19 @@ public final class CarDisplayDaemon {
                 }
                 if (!moved) return false;
                 movedAcrossDisplays = true;
+                try {
+                    atm.getClass().getMethod("setTaskWindowingMode", int.class, int.class, boolean.class)
+                        .invoke(atm, matchedTaskId, 1, false);
+                } catch (Throwable t3) {
+                    try {
+                        atm.getClass().getMethod("setTaskWindowingMode", int.class, int.class)
+                            .invoke(atm, matchedTaskId, 1);
+                    } catch (Throwable ignored) {}
+                }
+                try {
+                    atm.getClass().getMethod("resizeTask", int.class, Rect.class, int.class)
+                        .invoke(atm, matchedTaskId, null, 0);
+                } catch (Throwable ignored) {}
             }
 
             boolean focused = false;
@@ -2489,13 +2551,31 @@ public final class CarDisplayDaemon {
                     Method startRecents = atm.getClass().getMethod("startActivityFromRecents", int.class, Bundle.class);
                     ActivityOptions opts = ActivityOptions.makeBasic();
                     opts.setLaunchDisplayId(targetDisplay);
+                    try {
+                        ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class).invoke(opts, 1);
+                    } catch (Throwable ignored) {}
                     startRecents.invoke(atm, matchedTaskId, opts.toBundle());
                 } catch (Throwable ignored) {}
             }
+            setFocusedDisplayBestEffort(targetDisplay);
             return true;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static void setFocusedDisplayBestEffort(int displayId) {
+        if (displayId <= 0) return;
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder wmBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "window");
+            if (wmBinder == null) return;
+            Class<?> stubClass = Class.forName("android.view.IWindowManager$Stub");
+            Object wm = stubClass.getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
+            if (wm == null) return;
+            Class<?> wmClass = Class.forName("android.view.IWindowManager");
+            wmClass.getMethod("setFocusedDisplay", int.class).invoke(wm, displayId);
+        } catch (Throwable ignored) {}
     }
 
     private final class CarDisplayBinder extends Binder {

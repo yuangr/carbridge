@@ -88,7 +88,7 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
             if (displayWindows == null || displayWindows.isEmpty()) {
                 return java.util.Collections.emptyList();
             }
-            int[] budget = new int[] { 120 };
+            int[] budget = new int[] { 600 };
             for (AccessibilityWindowInfo win : displayWindows) {
                 if (win == null) continue;
                 if (win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
@@ -109,7 +109,7 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
             int depth,
             int[] budget,
             List<KnobFocusNavigator.FocusNode> out) {
-        if (node == null || depth > 16 || budget[0] <= 0) return;
+        if (node == null || depth > 24 || budget[0] <= 0 || out.size() >= 80) return;
         budget[0]--;
         if (!node.isVisibleToUser() || !node.isEnabled()) return;
         if (node.isClickable()) {
@@ -144,7 +144,7 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
             if (allWindows == null) return false;
             List<AccessibilityWindowInfo> displayWindows = allWindows.get(displayId);
             if (displayWindows == null) return false;
-            int[] budget = new int[] { 120 };
+            int[] budget = new int[] { 600 };
             for (AccessibilityWindowInfo win : displayWindows) {
                 if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                 AccessibilityNodeInfo root = win.getRoot();
@@ -166,7 +166,7 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
             KnobFocusNavigator.FocusNode target,
             int depth,
             int[] budget) {
-        if (node == null || depth > 16 || budget[0] <= 0) return false;
+        if (node == null || depth > 24 || budget[0] <= 0) return false;
         budget[0]--;
         if (!node.isVisibleToUser() || !node.isEnabled()) return false;
         if (node.isClickable()) {

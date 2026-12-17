@@ -2537,8 +2537,24 @@ public final class CarDisplayController {
         }
         if (ok) {
             MAIN.postDelayed(() -> requestVideoSyncFrame("app_switch"), 120L);
+            if (DaemonRecoveryPolicy.shouldPreserveExistingTask(cleanPkg)) {
+                nudgeDisplayFocusHover(displayId);
+            }
         }
         return ok;
+    }
+
+    private static void nudgeDisplayFocusHover(final int displayId) {
+        if (displayId <= 0) return;
+        MAIN.postDelayed(() -> HID_ACTION_EXECUTOR.execute(() -> {
+            IBinder b = daemonBinder;
+            if (b == null || !b.pingBinder() || displayId != activeDisplayId) {
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            sendMotionLocked(b, displayId, now, MotionEvent.ACTION_HOVER_MOVE, 2f, 2f);
+            requestVideoSyncFrame("app_launch_layout");
+        }), DaemonRecoveryPolicy.APP_LAUNCH_FOCUS_NUDGE_DELAY_MS);
     }
 
     private static String resolveAutoSplitPrimaryPackage(CarDisplayLayout.SplitGeometry splitGeo) {
