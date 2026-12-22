@@ -201,6 +201,7 @@ public final class CarPlayMicProtocol {
     /** ChaCha20-Poly1305 CarPlay microphone RTP decryptor with strict monotonic nonce replay defense. */
     public static final class RtpDecryptor {
         private final SecretKeySpec keySpec;
+        private Cipher reusableCipher;
         private boolean hasLastNonce = false;
         private long lastNonce = 0L;
         private int lastSeq = -1;
@@ -217,6 +218,7 @@ public final class CarPlayMicProtocol {
                 throw new IllegalArgumentException("Input key must be 32 bytes");
             }
             this.keySpec = new SecretKeySpec(key32.clone(), "ChaCha20");
+            this.reusableCipher = CarPlayAudioStreamer.createReusableCipherOrNull();
         }
 
         /** Parses RTP v2 header length including CSRC entries and optional extension header. Returns -1 when invalid. */
@@ -255,11 +257,27 @@ public final class CarPlayMicProtocol {
 
             final byte[] plain;
             try {
-                Cipher cipher = Cipher.getInstance("ChaCha20-Poly1305");
-                cipher.init(Cipher.DECRYPT_MODE, keySpec, new IvParameterSpec(nonce12));
+                IvParameterSpec iv = new IvParameterSpec(nonce12);
+                Cipher cipher = reusableCipher;
+                boolean usingCached = (cipher != null);
+                if (cipher == null) {
+                    cipher = Cipher.getInstance("ChaCha20-Poly1305");
+                }
+                try {
+                    cipher.init(Cipher.DECRYPT_MODE, keySpec, iv);
+                } catch (GeneralSecurityException | RuntimeException initErr) {
+                    if (!usingCached) {
+                        throw initErr;
+                    }
+                    reusableCipher = null;
+                    usingCached = false;
+                    cipher = Cipher.getInstance("ChaCha20-Poly1305");
+                    cipher.init(Cipher.DECRYPT_MODE, keySpec, iv);
+                }
                 cipher.updateAAD(wire, 4, 8);
                 plain = cipher.doFinal(wire, hdrLen, cipherLen);
             } catch (GeneralSecurityException ex) {
+                reusableCipher = null;
                 rejected++;
                 return null;
             }

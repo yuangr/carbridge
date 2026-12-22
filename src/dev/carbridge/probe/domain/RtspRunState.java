@@ -124,14 +124,16 @@ public final class RtspRunState {
      * True once {@code changeModes(transferType=1 take)} arrives while a video stream is active,
      * scheduling stream-level {@code TEARDOWN} and clean reset on the control thread for re-entry.
      */
-    final java.util.concurrent.atomic.AtomicBoolean pendingStreamTeardown =
+    public final java.util.concurrent.atomic.AtomicBoolean pendingStreamTeardown =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /**
      * True while main screen was temporarily borrowed by the head unit ({@code transferType=3 borrow})
      * after video streaming started and has not yet been returned via {@code unborrow(4)}.
      */
-    final java.util.concurrent.atomic.AtomicBoolean screenBorrowed =
+    public final java.util.concurrent.atomic.AtomicBoolean screenBorrowed =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean pendingUnborrowRefresh =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /**
@@ -158,6 +160,7 @@ public final class RtspRunState {
     volatile boolean carPlayWifiAudioActive = false;
     volatile long activeMainAudioConnId = 0L;
     volatile boolean resumeMainAudioAfterTelephony = false;
+    volatile boolean resumeMediaPlaybackAfterTelephony = false;
     final java.util.concurrent.atomic.AtomicBoolean audioSetupAttempted =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicBoolean audioPumpStop =
@@ -194,7 +197,7 @@ public final class RtspRunState {
     volatile boolean navDuckSupported = true;
 
     /** CarPlay head-unit microphone uplink ({@code type=107} / {@code type=100 speechRecognition}) state. */
-    public static volatile boolean carMicUplinkEnabled = true;
+    public static volatile boolean carMicUplinkEnabled = false;
     volatile CarPlayMicProtocol.MicStreamSpec micStreamSpec;
     public final java.util.concurrent.atomic.AtomicBoolean micCaptureRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -207,6 +210,7 @@ public final class RtspRunState {
 
     /** CarPlay duplex telephony ({@code type=100 audioType=telephony}) state. */
     public static volatile boolean telephonyCallBridgeEnabled = true;
+    public static volatile boolean voipCallBridgeEnabled = true;
     volatile CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec;
     public final java.util.concurrent.atomic.AtomicBoolean telephonySetupRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -218,7 +222,24 @@ public final class RtspRunState {
 
     /** Experimental secondary cluster map ({@code type=111 / altScreen}) state. */
     public static volatile boolean clusterMapAltScreenEnabled = false;
+    public static volatile boolean clusterNavCardOnly = true;
+    public static volatile boolean altScreenStripSpsPps = false;
     volatile boolean altScreenFeatureNegotiated = false;
+    volatile boolean uiContextFeatureNegotiated = false;
+    volatile boolean keepAliveSendStatsAsBody = true;
+    public final java.util.concurrent.atomic.AtomicBoolean turnByTurnActive =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    volatile boolean lastSentTurnByTurnMode = false;
+    public final java.util.concurrent.atomic.AtomicBoolean pendingTurnByTurnModesChanged =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean primaryIsMapApp =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean pendingMapsUiContext =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    volatile String lastSentUiContextUrl = null;
+    volatile long lastSentUiContextMainConnId = -1L;
+    volatile String lastFeedbackStatsSummary = null;
+    volatile long lastFeedbackStatsLogMs = 0L;
     public volatile String altDisplayUuid;
     volatile int altDisplayWidth = 0;
     volatile int altDisplayHeight = 0;
@@ -228,11 +249,17 @@ public final class RtspRunState {
     public volatile int altSafeAreaWidth = 0;
     public volatile int altSafeAreaHeight = 0;
     public volatile ClusterMapLayout.ShowUiOptions altShowUiOptions = ClusterMapLayout.ShowUiOptions.DEFAULT;
-    final java.util.concurrent.atomic.AtomicBoolean altScreenSetupAttempted =
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenSetupAttempted =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    final java.util.concurrent.atomic.AtomicBoolean altScreenSuggestUiSent =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenShowUiReceived =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenActive =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenPaused =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenIdrResetRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenStopRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -242,9 +269,17 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenTeardownPending =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenClosedByPeer =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicInteger altScreenReconnectAttempts =
+        new java.util.concurrent.atomic.AtomicInteger(0);
+    public final java.util.concurrent.atomic.AtomicLong altScreenReconnectNotBeforeMs =
+        new java.util.concurrent.atomic.AtomicLong(0L);
     final java.util.concurrent.atomic.AtomicInteger activeAltVideoPort =
         new java.util.concurrent.atomic.AtomicInteger(0);
     final java.util.concurrent.atomic.AtomicReference<java.net.Socket> activeAltVideoTcp =
+        new java.util.concurrent.atomic.AtomicReference<>(null);
+    final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch> activeAltPumpExitLatch =
         new java.util.concurrent.atomic.AtomicReference<>(null);
     final java.util.concurrent.atomic.AtomicReference<VideoStreamCipher> activeAltVideoCipher =
         new java.util.concurrent.atomic.AtomicReference<>(null);

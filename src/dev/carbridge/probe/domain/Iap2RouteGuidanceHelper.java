@@ -7,8 +7,10 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -24,6 +26,10 @@ public final class Iap2RouteGuidanceHelper {
     public static final int MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE = 0x5202;
     public static final int MSG_STOP_ROUTE_GUIDANCE_UPDATES = 0x5203;
     public static final int MSG_ROUTE_GUIDANCE_LANE_GUIDANCE_UPDATE = 0x5204;
+
+    // 0x1D01 IdentificationInformation TLV IDs
+    public static final int IDENT_PARAM_MESSAGES_RECEIVED_FROM_DEVICE = 0x0007;
+    public static final int IDENT_PARAM_ROUTE_GUIDANCE_COMPONENT = 0x001E;
 
     // 0x5200 StartRouteGuidanceUpdates TLV IDs
     public static final int START_TLV_COMPONENT_ID = 0x0000;
@@ -60,10 +66,11 @@ public final class Iap2RouteGuidanceHelper {
     public static final int LANE_TLV_LANE_INFO = 0x0002;
     public static final int LANE_TLV_DESCRIPTION = 0x0003;
 
-    // Nested LaneInfo sub-TLV IDs inside 0x5204 / 0x0002
+    // Nested LaneInfo sub-TLV IDs inside 0x5204 / 0x0002 (Apple iAP2 spec)
     public static final int LANE_INFO_TLV_POSITION = 0x0000;
-    public static final int LANE_INFO_TLV_ANGLES = 0x0001;
-    public static final int LANE_INFO_TLV_STATUS = 0x0002;
+    public static final int LANE_INFO_TLV_STATUS = 0x0001;
+    public static final int LANE_INFO_TLV_ANGLES = 0x0002;
+    public static final int LANE_INFO_TLV_HIGHLIGHTED_ANGLE = 0x0003;
 
     public static final int LANE_STATUS_NOT_GOOD = 0;
     public static final int LANE_STATUS_GOOD = 1;
@@ -141,6 +148,153 @@ public final class Iap2RouteGuidanceHelper {
     private static final int MAX_UTF8_FIELD_BYTES = 128;
 
     private Iap2RouteGuidanceHelper() {}
+
+    /** Parsed numeric capabilities from {@code 0x1D01} TLV {@code 0x001E RouteGuidanceDisplayComponent}. */
+    public static final class RouteGuidanceComponentCaps {
+        public final int componentId;
+        public final int maxCurrentRoadBytes;
+        public final int maxDestinationBytes;
+        public final int maxAfterRoadBytes;
+        public final int maxManeuverDescBytes;
+        public final int maneuverCapacity;
+        public final int laneGuidanceCapacity;
+
+        public RouteGuidanceComponentCaps(
+                int componentId,
+                int maxCurrentRoadBytes,
+                int maxDestinationBytes,
+                int maxAfterRoadBytes,
+                int maxManeuverDescBytes,
+                int maneuverCapacity,
+                int laneGuidanceCapacity) {
+            this.componentId = componentId;
+            this.maxCurrentRoadBytes = maxCurrentRoadBytes;
+            this.maxDestinationBytes = maxDestinationBytes;
+            this.maxAfterRoadBytes = maxAfterRoadBytes;
+            this.maxManeuverDescBytes = maxManeuverDescBytes;
+            this.maneuverCapacity = maneuverCapacity;
+            this.laneGuidanceCapacity = laneGuidanceCapacity;
+        }
+
+        public String sanitizedSummary() {
+            return "comp=" + componentId
+                + " roadMax=" + maxCurrentRoadBytes
+                + " dstMax=" + maxDestinationBytes
+                + " afterMax=" + maxAfterRoadBytes
+                + " descMax=" + maxManeuverDescBytes
+                + " manCap=" + maneuverCapacity
+                + " laneCap=" + laneGuidanceCapacity;
+        }
+    }
+
+    /**
+     * Extracts numeric {@code RouteGuidanceDisplayComponent} ({@code 0x001E}) limits from a
+     * complete {@code 0x1D01 IdentificationInformation} control message without retaining names.
+     */
+    public static Map<Integer, RouteGuidanceComponentCaps> parseRouteGuidanceCapsFromIdentification(
+            byte[] data, int offset, int size) {
+        if (data == null || offset < 0 || size < 6 || offset > data.length - size) {
+            return Collections.emptyMap();
+        }
+        if ((data[offset] & 0xFF) != 0x40 || (data[offset + 1] & 0xFF) != 0x40) {
+            return Collections.emptyMap();
+        }
+        int msgId = ((data[offset + 4] & 0xFF) << 8) | (data[offset + 5] & 0xFF);
+        if (msgId != 0x1D01) {
+            return Collections.emptyMap();
+        }
+        int declared = ((data[offset + 2] & 0xFF) << 8) | (data[offset + 3] & 0xFF);
+        int limit = offset + Math.min(size, declared);
+        int pos = offset + 6;
+        Map<Integer, RouteGuidanceComponentCaps> out = new LinkedHashMap<>();
+        while (pos + 4 <= limit) {
+            int tlvLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
+            int tlvId = ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
+            if (tlvLen < 4 || pos + tlvLen > limit) {
+                break;
+            }
+            if (tlvId == IDENT_PARAM_ROUTE_GUIDANCE_COMPONENT && out.size() < 8) {
+                RouteGuidanceComponentCaps caps = parseRouteGuidanceComponentSubTlvs(data, pos + 4, tlvLen - 4);
+                if (caps != null) {
+                    out.put(caps.componentId, caps);
+                }
+            }
+            pos += tlvLen;
+        }
+        return out.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(out);
+    }
+
+    /**
+     * Extracts {@code MessagesReceivedFromDevice} ({@code 0x0007}) uint16 message IDs from a complete
+     * {@code 0x1D01 IdentificationInformation} control message. Returns {@code null} when TLV
+     * {@code 0x0007} is absent (distinct from an explicitly empty allowlist).
+     */
+    public static java.util.Set<Integer> parseDeclaredReceiveMessageIdsFromIdentification(
+            byte[] data, int offset, int size) {
+        if (data == null || offset < 0 || size < 6 || offset > data.length - size) {
+            return null;
+        }
+        if ((data[offset] & 0xFF) != 0x40 || (data[offset + 1] & 0xFF) != 0x40) {
+            return null;
+        }
+        int msgId = ((data[offset + 4] & 0xFF) << 8) | (data[offset + 5] & 0xFF);
+        if (msgId != 0x1D01) {
+            return null;
+        }
+        int declared = ((data[offset + 2] & 0xFF) << 8) | (data[offset + 3] & 0xFF);
+        int limit = offset + Math.min(size, declared);
+        int pos = offset + 6;
+        boolean found = false;
+        java.util.Set<Integer> out = new java.util.LinkedHashSet<>();
+        while (pos + 4 <= limit) {
+            int tlvLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
+            int tlvId = ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
+            if (tlvLen < 4 || pos + tlvLen > limit) {
+                break;
+            }
+            if (tlvId == IDENT_PARAM_MESSAGES_RECEIVED_FROM_DEVICE) {
+                found = true;
+                int valStart = pos + 4;
+                int valEnd = pos + tlvLen;
+                for (int p = valStart; p + 1 < valEnd && out.size() < 256; p += 2) {
+                    int idVal = ((data[p] & 0xFF) << 8) | (data[p + 1] & 0xFF);
+                    out.add(idVal);
+                }
+            }
+            pos += tlvLen;
+        }
+        if (!found) return null;
+        return out.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(out);
+    }
+
+    private static RouteGuidanceComponentCaps parseRouteGuidanceComponentSubTlvs(byte[] data, int offset, int size) {
+        int end = offset + size;
+        int pos = offset;
+        int compId = -1, roadMax = -1, dstMax = -1, afterMax = -1, descMax = -1, manCap = -1, laneCap = -1;
+        while (pos + 4 <= end) {
+            int subLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
+            int subId = ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
+            if (subLen < 4 || pos + subLen > end) {
+                return null;
+            }
+            if (subLen == 6) {
+                int val = ((data[pos + 4] & 0xFF) << 8) | (data[pos + 5] & 0xFF);
+                switch (subId) {
+                    case 0: compId = val; break;
+                    case 2: roadMax = val; break;
+                    case 3: dstMax = val; break;
+                    case 4: afterMax = val; break;
+                    case 5: descMax = val; break;
+                    case 6: manCap = val; break;
+                    case 8: laneCap = val; break;
+                    default: break;
+                }
+            }
+            pos += subLen;
+        }
+        if (compId < 0) return null;
+        return new RouteGuidanceComponentCaps(compId, roadMax, dstMax, afterMax, descMax, manCap, laneCap);
+    }
 
     /** Parsed subscription parameters from an accessory {@code 0x5200 StartRouteGuidanceUpdates}. */
     public static final class StartSubscription {
@@ -237,6 +391,9 @@ public final class Iap2RouteGuidanceHelper {
         public final long updatedAtElapsedMs;
         public final SecondaryManeuver secondaryManeuver;
         public final List<LaneInfo> lanes;
+        public final List<SecondaryManeuver> routeSegments;
+        public final int currentSegmentIndex;
+        public final long routePathId;
 
         public RouteGuidanceSnapshot(
                 int routeState,
@@ -256,7 +413,7 @@ public final class Iap2RouteGuidanceHelper {
             this(routeState, maneuverState, maneuverType, junctionType, roundaboutExitNum,
                 currentRoadName, afterRoadName, destinationName, sourceName,
                 segRemainDisM, routeRemainDisM, routeRemainTimeSec, etaEpochSec, updatedAtElapsedMs,
-                null, Collections.emptyList());
+                null, Collections.emptyList(), Collections.emptyList(), -1, -1L);
         }
 
         public RouteGuidanceSnapshot(
@@ -276,6 +433,32 @@ public final class Iap2RouteGuidanceHelper {
                 long updatedAtElapsedMs,
                 SecondaryManeuver secondaryManeuver,
                 List<LaneInfo> lanes) {
+            this(routeState, maneuverState, maneuverType, junctionType, roundaboutExitNum,
+                currentRoadName, afterRoadName, destinationName, sourceName,
+                segRemainDisM, routeRemainDisM, routeRemainTimeSec, etaEpochSec, updatedAtElapsedMs,
+                secondaryManeuver, lanes, Collections.emptyList(), -1, -1L);
+        }
+
+        public RouteGuidanceSnapshot(
+                int routeState,
+                int maneuverState,
+                int maneuverType,
+                int junctionType,
+                int roundaboutExitNum,
+                String currentRoadName,
+                String afterRoadName,
+                String destinationName,
+                String sourceName,
+                int segRemainDisM,
+                int routeRemainDisM,
+                int routeRemainTimeSec,
+                long etaEpochSec,
+                long updatedAtElapsedMs,
+                SecondaryManeuver secondaryManeuver,
+                List<LaneInfo> lanes,
+                List<SecondaryManeuver> routeSegments,
+                int currentSegmentIndex,
+                long routePathId) {
             this.routeState = routeState;
             this.maneuverState = maneuverState;
             this.maneuverType = maneuverType;
@@ -295,6 +478,11 @@ public final class Iap2RouteGuidanceHelper {
             this.lanes = (lanes != null && !lanes.isEmpty())
                 ? Collections.unmodifiableList(new ArrayList<>(lanes))
                 : Collections.emptyList();
+            this.routeSegments = (routeSegments != null && !routeSegments.isEmpty())
+                ? Collections.unmodifiableList(new ArrayList<>(routeSegments))
+                : Collections.emptyList();
+            this.currentSegmentIndex = currentSegmentIndex >= 0 ? currentSegmentIndex : -1;
+            this.routePathId = routePathId > 0L ? routePathId : -1L;
         }
 
         public static RouteGuidanceSnapshot idle() {
@@ -595,29 +783,39 @@ public final class Iap2RouteGuidanceHelper {
     }
 
     /**
-     * Builds a bare iAP2 Control Session payload ({@code 40 40 [len] 52 02 ...}) for
-     * {@code RouteGuidanceManeuverUpdate (0x5202)}.
+     * Builds a bare iAP2 Control Session payload ({@code 40 40 [len] 52 02 ...}) for the primary
+     * {@code RouteGuidanceManeuverUpdate (0x5202)} slot (fields {@code 0x00..0x04} only).
      */
     public static byte[] buildManeuverUpdateControlPayload(
             int componentId,
             int maneuverIndex,
             RouteGuidanceSnapshot snap) {
+        return buildManeuverUpdateControlPayload(componentId, maneuverIndex, snap, null);
+    }
+
+    /**
+     * Builds a primary {@code RouteGuidanceManeuverUpdate (0x5202)} respecting peer {@code 0x001E}
+     * UTF-8 byte limits when declared.
+     */
+    public static byte[] buildManeuverUpdateControlPayload(
+            int componentId,
+            int maneuverIndex,
+            RouteGuidanceSnapshot snap,
+            RouteGuidanceComponentCaps caps) {
         RouteGuidanceSnapshot eff = snap != null ? snap : RouteGuidanceSnapshot.idle();
         ByteArrayOutputStream params = new ByteArrayOutputStream(192);
         writeU16Tlv(params, MAN_TLV_COMPONENT_ID, componentId > 0 ? componentId : 1);
         writeU16Tlv(params, MAN_TLV_INDEX, Math.max(0, maneuverIndex));
 
-        String desc = buildManeuverDescription(eff.maneuverType, eff.roundaboutExitNum, eff.afterRoadName);
-        writeUtf8Tlv(params, MAN_TLV_DESCRIPTION, desc);
-        writeU8Tlv(params, MAN_TLV_TYPE, eff.maneuverType);
-        if (!eff.afterRoadName.isEmpty()) {
-            writeUtf8Tlv(params, MAN_TLV_AFTER_ROAD_NAME, eff.afterRoadName);
+        if (caps == null || caps.maxManeuverDescBytes != 0) {
+            String desc = buildManeuverDescription(eff.maneuverType, eff.roundaboutExitNum, eff.afterRoadName);
+            writeUtf8Tlv(params, MAN_TLV_DESCRIPTION, desc, caps != null ? caps.maxManeuverDescBytes : -1);
         }
-        writeU32Tlv(params, MAN_TLV_DISTANCE_BETWEEN, eff.segRemainDisM);
-        writeUtf8Tlv(params, MAN_TLV_DISTANCE_STRING, formatDistanceValueString(eff.segRemainDisM));
-        writeU8Tlv(params, MAN_TLV_DISTANCE_UNITS, selectDistanceUnit(eff.segRemainDisM));
-        writeU8Tlv(params, MAN_TLV_DRIVING_SIDE, 0);
-        writeU8Tlv(params, MAN_TLV_JUNCTION_TYPE, eff.junctionType);
+        writeU8Tlv(params, MAN_TLV_TYPE, eff.maneuverType);
+        if (!eff.afterRoadName.isEmpty() && (caps == null || caps.maxAfterRoadBytes != 0)) {
+            writeUtf8Tlv(params, MAN_TLV_AFTER_ROAD_NAME, eff.afterRoadName,
+                caps != null ? caps.maxAfterRoadBytes : -1);
+        }
 
         return wrapControlHeader(MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE, params.toByteArray());
     }
@@ -762,11 +960,22 @@ public final class Iap2RouteGuidanceHelper {
     }
 
     private static void writeUtf8Tlv(ByteArrayOutputStream out, int paramId, String text) {
+        writeUtf8Tlv(out, paramId, text, -1);
+    }
+
+    private static void writeUtf8Tlv(
+            ByteArrayOutputStream out, int paramId, String text, int maxBytesIncludingNul) {
         String s = text != null ? text : "";
+        int effectiveCap = maxBytesIncludingNul > 0
+            ? Math.min(MAX_UTF8_FIELD_BYTES, maxBytesIncludingNul - 1)
+            : MAX_UTF8_FIELD_BYTES;
+        if (effectiveCap < 0) {
+            effectiveCap = 0;
+        }
         byte[] raw = s.getBytes(StandardCharsets.UTF_8);
         int copyLen = raw.length;
-        if (copyLen > MAX_UTF8_FIELD_BYTES) {
-            copyLen = MAX_UTF8_FIELD_BYTES;
+        if (copyLen > effectiveCap) {
+            copyLen = effectiveCap;
             while (copyLen > 0 && (raw[copyLen] & 0xC0) == 0x80) {
                 copyLen--;
             }
@@ -780,29 +989,39 @@ public final class Iap2RouteGuidanceHelper {
     }
 
     /**
-     * Builds a secondary {@code RouteGuidanceManeuverUpdate (0x5202)} previewing the turn after next.
+     * Builds a secondary {@code RouteGuidanceManeuverUpdate (0x5202)} previewing the turn after next
+     * (fields {@code 0x00..0x03} plus inter-maneuver distance {@code 0x05..0x07}).
      */
     public static byte[] buildSecondaryManeuverUpdateControlPayload(
             int componentId,
             int maneuverIndex,
             SecondaryManeuver sec) {
+        return buildSecondaryManeuverUpdateControlPayload(componentId, maneuverIndex, sec, null);
+    }
+
+    /**
+     * Builds a secondary {@code RouteGuidanceManeuverUpdate (0x5202)} respecting peer {@code 0x001E}
+     * UTF-8 byte limits when declared.
+     */
+    public static byte[] buildSecondaryManeuverUpdateControlPayload(
+            int componentId,
+            int maneuverIndex,
+            SecondaryManeuver sec,
+            RouteGuidanceComponentCaps caps) {
         if (sec == null) {
-            return buildManeuverUpdateControlPayload(componentId, maneuverIndex, RouteGuidanceSnapshot.idle());
+            return buildManeuverUpdateControlPayload(componentId, maneuverIndex, RouteGuidanceSnapshot.idle(), caps);
         }
         ByteArrayOutputStream params = new ByteArrayOutputStream(192);
         writeU16Tlv(params, MAN_TLV_COMPONENT_ID, componentId > 0 ? componentId : 1);
         writeU16Tlv(params, MAN_TLV_INDEX, Math.max(0, maneuverIndex));
-        String desc = buildManeuverDescription(sec.maneuverType, sec.roundaboutExitNum, sec.afterRoadName);
-        writeUtf8Tlv(params, MAN_TLV_DESCRIPTION, desc);
-        writeU8Tlv(params, MAN_TLV_TYPE, sec.maneuverType);
-        if (!sec.afterRoadName.isEmpty()) {
-            writeUtf8Tlv(params, MAN_TLV_AFTER_ROAD_NAME, sec.afterRoadName);
+        if (caps == null || caps.maxManeuverDescBytes != 0) {
+            String desc = buildManeuverDescription(sec.maneuverType, sec.roundaboutExitNum, sec.afterRoadName);
+            writeUtf8Tlv(params, MAN_TLV_DESCRIPTION, desc, caps != null ? caps.maxManeuverDescBytes : -1);
         }
+        writeU8Tlv(params, MAN_TLV_TYPE, sec.maneuverType);
         writeU32Tlv(params, MAN_TLV_DISTANCE_BETWEEN, sec.distanceBetweenM);
         writeUtf8Tlv(params, MAN_TLV_DISTANCE_STRING, formatDistanceValueString(sec.distanceBetweenM));
         writeU8Tlv(params, MAN_TLV_DISTANCE_UNITS, selectDistanceUnit(sec.distanceBetweenM));
-        writeU8Tlv(params, MAN_TLV_DRIVING_SIDE, 0);
-        writeU8Tlv(params, MAN_TLV_JUNCTION_TYPE, sec.junctionType);
         return wrapControlHeader(MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE, params.toByteArray());
     }
 
@@ -825,10 +1044,13 @@ public final class Iap2RouteGuidanceHelper {
                 if (lane == null) continue;
                 ByteArrayOutputStream laneGroup = new ByteArrayOutputStream(48);
                 writeU16Tlv(laneGroup, LANE_INFO_TLV_POSITION, lane.position);
+                writeU8Tlv(laneGroup, LANE_INFO_TLV_STATUS, lane.status);
                 for (int angle : lane.angles) {
                     writeS16Tlv(laneGroup, LANE_INFO_TLV_ANGLES, angle);
                 }
-                writeU8Tlv(laneGroup, LANE_INFO_TLV_STATUS, lane.status);
+                if (lane.status != LANE_STATUS_NOT_GOOD && lane.angles.length == 1) {
+                    writeS16Tlv(laneGroup, LANE_INFO_TLV_HIGHLIGHTED_ANGLE, lane.angles[0]);
+                }
                 writeTlv(params, LANE_TLV_LANE_INFO, laneGroup.toByteArray());
             }
         }
@@ -840,7 +1062,7 @@ public final class Iap2RouteGuidanceHelper {
 
     /**
      * Extended {@code RouteGuidanceUpdate (0x5201)} builder supporting dual-maneuver indices,
-     * {@code 0x5204} lane guidance binding, and BMW MGU22's strict 4-field metadata gate
+     * {@code 0x5204} lane guidance binding, and BMW MGU22/MGU-59's strict 4-field metadata gate
      * ({@code 0x05} ETA + {@code 0x07} remDis + {@code 0x08} distStr + {@code 0x09} distUnit).
      */
     public static byte[] buildRouteGuidanceUpdateControlPayload(
@@ -851,46 +1073,72 @@ public final class Iap2RouteGuidanceHelper {
             RouteGuidanceSnapshot snap,
             boolean includeSourceName,
             boolean includeSourceSupports) {
+        return buildRouteGuidanceUpdateControlPayload(
+            componentId, maneuverIndex, secondaryManeuverIndex, laneGuidanceIndex,
+            snap, includeSourceName, includeSourceSupports, false, null);
+    }
+
+    /**
+     * BMW MGU22/MGU-59 aligned {@code RouteGuidanceUpdate (0x5201)} builder: omits {@code 0x02}/
+     * {@code 0x0F}, emits {@code 0x0E} (count) strictly before {@code 0x0D} (list), enforces
+     * {@code 0x001E} byte limits, and optionally clears previously published lane guidance.
+     */
+    public static byte[] buildRouteGuidanceUpdateControlPayload(
+            int componentId,
+            int maneuverIndex,
+            int secondaryManeuverIndex,
+            int laneGuidanceIndex,
+            RouteGuidanceSnapshot snap,
+            boolean includeSourceName,
+            boolean includeSourceSupports,
+            boolean clearPublishedLanes,
+            RouteGuidanceComponentCaps caps) {
         RouteGuidanceSnapshot eff = snap != null ? snap : RouteGuidanceSnapshot.idle();
         ByteArrayOutputStream params = new ByteArrayOutputStream(256);
         writeU16Tlv(params, RGD_TLV_COMPONENT_ID, componentId > 0 ? componentId : 1);
         writeU8Tlv(params, RGD_TLV_ROUTE_GUIDANCE_STATE, eff.routeState);
 
         if (eff.isActiveRoute()) {
-            writeU8Tlv(params, RGD_TLV_MANEUVER_STATE, eff.maneuverState);
-            if (!eff.currentRoadName.isEmpty()) {
-                writeUtf8Tlv(params, RGD_TLV_CURRENT_ROAD_NAME, eff.currentRoadName);
+            if (!eff.currentRoadName.isEmpty() && (caps == null || caps.maxCurrentRoadBytes != 0)) {
+                writeUtf8Tlv(params, RGD_TLV_CURRENT_ROAD_NAME, eff.currentRoadName,
+                    caps != null ? caps.maxCurrentRoadBytes : -1);
             }
-            if (!eff.destinationName.isEmpty()) {
-                writeUtf8Tlv(params, RGD_TLV_DESTINATION_NAME, eff.destinationName);
+            if (!eff.destinationName.isEmpty() && (caps == null || caps.maxDestinationBytes != 0)) {
+                writeUtf8Tlv(params, RGD_TLV_DESTINATION_NAME, eff.destinationName,
+                    caps != null ? caps.maxDestinationBytes : -1);
             }
-            // BMW MGU22 firmware activates HUD guidance only when all 4 fields (0x05, 0x07, 0x08, 0x09) are present.
+            // BMW MGU22/MGU-59 firmware activates HUD guidance only when all 4 fields (0x05, 0x07, 0x08, 0x09) are present.
             long effEta = eff.etaEpochSec > 0L ? eff.etaEpochSec : Math.max(1L, eff.routeRemainTimeSec);
             writeU64Tlv(params, RGD_TLV_ETA, effEta);
             writeU64Tlv(params, RGD_TLV_TIME_REMAINING, eff.routeRemainTimeSec);
             writeU32Tlv(params, RGD_TLV_DISTANCE_REMAINING, eff.routeRemainDisM);
             writeUtf8Tlv(params, RGD_TLV_DISTANCE_STRING, formatDistanceValueString(eff.routeRemainDisM));
             writeU8Tlv(params, RGD_TLV_DISTANCE_UNITS, selectDistanceUnit(eff.routeRemainDisM));
-            writeU32Tlv(params, RGD_TLV_DIST_TO_MANEUVER, eff.segRemainDisM);
-            writeUtf8Tlv(params, RGD_TLV_DIST_TO_MANEUVER_STRING, formatDistanceValueString(eff.segRemainDisM));
-            writeU8Tlv(params, RGD_TLV_DIST_TO_MANEUVER_UNITS, selectDistanceUnit(eff.segRemainDisM));
-            if (secondaryManeuverIndex >= 0 && eff.hasSecondaryManeuver()) {
+            if (maneuverIndex < 0) {
+                writeU16Tlv(params, RGD_TLV_MANEUVER_COUNT, 0);
+                writeTlv(params, RGD_TLV_MANEUVER_LIST, new byte[0]);
+            } else if (secondaryManeuverIndex >= 0 && eff.hasSecondaryManeuver()) {
                 int pIdx = Math.max(0, maneuverIndex);
                 int sIdx = Math.max(0, secondaryManeuverIndex);
+                writeU16Tlv(params, RGD_TLV_MANEUVER_COUNT, 2);
                 writeTlv(params, RGD_TLV_MANEUVER_LIST, new byte[] {
                     (byte) ((pIdx >>> 8) & 0xFF), (byte) (pIdx & 0xFF),
                     (byte) ((sIdx >>> 8) & 0xFF), (byte) (sIdx & 0xFF)
                 });
-                writeU16Tlv(params, RGD_TLV_MANEUVER_COUNT, 2);
             } else {
-                writeU16Tlv(params, RGD_TLV_MANEUVER_LIST, Math.max(0, maneuverIndex));
                 writeU16Tlv(params, RGD_TLV_MANEUVER_COUNT, 1);
+                writeU16Tlv(params, RGD_TLV_MANEUVER_LIST, Math.max(0, maneuverIndex));
             }
-            writeU8Tlv(params, RGD_TLV_VISIBLE_IN_APP, 1);
+            writeU32Tlv(params, RGD_TLV_DIST_TO_MANEUVER, eff.segRemainDisM);
+            writeUtf8Tlv(params, RGD_TLV_DIST_TO_MANEUVER_STRING, formatDistanceValueString(eff.segRemainDisM));
+            writeU8Tlv(params, RGD_TLV_DIST_TO_MANEUVER_UNITS, selectDistanceUnit(eff.segRemainDisM));
             if (laneGuidanceIndex >= 0 && eff.hasLaneGuidance()) {
                 writeU16Tlv(params, RGD_TLV_LANE_GUIDANCE_INDEX, Math.max(0, laneGuidanceIndex));
                 writeU16Tlv(params, RGD_TLV_LANE_GUIDANCE_TOTAL_COUNT, 1);
                 writeU8Tlv(params, RGD_TLV_LANE_GUIDANCE_SHOWING, 1);
+            } else if (clearPublishedLanes) {
+                writeU16Tlv(params, RGD_TLV_LANE_GUIDANCE_TOTAL_COUNT, 0);
+                writeU8Tlv(params, RGD_TLV_LANE_GUIDANCE_SHOWING, 0);
             }
             if (includeSourceName) {
                 writeUtf8Tlv(params, RGD_TLV_SOURCE_NAME, eff.sourceName);
@@ -899,9 +1147,12 @@ public final class Iap2RouteGuidanceHelper {
                 writeU8Tlv(params, RGD_TLV_SOURCE_SUPPORTS_RG, 1);
             }
         } else {
-            writeTlv(params, RGD_TLV_MANEUVER_LIST, new byte[0]);
             writeU16Tlv(params, RGD_TLV_MANEUVER_COUNT, 0);
-            writeU8Tlv(params, RGD_TLV_VISIBLE_IN_APP, 0);
+            writeTlv(params, RGD_TLV_MANEUVER_LIST, new byte[0]);
+            if (clearPublishedLanes) {
+                writeU16Tlv(params, RGD_TLV_LANE_GUIDANCE_TOTAL_COUNT, 0);
+                writeU8Tlv(params, RGD_TLV_LANE_GUIDANCE_SHOWING, 0);
+            }
             if (includeSourceName) {
                 writeUtf8Tlv(params, RGD_TLV_SOURCE_NAME, eff.sourceName);
             }
@@ -929,6 +1180,206 @@ public final class Iap2RouteGuidanceHelper {
             return effAuto;
         }
         return effLink.routeState != ROUTE_STATE_NO_ROUTE_SET ? effLink : effAuto;
+    }
+
+    /**
+     * Three-way selector that preserves Amap Auto / AmapLink priority and falls back to a fresh
+     * parsed navigation notification snapshot when neither primary IPC source is active.
+     */
+    public static RouteGuidanceSnapshot selectFresherSnapshot(
+            RouteGuidanceSnapshot autoSnap,
+            RouteGuidanceSnapshot linkSnap,
+            RouteGuidanceSnapshot notifSnap,
+            long nowElapsedMs) {
+        RouteGuidanceSnapshot primary = selectFresherSnapshot(autoSnap, linkSnap, nowElapsedMs);
+        if (primary.isActiveRoute()) {
+            return primary;
+        }
+        RouteGuidanceSnapshot effNotif = resolveFreshSnapshot(notifSnap, nowElapsedMs);
+        if (effNotif.isActiveRoute()) {
+            return effNotif;
+        }
+        return primary;
+    }
+
+    private static final Pattern NOTIF_DIST_PATTERN =
+        Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(公里|千米|km|米|m)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NOTIF_REMAIN_DIST_PATTERN =
+        Pattern.compile("(?:剩余|全程)\\s*(\\d+(?:\\.\\d+)?)\\s*(公里|千米|km|米|m)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NOTIF_TIME_PATTERN =
+        Pattern.compile("(?:(\\d+)\\s*小时(?:\\s*(\\d+)\\s*分(?:钟)?)?)|(?:(\\d+)\\s*分(?:钟)?)");
+    private static final Pattern NOTIF_ROAD_PATTERN =
+        Pattern.compile("(?:进入|沿|前往)\\s*([^\\s,，。；;、()（）·|]+)");
+
+    /**
+     * Parses Chinese turn-by-turn text from Amap navigation notifications as a zero-IPC fallback
+     * when {@code AmapLinkService} binding is rejected or unavailable. Returns {@code null} for
+     * non-navigation notifications.
+     */
+    public static RouteGuidanceSnapshot parseAmapNavigationNotification(
+            String title,
+            String text,
+            String bigText,
+            String subText,
+            long nowElapsedMs,
+            long nowWallMs) {
+        return parseNavigationNotification(
+            title, text, bigText, subText, DEFAULT_SOURCE_NAME, nowElapsedMs, nowWallMs);
+    }
+
+    /**
+     * Parses Chinese turn-by-turn text from navigation notifications (e.g. Amap / Baidu Map) as a
+     * zero-IPC fallback when {@code AmapLinkService} binding is rejected or unavailable. Returns
+     * {@code null} for non-navigation notifications.
+     */
+    public static RouteGuidanceSnapshot parseNavigationNotification(
+            String title,
+            String text,
+            String bigText,
+            String subText,
+            String sourceName,
+            long nowElapsedMs,
+            long nowWallMs) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : new String[] { title, text, bigText, subText }) {
+            if (part == null) continue;
+            String t = part.replace('\n', ' ').replace('\r', ' ').trim();
+            if (!t.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(t);
+            }
+        }
+        if (sb.length() == 0) return null;
+        String combined = sb.toString();
+
+        int manType = -1;
+        if (combined.contains("到达目的地") || combined.contains("到达终点")) {
+            manType = MAN_TYPE_ARRIVE_AT_DESTINATION;
+        } else if (combined.contains("向右前方") || combined.contains("右前方")) {
+            manType = MAN_TYPE_SLIGHT_RIGHT_TURN;
+        } else if (combined.contains("向左前方") || combined.contains("左前方")) {
+            manType = MAN_TYPE_SLIGHT_LEFT_TURN;
+        } else if (combined.contains("右后方")) {
+            manType = MAN_TYPE_SHARP_RIGHT_TURN;
+        } else if (combined.contains("左后方")) {
+            manType = MAN_TYPE_SHARP_LEFT_TURN;
+        } else if (combined.contains("调头") || combined.contains("掉头")) {
+            manType = MAN_TYPE_U_TURN;
+        } else if (combined.contains("进入环岛") || combined.contains("环岛")) {
+            manType = MAN_TYPE_ENTER_ROUNDABOUT;
+        } else if (combined.contains("靠左")) {
+            manType = MAN_TYPE_KEEP_LEFT;
+        } else if (combined.contains("靠右")) {
+            manType = MAN_TYPE_KEEP_RIGHT;
+        } else if (combined.contains("左转") || combined.contains("向左")) {
+            manType = MAN_TYPE_LEFT_TURN;
+        } else if (combined.contains("右转") || combined.contains("向右")) {
+            manType = MAN_TYPE_RIGHT_TURN;
+        } else if (combined.contains("下高速") || combined.contains("驶出") || combined.contains("出口")) {
+            manType = MAN_TYPE_OFF_RAMP;
+        } else if (combined.contains("上高速") || combined.contains("驶入")) {
+            manType = MAN_TYPE_ON_RAMP;
+        } else if (combined.contains("直行") || combined.contains("继续沿")) {
+            manType = MAN_TYPE_STRAIGHT_AHEAD;
+        }
+        if (manType < 0) return null;
+
+        int routeRemainDisM = 0;
+        Matcher remM = NOTIF_REMAIN_DIST_PATTERN.matcher(combined);
+        if (remM.find()) {
+            routeRemainDisM = parseDistanceMeters(remM.group(1), remM.group(2));
+        }
+
+        int segRemainDisM = 0;
+        Matcher distM = NOTIF_DIST_PATTERN.matcher(combined);
+        while (distM.find()) {
+            int start = distM.start();
+            String prefix = combined.substring(Math.max(0, start - 4), start);
+            if (prefix.contains("剩余") || prefix.contains("全程")) {
+                continue;
+            }
+            int meters = parseDistanceMeters(distM.group(1), distM.group(2));
+            if (meters > 0) {
+                segRemainDisM = meters;
+                break;
+            }
+        }
+
+        String afterRoadName = "";
+        Matcher roadM = NOTIF_ROAD_PATTERN.matcher(combined);
+        if (roadM.find()) {
+            String candidate = roadM.group(1).trim();
+            for (String suffix : new String[] { "行驶", "预计", "剩余", "约", "方向" }) {
+                int sIdx = candidate.indexOf(suffix);
+                if (sIdx > 0) {
+                    candidate = candidate.substring(0, sIdx).trim();
+                }
+            }
+            if (!candidate.equals("环岛")) {
+                afterRoadName = sanitizeField(candidate);
+            }
+        }
+
+        int routeRemainTimeSec = 0;
+        Matcher timeM = NOTIF_TIME_PATTERN.matcher(combined);
+        if (timeM.find()) {
+            int hours = 0;
+            int mins = 0;
+            if (timeM.group(1) != null) {
+                try { hours = Integer.parseInt(timeM.group(1)); } catch (NumberFormatException ignored) {}
+                if (timeM.group(2) != null) {
+                    try { mins = Integer.parseInt(timeM.group(2)); } catch (NumberFormatException ignored) {}
+                }
+            } else if (timeM.group(3) != null) {
+                try { mins = Integer.parseInt(timeM.group(3)); } catch (NumberFormatException ignored) {}
+            }
+            routeRemainTimeSec = Math.max(0, hours * 3600 + mins * 60);
+        }
+
+        if (manType != MAN_TYPE_ARRIVE_AT_DESTINATION
+                && segRemainDisM <= 0
+                && afterRoadName.isEmpty()
+                && routeRemainDisM <= 0
+                && routeRemainTimeSec <= 0) {
+            return null;
+        }
+
+        long etaEpochSec = (nowWallMs > 0L && routeRemainTimeSec > 0)
+            ? (nowWallMs / 1000L + routeRemainTimeSec)
+            : 0L;
+        int routeState = (manType == MAN_TYPE_ARRIVE_AT_DESTINATION)
+            ? ROUTE_STATE_ARRIVED
+            : ROUTE_STATE_ROUTE_SET;
+        String effSource = (sourceName != null && !sourceName.trim().isEmpty())
+            ? sourceName.trim() : DEFAULT_SOURCE_NAME;
+        return new RouteGuidanceSnapshot(
+            routeState,
+            MANEUVER_STATE_CONTINUE,
+            manType,
+            0,
+            0,
+            "",
+            afterRoadName,
+            "",
+            effSource,
+            segRemainDisM,
+            routeRemainDisM,
+            routeRemainTimeSec,
+            etaEpochSec,
+            nowElapsedMs);
+    }
+
+    private static int parseDistanceMeters(String numStr, String unitStr) {
+        if (numStr == null || unitStr == null) return 0;
+        try {
+            double val = Double.parseDouble(numStr);
+            if (val <= 0d || Double.isNaN(val) || Double.isInfinite(val)) return 0;
+            String u = unitStr.toLowerCase(Locale.ROOT);
+            double mult = (u.equals("km") || u.equals("公里") || u.equals("千米")) ? 1000d : 1d;
+            return (int) Math.min(Integer.MAX_VALUE, Math.round(val * mult));
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
     }
 
     /**
@@ -1059,14 +1510,24 @@ public final class Iap2RouteGuidanceHelper {
                 effPrev.etaEpochSec,
                 nowElapsedMs > 0L ? nowElapsedMs : effPrev.updatedAtElapsedMs,
                 effPrev.secondaryManeuver,
-                parsedLanes);
+                parsedLanes,
+                effPrev.routeSegments,
+                effPrev.currentSegmentIndex,
+                effPrev.routePathId);
         }
 
         if (callbackType == AMAP_LINK_CB_ROUTE_SEGMENT) {
-            SecondaryManeuver sec = extractSecondaryManeuverFromRouteJson(jsonPayload);
-            if (!effPrev.isActiveRoute() || sec == null) {
+            long pathId = extractJsonLong(jsonPayload, "pathID",
+                extractJsonLong(jsonPayload, "pathId", -1L));
+            List<SecondaryManeuver> segs = extractRouteSegmentsFromRouteJson(jsonPayload);
+            SecondaryManeuver fallbackSec = segs.isEmpty() ? extractSecondaryManeuverFromRouteJson(jsonPayload) : null;
+            if (segs.isEmpty() && fallbackSec == null) {
                 return effPrev;
             }
+            long effPathId = pathId > 0L ? pathId : effPrev.routePathId;
+            SecondaryManeuver sec = !segs.isEmpty()
+                ? resolveSecondaryManeuverForSegment(segs, effPrev.currentSegmentIndex)
+                : fallbackSec;
             return new RouteGuidanceSnapshot(
                 effPrev.routeState,
                 effPrev.maneuverState,
@@ -1081,9 +1542,12 @@ public final class Iap2RouteGuidanceHelper {
                 effPrev.routeRemainDisM,
                 effPrev.routeRemainTimeSec,
                 effPrev.etaEpochSec,
-                nowElapsedMs > 0L ? nowElapsedMs : effPrev.updatedAtElapsedMs,
-                sec,
-                effPrev.lanes);
+                effPrev.isActiveRoute() && nowElapsedMs > 0L ? nowElapsedMs : effPrev.updatedAtElapsedMs,
+                effPrev.isActiveRoute() ? sec : null,
+                effPrev.lanes,
+                segs,
+                effPrev.currentSegmentIndex,
+                effPathId);
         }
 
         if (callbackType == AMAP_LINK_CB_TURN_INFO) {
@@ -1108,6 +1572,10 @@ public final class Iap2RouteGuidanceHelper {
             int segRemainM = extractJsonNonNegDist(jsonPayload, "segmentRemainDist", "segRemainDis", 0);
             int routeRemainM = extractJsonNonNegDist(jsonPayload, "routeRemainDist", "routeRemainDis", 0);
             int routeRemainSec = extractJsonNonNegDist(jsonPayload, "routeRemainTime", null, 0);
+            int segIdx = extractJsonInt(jsonPayload, "curSegIdx",
+                extractJsonInt(jsonPayload, "curSegIndex", -1));
+            long pathId = extractJsonLong(jsonPayload, "pathID",
+                extractJsonLong(jsonPayload, "pathId", -1L));
 
             RouteGuidanceSnapshot base = fromAmapAutoGuideInfo(
                 guideType, icon, -1, roundExit, curRoad, nextRoad,
@@ -1115,6 +1583,13 @@ public final class Iap2RouteGuidanceHelper {
             if (!base.isActiveRoute()) {
                 return base;
             }
+            boolean pathChanged = pathId > 0L && effPrev.routePathId > 0L && pathId != effPrev.routePathId;
+            List<SecondaryManeuver> keptSegs = pathChanged ? Collections.emptyList() : effPrev.routeSegments;
+            long effPathId = pathId > 0L ? pathId : (pathChanged ? -1L : effPrev.routePathId);
+            int effSegIdx = segIdx >= 0 ? segIdx : (pathChanged ? -1 : effPrev.currentSegmentIndex);
+            SecondaryManeuver nextSec = !keptSegs.isEmpty()
+                ? resolveSecondaryManeuverForSegment(keptSegs, effSegIdx)
+                : (pathChanged ? null : effPrev.secondaryManeuver);
             return new RouteGuidanceSnapshot(
                 base.routeState,
                 base.maneuverState,
@@ -1130,37 +1605,79 @@ public final class Iap2RouteGuidanceHelper {
                 base.routeRemainTimeSec,
                 base.etaEpochSec,
                 base.updatedAtElapsedMs,
-                effPrev.secondaryManeuver,
-                effPrev.lanes);
+                nextSec,
+                effPrev.lanes,
+                keptSegs,
+                effSegIdx,
+                effPathId);
         }
 
         return effPrev;
     }
 
-    private static SecondaryManeuver extractSecondaryManeuverFromRouteJson(String json) {
+    /** Parses up to 128 {@code segmentInfo} entries preserving 0-based indices for dynamic preview lookup. */
+    public static List<SecondaryManeuver> extractRouteSegmentsFromRouteJson(String json) {
+        if (json == null || json.isEmpty()) return Collections.emptyList();
         int segIdx = json.indexOf("\"segmentInfo\"");
-        if (segIdx < 0) return null;
+        if (segIdx < 0) return Collections.emptyList();
         int arrStart = json.indexOf('[', segIdx);
-        if (arrStart < 0) return null;
-        int obj1Start = json.indexOf('{', arrStart + 1);
-        if (obj1Start < 0) return null;
-        int obj1End = findMatchingBrace(json, obj1Start);
-        if (obj1End < 0) return null;
-        int obj2Start = json.indexOf('{', obj1End + 1);
-        if (obj2Start < 0) return null;
-        int obj2End = findMatchingBrace(json, obj2Start);
-        if (obj2End < 0) return null;
-        String seg2 = json.substring(obj2Start, obj2End + 1);
-        int icon = extractJsonInt(seg2, "iconType", extractJsonInt(seg2, "icon", extractJsonInt(seg2, "mainAction", -1)));
+        if (arrStart < 0) return Collections.emptyList();
+        List<SecondaryManeuver> out = new ArrayList<>();
+        int pos = arrStart + 1;
+        int len = json.length();
+        boolean inStr = false;
+        while (pos < len && out.size() < 128) {
+            char c = json.charAt(pos);
+            if (c == '"' && (pos == 0 || json.charAt(pos - 1) != '\\')) {
+                inStr = !inStr;
+                pos++;
+                continue;
+            }
+            if (inStr) {
+                pos++;
+                continue;
+            }
+            if (c == ']') {
+                break;
+            }
+            if (c == '{') {
+                int objEnd = findMatchingBrace(json, pos);
+                if (objEnd < 0) break;
+                out.add(parseSecondaryManeuverObject(json.substring(pos, objEnd + 1)));
+                pos = objEnd + 1;
+                continue;
+            }
+            pos++;
+        }
+        return out.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(out);
+    }
+
+    /** Resolves the upcoming secondary maneuver immediately following {@code curSegIdx} (defaults to index 1 when unknown). */
+    public static SecondaryManeuver resolveSecondaryManeuverForSegment(
+            List<SecondaryManeuver> segments, int curSegIdx) {
+        if (segments == null || segments.isEmpty()) return null;
+        int targetIdx = curSegIdx >= 0 ? (curSegIdx + 1) : 1;
+        if (targetIdx < 0 || targetIdx >= segments.size()) return null;
+        return segments.get(targetIdx);
+    }
+
+    private static SecondaryManeuver parseSecondaryManeuverObject(String segJson) {
+        int icon = extractJsonInt(segJson, "iconType",
+            extractJsonInt(segJson, "icon", extractJsonInt(segJson, "mainAction", -1)));
         if (icon <= 0) return null;
-        int roundExit = extractJsonInt(seg2, "roundAboutNum", 0);
+        int roundExit = extractJsonInt(segJson, "roundAboutNum", 0);
         int mType = mapAmapAutoIconToManeuverType(icon, roundExit);
         int jType = (icon == 11 || icon == 12) ? 1 : 0;
-        String roadName = extractJsonString(seg2, "nextRoadName");
-        if (roadName.isEmpty()) roadName = extractJsonString(seg2, "roadName");
-        int dist = extractJsonInt(seg2, "distance",
-            extractJsonInt(seg2, "segLength", extractJsonInt(seg2, "length", 0)));
+        String roadName = extractJsonString(segJson, "nextRoadName");
+        if (roadName.isEmpty()) roadName = extractJsonString(segJson, "roadName");
+        int dist = extractJsonInt(segJson, "distance",
+            extractJsonInt(segJson, "segLength", extractJsonInt(segJson, "length", 0)));
         return new SecondaryManeuver(mType, jType, roundExit, roadName, dist);
+    }
+
+    private static SecondaryManeuver extractSecondaryManeuverFromRouteJson(String json) {
+        List<SecondaryManeuver> segs = extractRouteSegmentsFromRouteJson(json);
+        return resolveSecondaryManeuverForSegment(segs, -1);
     }
 
     /**
@@ -1177,8 +1694,34 @@ public final class Iap2RouteGuidanceHelper {
         if (items.isEmpty()) {
             return cur;
         }
+        boolean sawNonTerminalItem = false;
         for (AmapLinkProtocol.NavItem item : items) {
+            if (item.type != AMAP_LINK_CB_CANCEL && item.type != AMAP_LINK_CB_ARRIVED) {
+                sawNonTerminalItem = true;
+            }
             cur = parseAmapLinkJsonEvent(item.type, item.dataJson, cur, nowElapsedMs, nowEpochSec);
+        }
+        if (sawNonTerminalItem && cur.isActiveRoute() && nowElapsedMs > cur.updatedAtElapsedMs) {
+            cur = new RouteGuidanceSnapshot(
+                cur.routeState,
+                cur.maneuverState,
+                cur.maneuverType,
+                cur.junctionType,
+                cur.roundaboutExitNum,
+                cur.currentRoadName,
+                cur.afterRoadName,
+                cur.destinationName,
+                cur.sourceName,
+                cur.segRemainDisM,
+                cur.routeRemainDisM,
+                cur.routeRemainTimeSec,
+                cur.etaEpochSec,
+                nowElapsedMs,
+                cur.secondaryManeuver,
+                cur.lanes,
+                cur.routeSegments,
+                cur.currentSegmentIndex,
+                cur.routePathId);
         }
         return cur;
     }
@@ -1224,6 +1767,17 @@ public final class Iap2RouteGuidanceHelper {
         if (m.find()) {
             try {
                 return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {}
+        }
+        return fallback;
+    }
+
+    private static long extractJsonLong(String json, String key, long fallback) {
+        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)");
+        Matcher m = p.matcher(json);
+        if (m.find()) {
+            try {
+                return Long.parseLong(m.group(1));
             } catch (NumberFormatException ignored) {}
         }
         return fallback;

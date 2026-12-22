@@ -52,7 +52,7 @@ public final class CarPlaySessionService extends Service {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final HeadlessScreenState screenState = new HeadlessScreenState();
-    private final ExecutorService screenPowerExec = Executors.newSingleThreadExecutor();
+    private static final ExecutorService SCREEN_POWER_EXEC = Executors.newSingleThreadExecutor();
     private PowerManager.WakeLock wakeLock;
     private PowerManager.WakeLock displayWakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -79,7 +79,7 @@ public final class CarPlaySessionService extends Service {
                 CarDisplayController.onUserUnlockedForFrameRecovery();
                 if (DaemonRecoveryPolicy.shouldReleaseHeadlessWakeLockOnUserPresent(screenState.isPhysicalScreenOff())) {
                     try {
-                        screenPowerExec.execute(() -> CarDisplayController.setHeadlessWakeLock(false));
+                        SCREEN_POWER_EXEC.execute(() -> CarDisplayController.setHeadlessWakeLock(false));
                     } catch (Throwable ignored) {}
                 }
                 if (CarDisplayController.isVirtualDisplaySessionMounted()
@@ -100,7 +100,7 @@ public final class CarPlaySessionService extends Service {
                     syncDisplayWakeLock();
                     CarDisplayController.notifyExternalStateChanged();
                     try {
-                        screenPowerExec.execute(() -> {
+                        SCREEN_POWER_EXEC.execute(() -> {
                             CarDisplayController.setHeadlessWakeLock(false);
                             CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
                                 "action=NATIVE_WAKE_ON mode=independent_group");
@@ -125,7 +125,7 @@ public final class CarPlaySessionService extends Service {
             }
             final long eventNowMs = SystemClock.elapsedRealtime();
             try {
-                screenPowerExec.execute(() -> {
+                SCREEN_POWER_EXEC.execute(() -> {
                     boolean vdActive = CarDisplayController.isVirtualDisplayActive();
                     int sleepReason = screenState.isPhysicalScreenOff()
                         ? CarDisplayController.getLastSleepReason()
@@ -139,8 +139,8 @@ public final class CarPlaySessionService extends Service {
         }
     };
 
-    public static void start(Context ctx, String statusText) {
-        if (ctx == null) return;
+    public static boolean start(Context ctx, String statusText) {
+        if (ctx == null) return false;
         try {
             Intent intent = new Intent(ctx, CarPlaySessionService.class);
             intent.setAction(ACTION_START);
@@ -148,7 +148,12 @@ public final class CarPlaySessionService extends Service {
                 intent.putExtra(EXTRA_STATUS_TEXT, statusText);
             }
             ctx.startForegroundService(intent);
-        } catch (Throwable ignored) {}
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.e("CarBridgeAuto",
+                "startForegroundService failed: " + t.getClass().getSimpleName());
+            return false;
+        }
     }
 
     public static void updateStatus(Context ctx, String statusText) {
@@ -258,7 +263,6 @@ public final class CarPlaySessionService extends Service {
         restoreScreenIfNeededAndUnregister();
         releaseLocks();
         stopForegroundSafely();
-        screenPowerExec.shutdown();
         super.onDestroy();
     }
 
@@ -267,7 +271,7 @@ public final class CarPlaySessionService extends Service {
             CarDisplayController.isVirtualDisplayActive(), SystemClock.elapsedRealtime());
         if (toggleAction != HeadlessScreenState.Action.NONE) {
             try {
-                screenPowerExec.execute(() -> executeHeadlessAction(
+                SCREEN_POWER_EXEC.execute(() -> executeHeadlessAction(
                     toggleAction, true, HeadlessScreenState.SLEEP_REASON_UNKNOWN));
             } catch (Throwable ignored) {}
         }
@@ -388,7 +392,7 @@ public final class CarPlaySessionService extends Service {
         }
         lastDisplayGuardMs = nowMs;
         try {
-            screenPowerExec.execute(() -> {
+            SCREEN_POWER_EXEC.execute(() -> {
                 if (!sPhysicalScreenOff || !screenState.isPhysicalScreenOff()) return;
                 if (!CarDisplayController.isVirtualDisplayActive() || !CarDisplayController.isDaemonConnected()) return;
                 CarDisplayController.setPhysicalScreenOff(true);
@@ -407,8 +411,14 @@ public final class CarPlaySessionService extends Service {
         CarDisplayController.restoreCarPlayVolume(null);
         CarDisplayController.notifyExternalStateChanged();
         boolean wasOff = screenState.onSessionStopped();
+        final int stopGen = CarDisplayController.getSessionGeneration();
         try {
-            screenPowerExec.execute(() -> {
+            SCREEN_POWER_EXEC.execute(() -> {
+                if (sPhysicalScreenOff
+                        || activeInstance != null
+                        || CarDisplayController.getSessionGeneration() != stopGen) {
+                    return;
+                }
                 CarDisplayController.setHeadlessWakeLock(false);
                 if (wasOff) {
                     CarDisplayController.setPhysicalScreenOff(false);
@@ -487,18 +497,28 @@ public final class CarPlaySessionService extends Service {
                 lastDisplayGuardMs = SystemClock.elapsedRealtime();
                 ok = CarDisplayController.setPhysicalScreenOff(true) || ok;
             }
-            if (!ok && !CarDisplayController.isDaemonConnected()) {
+            if (!ok) {
+                boolean daemonUp = CarDisplayController.isDaemonConnected();
                 screenState.onSessionStopped();
                 independentPowerGroupMode = false;
                 sPhysicalScreenOff = false;
+                CarDisplayController.setHeadlessWakeLock(false);
                 syncDisplayWakeLock();
-                CarDisplayController.triggerRecoveryIfNeeded();
+                CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
+                    "action=" + action.name() + " manual=" + manual
+                        + " mode=" + modeLabel + " sleepReason=" + sleepReason
+                        + " ok=false daemonUp=" + daemonUp
+                        + " proto=" + CarDisplayController.getDaemonProtocolVersion());
+                CarDisplayController.notifyExternalStateChanged();
+                if (!daemonUp) {
+                    CarDisplayController.triggerRecoveryIfNeeded();
+                }
                 return;
             }
             CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
                 "action=" + action.name() + " manual=" + manual
                     + " mode=" + modeLabel + " sleepReason=" + sleepReason
-                    + " proto=" + CarDisplayController.getDaemonProtocolVersion());
+                    + " ok=true proto=" + CarDisplayController.getDaemonProtocolVersion());
             CarDisplayController.notifyExternalStateChanged();
             refreshNotificationOnMain(manual
                 ? "手机已熄屏 · 车机虚拟屏保持运行（再按电源键或点下方恢复）"

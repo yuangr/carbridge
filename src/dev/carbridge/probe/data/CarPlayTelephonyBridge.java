@@ -4,6 +4,7 @@
 package dev.carbridge.probe.data;
 
 import android.content.Context;
+import android.media.AudioDeviceInfo;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.media.AudioManager;
@@ -14,19 +15,25 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
+import android.os.Build;
 import android.os.SystemClock;
+import java.util.concurrent.atomic.AtomicInteger;
 import dev.carbridge.probe.domain.AudioPcmProcessor;
 import dev.carbridge.probe.domain.CarPlayAudioStreamer;
+import dev.carbridge.probe.domain.CarPlayMicProtocol;
 import dev.carbridge.probe.domain.CarPlayTelephonyProtocol;
 import dev.carbridge.probe.domain.NtpTimingResponder;
 import dev.carbridge.probe.domain.ProbeSession;
+import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.StreamSetupProbe;
+import dev.carbridge.probe.domain.VoipCallAudioPolicy;
 
 /**
  * Android-layer duplex telephony audio bridge ({@code type=100 audioType=telephony}).
@@ -43,9 +50,15 @@ public final class CarPlayTelephonyBridge {
     private static final Object MONITOR_LOCK = new Object();
     private static AudioManager monitoredAudioManager;
     private static AudioManager.OnModeChangedListener modeListener;
+    private static AudioManager.OnCommunicationDeviceChangedListener commDeviceListener;
     private static ExecutorService modeExecutor;
     private static volatile ProbeSession.Log monitorLog;
     private static volatile long suppressInCallUntilMs = 0L;
+    private static volatile long suppressVoipUntilMs = 0L;
+    private static volatile VoipCallAudioPolicy.CallKind activeOrPendingCallKind =
+        VoipCallAudioPolicy.CallKind.NONE;
+    private static final AtomicInteger VOIP_WATCH_GEN = new AtomicInteger(0);
+    private static final AtomicInteger PSTN_START_GEN = new AtomicInteger(0);
 
     private CarPlayTelephonyBridge() {}
 
@@ -56,6 +69,20 @@ public final class CarPlayTelephonyBridge {
             stopCallMonitorLocked();
             monitorLog = log;
             StreamSetupProbe.setCarTelephonyHandler(CarPlayTelephonyBridge::startBridge);
+            StreamSetupProbe.setTelephonySpecListener(spec -> {
+                if (spec != null && spec.format != null) {
+                    CarDisplayController.configureVoipCallBridge(
+                        RtspRunState.voipCallBridgeEnabled, spec.format.sampleRateHz, log);
+                } else {
+                    CarDisplayController.configureVoipCallBridge(false, 0, null);
+                }
+            });
+            CarPlayTelephonyProtocol.TelephonyStreamSpec existingSpec =
+                StreamSetupProbe.getActiveTelephonyStreamSpec();
+            if (existingSpec != null && existingSpec.format != null) {
+                CarDisplayController.configureVoipCallBridge(
+                    RtspRunState.voipCallBridgeEnabled, existingSpec.format.sampleRateHz, log);
+            }
             try {
                 AudioManager am = (AudioManager) context.getApplicationContext()
                     .getSystemService(Context.AUDIO_SERVICE);
@@ -70,8 +97,15 @@ public final class CarPlayTelephonyBridge {
                 monitoredAudioManager = am;
                 modeListener = listener;
                 modeExecutor = exec;
+                try {
+                    AudioManager.OnCommunicationDeviceChangedListener commListener =
+                        device -> handleCommunicationDeviceChanged(device);
+                    am.addOnCommunicationDeviceChangedListener(exec, commListener);
+                    commDeviceListener = commListener;
+                } catch (Throwable ignored) {}
                 int curMode = am.getMode();
-                if (curMode == AudioManager.MODE_IN_CALL) {
+                if (curMode == AudioManager.MODE_IN_CALL
+                        || curMode == AudioManager.MODE_IN_COMMUNICATION) {
                     handleAudioModeChanged(curMode);
                 }
             } catch (Throwable t) {
@@ -82,16 +116,36 @@ public final class CarPlayTelephonyBridge {
         }
     }
 
+    /** Refreshes the daemon VoIP call-bridge toggle immediately when changed in Settings. */
+    public static void refreshVoipConfig(Context ctx) {
+        if (ctx == null) return;
+        CarPlayTelephonyProtocol.TelephonyStreamSpec spec =
+            StreamSetupProbe.getActiveTelephonyStreamSpec();
+        int rate = (spec != null && spec.format != null) ? spec.format.sampleRateHz : 16000;
+        CarDisplayController.configureVoipCallBridge(
+            RtspRunState.voipCallBridgeEnabled && spec != null, rate, monitorLog);
+    }
+
     /** Stops call-mode monitoring and tears down any active telephony bridge. */
     public static void stopCallMonitor() {
+        VOIP_WATCH_GEN.incrementAndGet();
+        activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
         synchronized (MONITOR_LOCK) {
             stopCallMonitorLocked();
         }
+        StreamSetupProbe.setTelephonySpecListener(null);
         StreamSetupProbe.requestTelephonyCallEnd();
+        CarDisplayController.configureVoipCallBridge(false, 0, null);
         CarDisplayController.stopPstnCallAudio();
+        CarDisplayController.stopVoipCallAudio();
     }
 
     private static void stopCallMonitorLocked() {
+        if (monitoredAudioManager != null && commDeviceListener != null) {
+            try {
+                monitoredAudioManager.removeOnCommunicationDeviceChangedListener(commDeviceListener);
+            } catch (Throwable ignored) {}
+        }
         if (monitoredAudioManager != null && modeListener != null) {
             try {
                 monitoredAudioManager.removeOnModeChangedListener(modeListener);
@@ -102,8 +156,75 @@ public final class CarPlayTelephonyBridge {
         }
         monitoredAudioManager = null;
         modeListener = null;
+        commDeviceListener = null;
         modeExecutor = null;
         monitorLog = null;
+    }
+
+    private static boolean isBluetoothScoDeviceType(int type) {
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
+    }
+
+    private static boolean isBluetoothHfpScoActive(AudioManager am) {
+        if (am == null) return false;
+        try {
+            AudioDeviceInfo comm = am.getCommunicationDevice();
+            if (comm != null && isBluetoothScoDeviceType(comm.getType())) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            return am.isBluetoothScoOn();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isBluetoothScoDeviceAvailable(AudioManager am) {
+        if (am == null) return false;
+        try {
+            List<AudioDeviceInfo> devs = am.getAvailableCommunicationDevices();
+            if (devs != null) {
+                for (AudioDeviceInfo dev : devs) {
+                    if (dev != null && isBluetoothScoDeviceType(dev.getType())) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void handleCommunicationDeviceChanged(AudioDeviceInfo device) {
+        AudioManager am = monitoredAudioManager;
+        if (device == null || !isBluetoothScoDeviceType(device.getType())) {
+            if (!isBluetoothHfpScoActive(am)) {
+                return;
+            }
+        }
+        if (!StreamSetupProbe.isTelephonyActive()) {
+            return;
+        }
+        ProbeSession.Log log = monitorLog;
+        VoipCallAudioPolicy.CallKind prevKind = activeOrPendingCallKind;
+        long cooldownUntil = SystemClock.elapsedRealtime() + 2000L;
+        if (prevKind == VoipCallAudioPolicy.CallKind.VOIP_DUPLEX) {
+            suppressVoipUntilMs = cooldownUntil;
+        } else {
+            suppressInCallUntilMs = cooldownUntil;
+        }
+        PSTN_START_GEN.incrementAndGet();
+        VOIP_WATCH_GEN.incrementAndGet();
+        activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+        if (log != null) {
+            String kindLabel = prevKind == VoipCallAudioPolicy.CallKind.VOIP_DUPLEX ? "voip" : "pstn";
+            log.event("TELEPHONY_HFP_SCO_YIELD",
+                "kind=" + kindLabel + " reason=mid_call_sco_active");
+        }
+        StreamSetupProbe.requestTelephonyCallEnd();
+        CarDisplayController.stopPstnCallAudio();
+        CarDisplayController.stopVoipCallAudio();
     }
 
     private static String audioModeName(int mode) {
@@ -122,10 +243,103 @@ public final class CarPlayTelephonyBridge {
     private static void handleAudioModeChanged(int mode) {
         ProbeSession.Log log = monitorLog;
         if (mode == AudioManager.MODE_IN_CALL) {
-            if (SystemClock.elapsedRealtime() < suppressInCallUntilMs) {
+            if (!RtspRunState.telephonyCallBridgeEnabled) {
                 if (log != null) {
-                    log.event("TELEPHONY_CALL_MODE_IGNORED", "mode=MODE_IN_CALL reason=post_teardown_cooldown");
+                    log.event("TELEPHONY_CALL_MODE_IGNORED",
+                        "mode=MODE_IN_CALL reason=pstn_pref_disabled");
                 }
+                return;
+            }
+            if (VoipCallAudioPolicy.shouldIgnorePstnInCallEvent(
+                    RtspRunState.telephonyCallBridgeEnabled,
+                    StreamSetupProbe.isTelephonyActive(),
+                    activeOrPendingCallKind,
+                    SystemClock.elapsedRealtime(),
+                    suppressInCallUntilMs)) {
+                if (log != null) {
+                    String reason = (StreamSetupProbe.isTelephonyActive()
+                            && activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.PSTN)
+                        ? "already_active"
+                        : "post_teardown_cooldown";
+                    log.event("TELEPHONY_CALL_MODE_IGNORED", "mode=MODE_IN_CALL reason=" + reason);
+                }
+                return;
+            }
+            VOIP_WATCH_GEN.incrementAndGet();
+            final int myPstnGen = PSTN_START_GEN.incrementAndGet();
+            if (activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.VOIP_DUPLEX) {
+                CarDisplayController.stopVoipCallAudio();
+            }
+            activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.PSTN;
+            final AudioManager am = monitoredAudioManager;
+            if (VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(isBluetoothHfpScoActive(am))) {
+                activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                if (log != null) {
+                    log.event("TELEPHONY_HFP_SCO_YIELD", "kind=pstn reason=sco_active");
+                }
+                return;
+            }
+            if (VoipCallAudioPolicy.shouldWaitForBluetoothScoGrace(false, isBluetoothScoDeviceAvailable(am))) {
+                Thread grace = new Thread(() -> {
+                    long deadlineMs = SystemClock.elapsedRealtime() + VoipCallAudioPolicy.HFP_SCO_GRACE_MS;
+                    while (PSTN_START_GEN.get() == myPstnGen
+                            && SystemClock.elapsedRealtime() < deadlineMs
+                            && am != null) {
+                        int curMode;
+                        try {
+                            curMode = am.getMode();
+                        } catch (Exception ignored) {
+                            return;
+                        }
+                        if (curMode != AudioManager.MODE_IN_CALL) {
+                            return;
+                        }
+                        if (VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(isBluetoothHfpScoActive(am))) {
+                            if (activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.PSTN) {
+                                activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                            }
+                            if (log != null) {
+                                log.event("TELEPHONY_HFP_SCO_YIELD",
+                                    "kind=pstn reason=sco_connected_in_grace");
+                            }
+                            return;
+                        }
+                        try {
+                            Thread.sleep(100L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (PSTN_START_GEN.get() != myPstnGen || am == null) {
+                        return;
+                    }
+                    try {
+                        if (am.getMode() != AudioManager.MODE_IN_CALL) {
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                        return;
+                    }
+                    if (VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(isBluetoothHfpScoActive(am))) {
+                        if (activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.PSTN) {
+                            activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                        }
+                        if (log != null) {
+                            log.event("TELEPHONY_HFP_SCO_YIELD", "kind=pstn reason=sco_connected_in_grace");
+                        }
+                        return;
+                    }
+                    boolean queued = StreamSetupProbe.requestTelephonyCallStart();
+                    if (log != null) {
+                        String detail = "mode=MODE_IN_CALL graceMs=" + VoipCallAudioPolicy.HFP_SCO_GRACE_MS
+                            + " queued=" + queued
+                            + (queued ? "" : (" reason=" + StreamSetupProbe.describeTelephonyStartBlockReason()));
+                        log.event("TELEPHONY_CALL_MODE_DETECTED", detail);
+                    }
+                }, "CarBridge-PSTN-HfpGrace");
+                grace.setDaemon(true);
+                grace.start();
                 return;
             }
             boolean queued = StreamSetupProbe.requestTelephonyCallStart();
@@ -134,10 +348,20 @@ public final class CarPlayTelephonyBridge {
                     + (queued ? "" : (" reason=" + StreamSetupProbe.describeTelephonyStartBlockReason()));
                 log.event("TELEPHONY_CALL_MODE_DETECTED", detail);
             }
+        } else if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+            if (log != null) {
+                log.event("TELEPHONY_AUDIO_MODE_CHANGED", "mode=MODE_IN_COMMUNICATION code=3");
+            }
+            startVoipDuplexWatcher(log);
         } else if (mode == AudioManager.MODE_NORMAL) {
+            PSTN_START_GEN.incrementAndGet();
+            VOIP_WATCH_GEN.incrementAndGet();
             suppressInCallUntilMs = 0L;
+            suppressVoipUntilMs = 0L;
+            activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
             StreamSetupProbe.requestTelephonyCallEnd();
             CarDisplayController.stopPstnCallAudio();
+            CarDisplayController.stopVoipCallAudio();
             if (log != null) {
                 log.event("TELEPHONY_CALL_MODE_ENDED", "mode=MODE_NORMAL");
             }
@@ -148,6 +372,121 @@ public final class CarPlayTelephonyBridge {
         } else if (log != null) {
             log.event("TELEPHONY_AUDIO_MODE_CHANGED", "mode=" + audioModeName(mode) + " code=" + mode);
         }
+    }
+
+    private static void startVoipDuplexWatcher(final ProbeSession.Log log) {
+        final int myGen = VOIP_WATCH_GEN.incrementAndGet();
+        if (!VoipCallAudioPolicy.supportsVoipDuplexRedirect(Build.VERSION.SDK_INT)) {
+            if (log != null) {
+                log.event("TELEPHONY_VOIP_FALLBACK_ANTI_ECHO",
+                    "sdk=" + Build.VERSION.SDK_INT + " reason=sdk_below_37");
+            }
+            return;
+        }
+        if (SystemClock.elapsedRealtime() < suppressVoipUntilMs) {
+            if (log != null) {
+                log.event("TELEPHONY_VOIP_IGNORED", "reason=post_teardown_cooldown");
+            }
+            return;
+        }
+        if (!CarDisplayController.isDaemonConnected()) {
+            if (log != null) {
+                log.event("TELEPHONY_VOIP_FALLBACK_ANTI_ECHO", "reason=daemon_offline");
+            }
+            return;
+        }
+        if (!RtspRunState.voipCallBridgeEnabled) {
+            if (log != null) {
+                log.event("TELEPHONY_VOIP_FALLBACK_ANTI_ECHO", "reason=pref_disabled");
+            }
+            return;
+        }
+        if (!StreamSetupProbe.hasTelephonyStreamSpec()) {
+            if (log != null) {
+                log.event("TELEPHONY_VOIP_FALLBACK_ANTI_ECHO",
+                    "reason=" + StreamSetupProbe.describeTelephonyStartBlockReason());
+            }
+            return;
+        }
+        final AudioManager am = monitoredAudioManager;
+        if (VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(isBluetoothHfpScoActive(am))) {
+            if (log != null) {
+                log.event("TELEPHONY_HFP_SCO_YIELD", "kind=voip reason=sco_active");
+            }
+            return;
+        }
+        Thread watch = new Thread(() -> {
+            long watchStartMs = SystemClock.elapsedRealtime();
+            long deadlineMs = watchStartMs + VoipCallAudioPolicy.VOIP_WATCH_TIMEOUT_MS;
+            String lastStatus = "";
+            String failReason = "duplex_not_matched";
+            while (VOIP_WATCH_GEN.get() == myGen
+                    && SystemClock.elapsedRealtime() < deadlineMs
+                    && am != null
+                    && !StreamSetupProbe.isTelephonyActive()) {
+                int mode;
+                try {
+                    mode = am.getMode();
+                } catch (Exception ignored) {
+                    return;
+                }
+                if (mode != AudioManager.MODE_IN_COMMUNICATION) {
+                    return;
+                }
+                if (VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(isBluetoothHfpScoActive(am))) {
+                    if (log != null) {
+                        log.event("TELEPHONY_HFP_SCO_YIELD", "kind=voip reason=sco_active");
+                    }
+                    return;
+                }
+                StringBuilder statusSb = new StringBuilder();
+                boolean ready = CarDisplayController.queryVoipCallAudioReady(statusSb);
+                lastStatus = statusSb.toString();
+                if (ready) {
+                    if (VOIP_WATCH_GEN.get() != myGen) {
+                        return;
+                    }
+                    if (VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(isBluetoothHfpScoActive(am))) {
+                        if (log != null) {
+                            log.event("TELEPHONY_HFP_SCO_YIELD", "kind=voip reason=sco_active_pre_start");
+                        }
+                        return;
+                    }
+                    activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.VOIP_DUPLEX;
+                    boolean queued = StreamSetupProbe.requestTelephonyCallStart();
+                    if (!queued && activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.VOIP_DUPLEX) {
+                        activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                    }
+                    if (log != null) {
+                        long waitedMs = SystemClock.elapsedRealtime() - watchStartMs;
+                        log.event("TELEPHONY_VOIP_DUPLEX_DETECTED",
+                            "waitedMs=" + waitedMs + " queued=" + queued + " status=" + lastStatus);
+                    }
+                    return;
+                }
+                if (VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus(lastStatus)) {
+                    failReason = "prep_failed";
+                    break;
+                }
+                try {
+                    Thread.sleep(VoipCallAudioPolicy.VOIP_WATCH_POLL_INTERVAL_MS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            if (VOIP_WATCH_GEN.get() == myGen && am != null && !StreamSetupProbe.isTelephonyActive()) {
+                try {
+                    if (am.getMode() == AudioManager.MODE_IN_COMMUNICATION && log != null) {
+                        long waitedMs = SystemClock.elapsedRealtime() - watchStartMs;
+                        log.event("TELEPHONY_VOIP_FALLBACK_ANTI_ECHO",
+                            "reason=" + failReason + " waitedMs=" + waitedMs + " status=" + lastStatus);
+                    }
+                } catch (Exception ignored) {}
+            }
+        }, "CarBridge-VoIP-Watch");
+        watch.setDaemon(true);
+        watch.start();
     }
 
     /**
@@ -175,9 +514,27 @@ public final class CarPlayTelephonyBridge {
         final int rate = spec.format.sampleRateHz;
         final int spf = spec.format.samplesPerFrame;
         final boolean isOpus = spec.format.opus;
-        final CarDisplayController.PstnCallAudioSession pstn =
-            CarDisplayController.startPstnCallAudio(rate, log);
-        if (pstn == null || (!pstn.dlOk && !pstn.ulOk)) {
+        final AudioManager curAm = monitoredAudioManager;
+        final boolean isVoip = (activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.VOIP_DUPLEX)
+            && (curAm == null || curAm.getMode() != AudioManager.MODE_IN_CALL);
+        final CarDisplayController.PstnCallAudioSession pstn = isVoip
+            ? CarDisplayController.attachVoipCallAudio(rate, log)
+            : CarDisplayController.startPstnCallAudio(rate, log);
+        if (isVoip) {
+            if (pstn == null || !VoipCallAudioPolicy.shouldAcceptVoipDuplexSession(pstn.dlOk, pstn.ulOk)) {
+                if (log != null) {
+                    log.event("TELEPHONY_VOIP_UNAVAILABLE",
+                        "detail=" + (pstn != null ? pstn.detail : "daemon_unavailable")
+                            + " fallback=anti_echo");
+                }
+                if (pstn != null) pstn.close();
+                CarDisplayController.stopVoipCallAudio();
+                if (activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.VOIP_DUPLEX) {
+                    activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                }
+                return false;
+            }
+        } else if (pstn == null || (!pstn.dlOk && !pstn.ulOk)) {
             if (log != null) {
                 log.event("TELEPHONY_PSTN_UNAVAILABLE",
                     "detail=" + (pstn != null ? pstn.detail : "daemon_unavailable") + " fallback=hfp");
@@ -187,7 +544,8 @@ public final class CarPlayTelephonyBridge {
         }
         if (log != null) {
             log.event("TELEPHONY_BRIDGE_STARTED",
-                spec.summary() + " peer=" + peerHost + ":" + peerDataPort
+                "kind=" + (isVoip ? "voip" : "pstn") + " "
+                    + spec.summary() + " peer=" + peerHost + ":" + peerDataPort
                     + " ctrlPort=" + peerControlPort
                     + " dlOk=" + pstn.dlOk + " ulOk=" + pstn.ulOk + " " + pstn.detail);
         }
@@ -195,14 +553,28 @@ public final class CarPlayTelephonyBridge {
         final AtomicBoolean bridgeStopped = new AtomicBoolean(false);
         Runnable stopAll = () -> {
             if (bridgeStopped.compareAndSet(false, true)) {
-                suppressInCallUntilMs = SystemClock.elapsedRealtime() + 2000L;
+                if (isVoip) {
+                    suppressVoipUntilMs = SystemClock.elapsedRealtime() + 2000L;
+                } else {
+                    suppressInCallUntilMs = SystemClock.elapsedRealtime() + 2000L;
+                }
                 activeFlag.set(false);
                 try { udpSocket.close(); } catch (Throwable ignored) {}
                 if (controlUdpSocket != null) {
                     try { controlUdpSocket.close(); } catch (Throwable ignored) {}
                 }
                 pstn.close();
-                CarDisplayController.stopPstnCallAudio();
+                if (isVoip) {
+                    CarDisplayController.stopVoipCallAudio();
+                    if (activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.VOIP_DUPLEX) {
+                        activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                    }
+                } else {
+                    CarDisplayController.stopPstnCallAudio();
+                    if (activeOrPendingCallKind == VoipCallAudioPolicy.CallKind.PSTN) {
+                        activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                    }
+                }
                 if (onStopped != null) onStopped.run();
             }
         };
@@ -251,8 +623,15 @@ public final class CarPlayTelephonyBridge {
         int maxPeak = 0;
         double lastRmsDbfs = Double.NEGATIVE_INFINITY;
         long syncCount = 0L;
+        long lastSendMs = 0L;
+        long maxInterSendMs = 0L;
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (Throwable ignored) {}
         try {
             InetAddress peerAddr = InetAddress.getByName(peerHost);
+            CarPlayTelephonyProtocol.RtpEncryptor encryptor =
+                new CarPlayTelephonyProtocol.RtpEncryptor(outputKey);
             if (isOpus) {
                 encoder = createOpusEncoder(rate);
             }
@@ -282,6 +661,9 @@ public final class CarPlayTelephonyBridge {
                     if (off < frameBytes) break;
 
                     pcmFrames++;
+                    // Apply -3dB headroom + soft-knee limiter to prevent +/-32768 hard clipping
+                    // that excites cabin speaker-to-mic acoustic echo on the far end.
+                    AudioPcmProcessor.applySoftLimiterPcm16Le(pcmBuf, frameBytes, 0.707f);
                     long sumSq = 0L;
                     int framePeak = 0;
                     for (int i = 0; i + 1 < frameBytes; i += 2) {
@@ -317,32 +699,43 @@ public final class CarPlayTelephonyBridge {
                                 outBuf.get(encoded);
                                 boolean isFirst = (txPackets == 0L);
                                 long nowNs = System.nanoTime();
-                                double wallMs = NtpTimingResponder.currentMonotonicEpochMillis();
-                                CarPlayAudioStreamer.SyncDecision dec =
-                                    clockTracker.evaluateBeforeSend(rtpTs, nowNs, wallMs, isFirst);
-                                long effTs = rtpTs + dec.advanceSamples;
-                                boolean firstSync = isFirst || dec.forceFirstSync;
-                                boolean sendSync = firstSync || ((txPackets % CarPlayAudioStreamer.RTCP_SYNC_INTERVAL_FRAMES) == 0L);
-                                if (sendSync && controlUdpSocket != null && !controlUdpSocket.isClosed() && peerControlPort > 0) {
-                                    try {
-                                        long rtpNow = (effTs - latencySamples) & 0xFFFFFFFFL;
-                                        double syncWallMs = clockTracker.computeSyncNtpMillis(effTs, nowNs, !firstSync);
-                                        long ntpNow = CarPlayAudioStreamer.ntpFromEpochMillisDouble(syncWallMs);
-                                        byte[] syncPkt = CarPlayTelephonyProtocol.buildTelephonyRtcpSyncPacket(
-                                            firstSync, rtpNow, ntpNow, effTs & 0xFFFFFFFFL);
-                                        controlUdpSocket.send(new DatagramPacket(syncPkt, syncPkt.length, peerAddr, peerControlPort));
-                                        syncCount++;
-                                        if (log != null && (syncCount <= 3L || (syncCount % 20L) == 0L)) {
-                                            log.event("TELEPHONY_RTCP_SYNC_SENT",
-                                                "controlPort=" + peerControlPort + " first=" + firstSync
-                                                    + " count=" + syncCount + " rtpNow=" + rtpNow + " rtpNext=" + (effTs & 0xFFFFFFFFL));
-                                        }
-                                    } catch (Throwable ignored) {}
+                                long effTs = rtpTs;
+                                boolean marker = isFirst;
+                                if (controlUdpSocket != null && !controlUdpSocket.isClosed() && peerControlPort > 0) {
+                                    double wallMs = NtpTimingResponder.currentMonotonicEpochMillis();
+                                    CarPlayAudioStreamer.SyncDecision dec =
+                                        clockTracker.evaluateBeforeSend(rtpTs, nowNs, wallMs, isFirst);
+                                    effTs = rtpTs + dec.advanceSamples;
+                                    marker = isFirst || dec.forceRtpMarker;
+                                    boolean firstSync = isFirst || dec.forceFirstSync;
+                                    boolean sendSync = firstSync || ((txPackets % CarPlayAudioStreamer.RTCP_SYNC_INTERVAL_FRAMES) == 0L);
+                                    if (sendSync) {
+                                        try {
+                                            long rtpNow = (effTs - latencySamples) & 0xFFFFFFFFL;
+                                            double syncWallMs = clockTracker.computeSyncNtpMillis(effTs, nowNs, !firstSync);
+                                            long ntpNow = CarPlayAudioStreamer.ntpFromEpochMillisDouble(syncWallMs);
+                                            byte[] syncPkt = CarPlayTelephonyProtocol.buildTelephonyRtcpSyncPacket(
+                                                firstSync, rtpNow, ntpNow, effTs & 0xFFFFFFFFL);
+                                            controlUdpSocket.send(new DatagramPacket(syncPkt, syncPkt.length, peerAddr, peerControlPort));
+                                            syncCount++;
+                                            if (log != null && (syncCount <= 3L || (syncCount % 20L) == 0L)) {
+                                                log.event("TELEPHONY_RTCP_SYNC_SENT",
+                                                    "controlPort=" + peerControlPort + " first=" + firstSync
+                                                        + " count=" + syncCount + " rtpNow=" + rtpNow + " rtpNext=" + (effTs & 0xFFFFFFFFL));
+                                            }
+                                        } catch (Throwable ignored) {}
+                                    }
                                 }
-                                byte[] wire = CarPlayTelephonyProtocol.encryptRtpPacket(
-                                    outputKey, seq++ & 0xFFFF, effTs & 0xFFFFFFFFL, ssrc,
-                                    isFirst || dec.forceRtpMarker, encoded, nonce++);
+                                byte[] wire = encryptor.encryptPacket(
+                                    seq++ & 0xFFFF, effTs & 0xFFFFFFFFL, ssrc,
+                                    marker, encoded, nonce++);
                                 udpSocket.send(new DatagramPacket(wire, wire.length, peerAddr, peerDataPort));
+                                long sendNowMs = nowNs / 1_000_000L;
+                                if (lastSendMs > 0L) {
+                                    long gapMs = sendNowMs - lastSendMs;
+                                    if (gapMs > maxInterSendMs) maxInterSendMs = gapMs;
+                                }
+                                lastSendMs = sendNowMs;
                                 rtpTs = effTs + spf;
                                 txPackets++;
                                 if (log != null && (txPackets == 1L || txPackets == 50L || (txPackets % 250L) == 0L)) {
@@ -361,27 +754,38 @@ public final class CarPlayTelephonyBridge {
                     } else {
                         boolean isFirst = (txPackets == 0L);
                         long nowNs = System.nanoTime();
-                        double wallMs = NtpTimingResponder.currentMonotonicEpochMillis();
-                        CarPlayAudioStreamer.SyncDecision dec =
-                            clockTracker.evaluateBeforeSend(rtpTs, nowNs, wallMs, isFirst);
-                        long effTs = rtpTs + dec.advanceSamples;
-                        boolean firstSync = isFirst || dec.forceFirstSync;
-                        boolean sendSync = firstSync || ((txPackets % CarPlayAudioStreamer.RTCP_SYNC_INTERVAL_FRAMES) == 0L);
-                        if (sendSync && controlUdpSocket != null && !controlUdpSocket.isClosed() && peerControlPort > 0) {
-                            try {
-                                long rtpNow = (effTs - latencySamples) & 0xFFFFFFFFL;
-                                double syncWallMs = clockTracker.computeSyncNtpMillis(effTs, nowNs, !firstSync);
-                                long ntpNow = CarPlayAudioStreamer.ntpFromEpochMillisDouble(syncWallMs);
-                                byte[] syncPkt = CarPlayTelephonyProtocol.buildTelephonyRtcpSyncPacket(
-                                    firstSync, rtpNow, ntpNow, effTs & 0xFFFFFFFFL);
-                                controlUdpSocket.send(new DatagramPacket(syncPkt, syncPkt.length, peerAddr, peerControlPort));
-                                syncCount++;
-                            } catch (Throwable ignored) {}
+                        long effTs = rtpTs;
+                        boolean marker = isFirst;
+                        if (controlUdpSocket != null && !controlUdpSocket.isClosed() && peerControlPort > 0) {
+                            double wallMs = NtpTimingResponder.currentMonotonicEpochMillis();
+                            CarPlayAudioStreamer.SyncDecision dec =
+                                clockTracker.evaluateBeforeSend(rtpTs, nowNs, wallMs, isFirst);
+                            effTs = rtpTs + dec.advanceSamples;
+                            marker = isFirst || dec.forceRtpMarker;
+                            boolean firstSync = isFirst || dec.forceFirstSync;
+                            boolean sendSync = firstSync || ((txPackets % CarPlayAudioStreamer.RTCP_SYNC_INTERVAL_FRAMES) == 0L);
+                            if (sendSync) {
+                                try {
+                                    long rtpNow = (effTs - latencySamples) & 0xFFFFFFFFL;
+                                    double syncWallMs = clockTracker.computeSyncNtpMillis(effTs, nowNs, !firstSync);
+                                    long ntpNow = CarPlayAudioStreamer.ntpFromEpochMillisDouble(syncWallMs);
+                                    byte[] syncPkt = CarPlayTelephonyProtocol.buildTelephonyRtcpSyncPacket(
+                                        firstSync, rtpNow, ntpNow, effTs & 0xFFFFFFFFL);
+                                    controlUdpSocket.send(new DatagramPacket(syncPkt, syncPkt.length, peerAddr, peerControlPort));
+                                    syncCount++;
+                                } catch (Throwable ignored) {}
+                            }
                         }
-                        byte[] wire = CarPlayTelephonyProtocol.encryptRtpPacket(
-                            outputKey, seq++ & 0xFFFF, effTs & 0xFFFFFFFFL, ssrc,
-                            isFirst || dec.forceRtpMarker, pcmBuf, nonce++);
+                        byte[] wire = encryptor.encryptPacket(
+                            seq++ & 0xFFFF, effTs & 0xFFFFFFFFL, ssrc,
+                            marker, pcmBuf, nonce++);
                         udpSocket.send(new DatagramPacket(wire, wire.length, peerAddr, peerDataPort));
+                        long sendNowMs = nowNs / 1_000_000L;
+                        if (lastSendMs > 0L) {
+                            long gapMs = sendNowMs - lastSendMs;
+                            if (gapMs > maxInterSendMs) maxInterSendMs = gapMs;
+                        }
+                        lastSendMs = sendNowMs;
                         rtpTs = effTs + spf;
                         txPackets++;
                     }
@@ -401,7 +805,8 @@ public final class CarPlayTelephonyBridge {
                 log.event("TELEPHONY_DL_STOPPED",
                     "txPackets=" + txPackets + " pcmFrames=" + pcmFrames
                         + " nonZeroPct=" + nzPct + " maxPeak=" + maxPeak
-                        + " syncCount=" + syncCount + " ctrlPort=" + peerControlPort);
+                        + " syncCount=" + syncCount + " ctrlPort=" + peerControlPort
+                        + " maxGapMs=" + maxInterSendMs);
             }
             stopAll.run();
         }
@@ -426,7 +831,12 @@ public final class CarPlayTelephonyBridge {
         int decSampleRate = rate;
         int decChannels = 1;
         boolean decFormatLogged = false;
+        CarPlayMicProtocol.RtpDecryptor decryptor = null;
         try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (Throwable ignored) {}
+        try {
+            decryptor = new CarPlayMicProtocol.RtpDecryptor(inputKey);
             udpSocket.setSoTimeout(500);
             if (isOpus) {
                 decoder = createOpusDecoder(rate);
@@ -437,7 +847,32 @@ public final class CarPlayTelephonyBridge {
             long ptsUs = 0L;
             long frameUs = (spf * 1_000_000L) / rate;
 
-            try (FileOutputStream fos = new FileOutputStream(pstn.ulWritePfd.getFileDescriptor())) {
+            final java.util.concurrent.ArrayBlockingQueue<byte[]> ulQueue =
+                new java.util.concurrent.ArrayBlockingQueue<>(10);
+            final java.util.concurrent.atomic.AtomicBoolean writerAlive =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+            final java.util.concurrent.atomic.AtomicLong queueDrops =
+                new java.util.concurrent.atomic.AtomicLong(0L);
+            Thread writerThread = new Thread(() -> {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+                } catch (Throwable ignored) {}
+                try (FileOutputStream fos = new FileOutputStream(pstn.ulWritePfd.getFileDescriptor())) {
+                    while (writerAlive.get() && activeFlag.get() && (canceled == null || !canceled.getAsBoolean())) {
+                        byte[] frame = ulQueue.poll(100L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        if (frame != null && frame.length > 0) {
+                            fos.write(frame);
+                        }
+                    }
+                } catch (Throwable t) {
+                    if (log != null && activeFlag.get() && writerAlive.get()) {
+                        log.event("TELEPHONY_UL_WARN", "writerException=" + t.getClass().getSimpleName());
+                    }
+                }
+            }, "CarBridge-Telephony-UL-Writer");
+            writerThread.setDaemon(true);
+            writerThread.start();
+            try {
                 while (activeFlag.get() && (canceled == null || !canceled.getAsBoolean())) {
                     try {
                         udpSocket.receive(pkt);
@@ -445,8 +880,7 @@ public final class CarPlayTelephonyBridge {
                         continue;
                     }
                     int wireLen = pkt.getLength();
-                    byte[] payload = CarPlayTelephonyProtocol.decryptRtpPacket(
-                        inputKey, pkt.getData(), wireLen);
+                    byte[] payload = decryptor.decryptPacket(pkt.getData(), wireLen);
                     if (payload == null || payload.length == 0) continue;
                     rxPackets++;
                     if (decoder != null) {
@@ -519,10 +953,13 @@ public final class CarPlayTelephonyBridge {
                                     log.event("TELEPHONY_UL_PUMPING",
                                         "rxPackets=" + rxPackets + " decodedFrames=" + decodedFrames
                                             + " outBytes=" + ulPcm.length
-                                            + " nonZeroPct=" + nzPct + " peak=" + maxPeak);
+                                            + " nonZeroPct=" + nzPct + " peak=" + maxPeak
+                                            + " qDrops=" + queueDrops.get());
                                 }
-                                if (ulPcm.length > 0) {
-                                    fos.write(ulPcm);
+                                if (ulPcm.length > 0 && !ulQueue.offer(ulPcm)) {
+                                    ulQueue.poll();
+                                    queueDrops.incrementAndGet();
+                                    ulQueue.offer(ulPcm);
                                 }
                             }
                             decoder.releaseOutputBuffer(outIdx, false);
@@ -533,9 +970,16 @@ public final class CarPlayTelephonyBridge {
                         int framePeak = measurePcmPeak(payload);
                         if (framePeak > maxPeak) maxPeak = framePeak;
                         if (framePeak > 8) nonZeroFrames++;
-                        fos.write(payload);
+                        if (!ulQueue.offer(payload)) {
+                            ulQueue.poll();
+                            queueDrops.incrementAndGet();
+                            ulQueue.offer(payload);
+                        }
                     }
                 }
+            } finally {
+                writerAlive.set(false);
+                writerThread.interrupt();
             }
         } catch (Throwable t) {
             if (log != null && activeFlag.get()) {
@@ -550,7 +994,9 @@ public final class CarPlayTelephonyBridge {
                 int nzPct = (int) Math.round((nonZeroFrames * 100.0) / Math.max(1L, decodedFrames));
                 log.event("TELEPHONY_UL_STOPPED",
                     "rxPackets=" + rxPackets + " decodedFrames=" + decodedFrames
-                        + " nonZeroPct=" + nzPct + " maxPeak=" + maxPeak);
+                        + " nonZeroPct=" + nzPct + " maxPeak=" + maxPeak
+                        + " rxLost=" + (decryptor != null ? decryptor.lost : 0L)
+                        + " rxRej=" + (decryptor != null ? decryptor.rejected : 0L));
             }
             stopAll.run();
         }

@@ -3,13 +3,28 @@
 
 package dev.carbridge.probe.domain;
 
-/** One vehicle's observed SDP parameter; never a channel range or universal CarPlay port. */
+/**
+ * Bluetooth address validation and suffix matching helpers.
+ * Keeps legacy {@link #CHANNEL} / {@link #PEER_SUFFIX} constants for backward-compatible
+ * BMW MGU-48 fast-wakeup tests, while new callers should prefer dynamic profile/suffix matching.
+ */
 public final class VerifiedChannel {
     public static final int CHANNEL=4;
     public static final String PEER_SUFFIX="62:36";
     private VerifiedChannel(){}
+
+    public static boolean isValidBluetoothAddress(String address){
+        return address!=null && address.matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}");
+    }
+
+    public static boolean matchesSuffix(String address, String suffix){
+        if(!isValidBluetoothAddress(address) || suffix==null || suffix.isEmpty() || suffix.length()>address.length()){
+            return false;
+        }
+        return address.regionMatches(true, address.length()-suffix.length(), suffix, 0, suffix.length());
+    }
+
     public static boolean matches(String address){
-        return address!=null && address.matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")
-            && address.regionMatches(true,address.length()-5,PEER_SUFFIX,0,5);
+        return matchesSuffix(address, PEER_SUFFIX);
     }
 }

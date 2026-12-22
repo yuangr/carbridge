@@ -5,8 +5,11 @@ package dev.carbridge.probe.data;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
@@ -14,6 +17,7 @@ import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.View;
@@ -66,6 +70,48 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
 
     public static boolean isServiceEnabled() {
         return activeInstance != null;
+    }
+
+    /**
+     * Silently re-enables this accessibility service via {@code WRITE_SECURE_SETTINGS} when Android
+     * cleared it after a force-stop or {@code adb install -r} update, preserving all other enabled
+     * accessibility services (e.g. GKD).
+     */
+    public static boolean tryEnsureEnabledViaSecureSettings(Context context) {
+        if (context == null) return false;
+        if (isServiceEnabled()) return true;
+        try {
+            Context appCtx = context.getApplicationContext();
+            if (appCtx.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+            ContentResolver cr = appCtx.getContentResolver();
+            String pkg = appCtx.getPackageName();
+            String fullComp = pkg + "/" + CarPlayAccessibilityService.class.getName();
+            String shortComp = pkg + "/.data.CarPlayAccessibilityService";
+            String existing = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            boolean present = false;
+            if (existing != null && !existing.isEmpty()) {
+                String[] parts = existing.split(":");
+                for (String part : parts) {
+                    if (fullComp.equals(part) || shortComp.equals(part)) {
+                        present = true;
+                        break;
+                    }
+                }
+            }
+            if (!present) {
+                String nextVal = (existing == null || existing.trim().isEmpty())
+                    ? fullComp
+                    : existing + ":" + fullComp;
+                Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, nextVal);
+            }
+            Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**

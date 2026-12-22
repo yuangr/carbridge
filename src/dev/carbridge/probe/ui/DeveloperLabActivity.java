@@ -204,16 +204,15 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
                     .show();
             });
         });
-        wirelessAdbProbeBtn.setVisibility(View.GONE);
         root.addView(wirelessAdbProbeBtn, lpMarginBottom(10));
 
         // Target Override Card
         root.addView(theme.sectionTitle(this, "调试测试台与蓝牙标识覆写"));
         LinearLayout cfgCard = theme.card(this, 14);
-        cfgCard.addView(theme.label(this, "调试目标 IP（留空=自动探测宝马车机；USB 控制台填 127.0.0.1）", 12, theme.textSecondary, false));
+        cfgCard.addView(theme.label(this, "调试目标 IP（留空=自动探测车机；USB 控制台填 127.0.0.1）", 12, theme.textSecondary, false));
         debugHostInput = new EditText(this);
         debugHostInput.setSingleLine(true);
-        debugHostInput.setHint("留空自动探测宝马车机 | USB联调填 127.0.0.1");
+        debugHostInput.setHint("留空自动探测车机 | USB联调填 127.0.0.1");
         debugHostInput.setText(AppPreferences.loadDebugRtspHost(this));
         debugHostInput.setTextColor(theme.textPrimary);
         debugHostInput.setHintTextColor(theme.textSecondary);

@@ -498,12 +498,16 @@ public final class BuiltinAdbEngine {
         CarPlayAccessibilityService.disarmPairingAutoRead();
         AdbPairingService.stop(ctx);
 
-        // Immediately spawn CarDisplayDaemon and grant WRITE_SECURE_SETTINGS!
+        // Immediately spawn CarDisplayDaemon and auto-grant all permissions + BT MAC!
         Result act = autoActivateDaemonBlocking(ctx, true);
         if (act.daemonConnected) {
+            if (CarDisplayController.supportsOneClickGrant() && !hasWriteSecureSettings(ctx)) {
+                CarDisplayController.grantAllAppPermissionsAndDetectMacBlocking(ctx);
+            }
+            CarDisplayController.notifyExternalStateChanged();
             String msg = "配对并激活成功 (UID " + CarDisplayController.getDaemonUid() + ")！"
                 + (hasWriteSecureSettings(ctx)
-                    ? "已取得永久自启权限，后续重启手机无需再次配对。"
+                    ? "已取得永久自启权限并自动补齐常用权限，后续重启手机无需再次配对。"
                     : "守护进程已启动。");
             BuiltinAdbKeyStore.setLastStatusNote(ctx, msg);
             return new Result(true, false, false, true, msg);
@@ -643,6 +647,7 @@ public final class BuiltinAdbEngine {
                 && !CarDisplayController.isVirtualDisplaySessionMounted();
             if (CarDisplayController.isDaemonConnected() && !needUpgrade) {
                 CarDisplayController.grantWriteSecureSettingsIfNeeded(ctx);
+                CarDisplayController.autoDetectBtMacIfNeeded(ctx);
                 return new Result(true, false, false, true,
                     "独立虚拟屏引擎已就绪 (UID " + CarDisplayController.getDaemonUid() + ")");
             }
@@ -733,6 +738,12 @@ public final class BuiltinAdbEngine {
                                 toggledAdbWifiOn = false;
                             }
                             if (CarDisplayController.isDaemonConnected()) {
+                                if (CarDisplayController.supportsOneClickGrant()
+                                        && (userTriggered
+                                            || !hasWriteSecureSettings(ctx)
+                                            || dev.carbridge.probe.data.AppPreferences.loadControllerBtMac(ctx).trim().isEmpty())) {
+                                    CarDisplayController.grantAllAppPermissionsAndDetectMacBlocking(ctx);
+                                }
                                 String okMsg = "独立虚拟屏引擎已自动激活 (UID " + CarDisplayController.getDaemonUid() + ")";
                                 BuiltinAdbKeyStore.setLastStatusNote(ctx, okMsg);
                                 return new Result(true, false, false, true, okMsg);

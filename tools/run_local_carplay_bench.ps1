@@ -1,6 +1,6 @@
 param(
     [string]$JavaPath = 'C:\Program Files\Android\Android Studio\jbr',
-    [string]$BenchOutDir = 'C:\Users\yuan_guangrong\.gemini\antigravity\brain\63d877dc-8d01-4f11-88dd-ca974349cd3f\scratch\bench_out'
+    [string]$BenchOutDir = (Join-Path $env:TEMP 'carbridge-bench-out')
 )
 
 $ErrorActionPreference = 'Stop'

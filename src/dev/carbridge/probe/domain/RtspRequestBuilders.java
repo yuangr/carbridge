@@ -488,6 +488,7 @@ final class RtspRequestBuilders {
         StringBuilder sb = new StringBuilder();
         sb.append("TEARDOWN rtsp://").append(targetHost).append("/ ").append(RTSP_VERSION).append("\r\n");
         sb.append("CSeq: ").append(cseq).append("\r\n");
+        sb.append("Session: ").append(sUuid).append("\r\n");
         sb.append("Active-Remote: ").append(ACTIVE_REMOTE).append("\r\n");
         sb.append("X-Apple-Session-ID: ").append(sUuid).append("\r\n");
         sb.append("User-Agent: ").append(effectiveUserAgent(userAgentOverride)).append("\r\n");

@@ -179,15 +179,99 @@ public final class ClusterMapLayout {
         return String.format(Locale.ROOT, "%.1f 公里", meters / 1000.0);
     }
 
+    /** Splits distance into {@code [number, unit]} for large hero typography. */
+    public static String[] splitDistance(int meters) {
+        if (meters <= 0) {
+            return new String[] { "前方", "" };
+        }
+        if (meters < 1000) {
+            int rounded = meters > 100 ? ((meters + 5) / 10) * 10 : meters;
+            return new String[] { String.valueOf(rounded), "米" };
+        }
+        return new String[] { String.format(Locale.ROOT, "%.1f", meters / 1000.0), "公里" };
+    }
+
+    /** Formats remaining route duration concisely in Chinese. */
+    public static String formatRemainTimeMinutes(int seconds) {
+        if (seconds <= 0) return "";
+        int totalMin = Math.max(1, Math.round(seconds / 60.0f));
+        if (totalMin < 60) {
+            return totalMin + " 分钟";
+        }
+        int hours = totalMin / 60;
+        int remMin = totalMin % 60;
+        return remMin > 0 ? (hours + " 小时 " + remMin + " 分") : (hours + " 小时");
+    }
+
+    /** Formats upcoming secondary maneuver preview text for the cluster card. */
+    public static String formatSecondaryManeuver(Iap2RouteGuidanceHelper.SecondaryManeuver sm) {
+        if (sm == null) return "";
+        String turn;
+        switch (sm.maneuverType) {
+            case Iap2RouteGuidanceHelper.MAN_TYPE_LEFT_TURN:
+            case Iap2RouteGuidanceHelper.MAN_TYPE_SHARP_LEFT_TURN:
+                turn = "左转";
+                break;
+            case Iap2RouteGuidanceHelper.MAN_TYPE_RIGHT_TURN:
+            case Iap2RouteGuidanceHelper.MAN_TYPE_SHARP_RIGHT_TURN:
+                turn = "右转";
+                break;
+            case Iap2RouteGuidanceHelper.MAN_TYPE_SLIGHT_LEFT_TURN:
+            case Iap2RouteGuidanceHelper.MAN_TYPE_KEEP_LEFT:
+                turn = "靠左";
+                break;
+            case Iap2RouteGuidanceHelper.MAN_TYPE_SLIGHT_RIGHT_TURN:
+            case Iap2RouteGuidanceHelper.MAN_TYPE_KEEP_RIGHT:
+            case Iap2RouteGuidanceHelper.MAN_TYPE_OFF_RAMP:
+                turn = "靠右";
+                break;
+            case Iap2RouteGuidanceHelper.MAN_TYPE_U_TURN:
+                turn = "掉头";
+                break;
+            case Iap2RouteGuidanceHelper.MAN_TYPE_ENTER_ROUNDABOUT:
+            case Iap2RouteGuidanceHelper.MAN_TYPE_EXIT_ROUNDABOUT:
+                turn = "环岛";
+                break;
+            case Iap2RouteGuidanceHelper.MAN_TYPE_ARRIVE_AT_DESTINATION:
+                turn = "到达终点";
+                break;
+            default:
+                turn = "直行";
+                break;
+        }
+        String distPart = sm.distanceBetweenM > 0 ? (formatDistanceMeters(sm.distanceBetweenM) + " ") : "";
+        return "随后 " + distPart + turn;
+    }
+
+    /** Human-readable cluster banner label for the foreground map app package. */
+    public static String clusterMapLabel(String primaryPackage) {
+        if (AppCatalog.isAmapPackage(primaryPackage)) return "高德地图 · 仪表盘";
+        if (AppCatalog.PKG_BAIDU_MAP.equals(primaryPackage)) return "百度地图 · 仪表盘";
+        if (AppCatalog.PKG_TENCENT_MAP.equals(primaryPackage)) return "腾讯地图 · 仪表盘";
+        if (AppCatalog.PKG_GOOGLE_MAPS.equals(primaryPackage)) return "Google 地图 · 仪表盘";
+        return "地图 · 仪表盘";
+    }
+
     /** Converts a route-guidance snapshot into an immutable cluster overlay model with fingerprint. */
     public static BannerModel fromSnapshot(
             Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap,
             boolean showEta,
             String formattedEtaClock) {
+        return fromSnapshot(snap, showEta, formattedEtaClock, "高德地图 · 仪表盘");
+    }
+
+    /** Same as {@link #fromSnapshot(RouteGuidanceSnapshot, boolean, String)} with an explicit cruise label. */
+    public static BannerModel fromSnapshot(
+            Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap,
+            boolean showEta,
+            String formattedEtaClock,
+            String cruiseLabel) {
         if (snap == null || !snap.isActiveRoute()) {
-            String fp = "cruise|" + (formattedEtaClock != null ? formattedEtaClock : "");
+            String label = (cruiseLabel != null && !cruiseLabel.trim().isEmpty())
+                ? cruiseLabel.trim() : "高德地图 · 仪表盘";
+            String fp = "cruise|" + label + "|" + (formattedEtaClock != null ? formattedEtaClock : "");
             return new BannerModel(false, Iap2RouteGuidanceHelper.MAN_TYPE_NO_TURN,
-                "", "高德地图 · 仪表盘", "", formattedEtaClock != null ? formattedEtaClock : "",
+                "", label, "", formattedEtaClock != null ? formattedEtaClock : "",
                 Collections.<Iap2RouteGuidanceHelper.LaneInfo>emptyList(), fp);
         }
 
@@ -232,5 +316,26 @@ public final class ClusterMapLayout {
             || "com.baidu.baidumap".equals(pkg)
             || "com.tencent.map".equals(pkg)
             || "com.google.android.apps.maps".equals(pkg);
+    }
+
+    /**
+     * Decides whether the cluster {@code type=111} surface should mirror the live map app.
+     * When card-only mode is enabled, non-Amap map apps (e.g. Baidu Map) without active structured
+     * TBT guidance automatically fall back to live map mirroring instead of staying on standby.
+     */
+    public static boolean shouldShowClusterLiveMap(
+            boolean cardOnlyMode,
+            boolean primaryIsMapApp,
+            String primaryPackage,
+            boolean hasActiveStructuredGuidance,
+            boolean homeOverlayVisible,
+            boolean hasFirstFrame) {
+        if (!primaryIsMapApp || homeOverlayVisible || !hasFirstFrame) {
+            return false;
+        }
+        if (!cardOnlyMode) {
+            return true;
+        }
+        return !hasActiveStructuredGuidance && !AppCatalog.isAmapPackage(primaryPackage);
     }
 }

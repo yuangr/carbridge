@@ -17,10 +17,25 @@ public final class UpdateCheckerPolicy {
     public static final String AUTHOR_NAME = "yuangr";
     public static final String REPO_OWNER = "yuangr";
     public static final String REPO_NAME = "carbridge";
-    public static final String REPO_WEB_URL = "https://github.com/yuangr/carbridge";
-    public static final String RELEASES_WEB_URL = "https://github.com/yuangr/carbridge/releases";
-    public static final String LATEST_RELEASE_API_URL =
-        "https://api.github.com/repos/yuangr/carbridge/releases/latest";
+    public static final String REPO_WEB_URL = buildRepoWebUrl(REPO_OWNER, REPO_NAME);
+    public static final String RELEASES_WEB_URL = buildReleasesWebUrl(REPO_OWNER, REPO_NAME);
+    public static final String LATEST_RELEASE_API_URL = buildLatestReleaseApiUrl(REPO_OWNER, REPO_NAME);
+
+    public static String buildRepoWebUrl(String owner, String repo) {
+        String o = (owner == null || owner.trim().isEmpty()) ? REPO_OWNER : owner.trim();
+        String r = (repo == null || repo.trim().isEmpty()) ? REPO_NAME : repo.trim();
+        return "https://github.com/" + o + "/" + r;
+    }
+
+    public static String buildReleasesWebUrl(String owner, String repo) {
+        return buildRepoWebUrl(owner, repo) + "/releases";
+    }
+
+    public static String buildLatestReleaseApiUrl(String owner, String repo) {
+        String o = (owner == null || owner.trim().isEmpty()) ? REPO_OWNER : owner.trim();
+        String r = (repo == null || repo.trim().isEmpty()) ? REPO_NAME : repo.trim();
+        return "https://api.github.com/repos/" + o + "/" + r + "/releases/latest";
+    }
 
     /** Minimum interval between automatic cold-start update checks (6 hours). */
     public static final long AUTO_CHECK_COOLDOWN_MS = 6L * 60L * 60L * 1000L;
@@ -68,6 +83,17 @@ public final class UpdateCheckerPolicy {
     }
 
     private UpdateCheckerPolicy() {}
+
+    /** Returns true when {@code host} is an official GitHub / Release asset download host. */
+    public static boolean isTrustedDownloadHost(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (h.isEmpty()) return false;
+        return "github.com".equals(h)
+            || "api.github.com".equals(h)
+            || h.endsWith(".github.com")
+            || h.endsWith(".githubusercontent.com");
+    }
 
     /** Strips leading {@code v}/{@code V} and surrounding whitespace. */
     public static String normalizeVersion(String raw) {

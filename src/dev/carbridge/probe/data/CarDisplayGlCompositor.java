@@ -12,6 +12,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
@@ -40,6 +41,8 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import dev.carbridge.probe.domain.AmapTrafficLightHelper;
+import dev.carbridge.probe.domain.AppCatalog;
 import dev.carbridge.probe.domain.CarDisplayLayout;
 import dev.carbridge.probe.domain.ClusterMapLayout;
 import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
@@ -62,6 +65,7 @@ public final class CarDisplayGlCompositor {
     private static final int HOME_TEX_H = 705;
     private static volatile boolean highFpsMode = true;
     private static volatile boolean adaptiveCruiseFps = true;
+    private static volatile String lastVfrTierLabel = "ACTIVE/60fps";
 
     public static void setHighFpsMode(boolean enabled) {
         highFpsMode = enabled;
@@ -79,14 +83,24 @@ public final class CarDisplayGlCompositor {
         return adaptiveCruiseFps;
     }
 
+    /** Returns the most recently evaluated VFR tier label (e.g. {@code ACTIVE/60fps}, {@code CRUISE/30fps}, {@code IDLE/8fps}). */
+    public static String getCurrentVfrTierLabel() {
+        return lastVfrTierLabel;
+    }
+
     private long minFrameIntervalNs() {
+        long nowNs = System.nanoTime();
         boolean activeVideo = mediaSessionVideoPlaying
             || DaemonRecoveryPolicy.isVideoPlaybackPackage(CarDisplayController.getLastPrimaryPackage());
-        return DaemonRecoveryPolicy.resolveCompositorFrameIntervalNs(
+        long sinceContentNs = lastContentFrameNs > 0L ? Math.max(0L, nowNs - lastContentFrameNs) : 0L;
+        long intervalNs = DaemonRecoveryPolicy.resolveThermalCompositorFrameIntervalNs(
             highFpsMode,
             adaptiveCruiseFps,
-            System.nanoTime() - lastInteractionNs,
+            Math.max(0L, nowNs - lastInteractionNs),
+            sinceContentNs,
             activeVideo);
+        lastVfrTierLabel = DaemonRecoveryPolicy.describeCompositorVfrTier(intervalNs);
+        return intervalNs;
     }
 
     private static final Typeface TF_BOLD = Typeface.create(Typeface.SANS_SERIF, 700, false);
@@ -205,6 +219,13 @@ public final class CarDisplayGlCompositor {
     private int clusterSafeH = 0;
     private volatile boolean clusterShowEta = true;
     private volatile boolean clusterPrimaryIsMapApp = true;
+    private volatile String clusterPrimaryPackage = "";
+    private volatile boolean clusterCardOnlyMode = true;
+    private int clusterSwitchSeq = 0;
+    private Runnable pendingClusterMapRestore = null;
+    private volatile String latestClusterMediaLabel = "";
+    private int clusterMaxRouteRemainDisM = 0;
+    private String clusterRouteKey = "";
     private int clusterOverlayTexId = 0;
     private boolean clusterOverlayTexAllocated = false;
     private Bitmap clusterOverlayBitmap;
@@ -263,11 +284,14 @@ public final class CarDisplayGlCompositor {
     private final float[] quadScratch = new float[16];
     private volatile boolean released;
     private boolean hasFirstFrame;
+    private boolean primaryFramePending;
     private long lastSwapPtsNs;
     private long lastRenderNs;
+    private volatile long lastContentFrameNs;
     private volatile long lastInteractionNs = System.nanoTime();
     private volatile boolean nightMode = true;
     private volatile int homeFocusIndex = -1;
+    private volatile int homePressedHit = CarDisplayLayout.HOME_HIT_NONE;
     private volatile int dockKnobFocusSlot = CarDisplayLayout.DOCK_SLOT_NONE;
     private volatile int knobFocusSlot = -1;
     private volatile float knobFocusLeftNorm = 0f;
@@ -299,6 +323,7 @@ public final class CarDisplayGlCompositor {
     private volatile boolean homeOverlayDirty = false;
     private boolean homeOverlayTexAllocated = false;
     private volatile boolean homeOverlayVisible = false;
+    private volatile boolean lyricsExpanded = false;
     private String mediaPollerTrackKey = "";
     private Bitmap mediaPollerArt = null;
     private String mediaPollerVisualKey = "";
@@ -471,7 +496,7 @@ public final class CarDisplayGlCompositor {
             }
         });
         try {
-            if (!latch.await(800L, TimeUnit.MILLISECONDS)) {
+            if (!latch.await(1500L, TimeUnit.MILLISECONDS)) {
                 return false;
             }
         } catch (InterruptedException ie) {
@@ -499,12 +524,91 @@ public final class CarDisplayGlCompositor {
         });
     }
 
-    /** Controls whether the secondary {@code type=111} cluster mirrors the primary map surface. */
-    public void setClusterPrimaryIsMapApp(boolean isMap) {
+    /** Pre-syncs cluster mode flags before {@link #attachClusterOutputSurface} renders its initial frame. */
+    public void syncClusterStateImmediate(boolean cardOnly, boolean isMap) {
+        syncClusterStateImmediate(cardOnly, isMap, clusterPrimaryPackage);
+    }
+
+    /** Pre-syncs cluster mode flags and foreground map package before initial cluster render. */
+    public void syncClusterStateImmediate(boolean cardOnly, boolean isMap, String primaryPkg) {
+        final String cleanPkg = primaryPkg != null ? primaryPkg : "";
+        clusterCardOnlyMode = cardOnly;
         clusterPrimaryIsMapApp = isMap;
-        if (released || glHandler == null) return;
+        clusterPrimaryPackage = cleanPkg;
+        if (released || glHandler == null) {
+            return;
+        }
         glHandler.post(() -> {
             if (released) return;
+            clusterSwitchSeq++;
+            if (pendingClusterMapRestore != null) {
+                glHandler.removeCallbacks(pendingClusterMapRestore);
+                pendingClusterMapRestore = null;
+            }
+            clusterCardOnlyMode = cardOnly;
+            clusterPrimaryIsMapApp = isMap;
+            clusterPrimaryPackage = cleanPkg;
+            lastClusterOverlayFingerprint = "";
+        });
+    }
+
+    /** Controls whether the secondary {@code type=111} cluster stays in Style A nav-card mode. */
+    public void setClusterCardOnlyMode(boolean cardOnly) {
+        if (released || glHandler == null) {
+            clusterCardOnlyMode = cardOnly;
+            return;
+        }
+        glHandler.post(() -> {
+            if (released) return;
+            clusterCardOnlyMode = cardOnly;
+            lastClusterOverlayFingerprint = "";
+            if (clusterEglSurface != EGL14.EGL_NO_SURFACE) {
+                renderClusterFrameLocked(System.nanoTime(), true);
+                ensureEglCurrentLocked();
+            }
+        });
+    }
+
+    /** Controls whether the secondary {@code type=111} cluster mirrors the primary map surface. */
+    public void setClusterPrimaryIsMapApp(boolean isMap) {
+        setClusterPrimaryMapState(isMap, isMap ? clusterPrimaryPackage : "");
+    }
+
+    /** Updates foreground map flag and package name for cluster card-vs-live-mirror arbitration. */
+    public void setClusterPrimaryMapState(boolean isMap, String primaryPkg) {
+        final String cleanPkg = primaryPkg != null ? primaryPkg : "";
+        if (released || glHandler == null) {
+            clusterPrimaryIsMapApp = isMap;
+            clusterPrimaryPackage = cleanPkg;
+            return;
+        }
+        glHandler.post(() -> {
+            if (released) return;
+            final int seq = ++clusterSwitchSeq;
+            if (pendingClusterMapRestore != null) {
+                glHandler.removeCallbacks(pendingClusterMapRestore);
+                pendingClusterMapRestore = null;
+            }
+            if (isMap && !clusterPrimaryIsMapApp && (!clusterCardOnlyMode || !AppCatalog.isAmapPackage(cleanPkg))) {
+                // Delay switching back to live OES mirror briefly (~220ms) so the main map app
+                // finishes rendering its foreground frame and avoids flashing stale non-map UI.
+                Runnable restoreTask = () -> {
+                    pendingClusterMapRestore = null;
+                    if (released || seq != clusterSwitchSeq) return;
+                    clusterPrimaryIsMapApp = true;
+                    clusterPrimaryPackage = cleanPkg;
+                    lastClusterOverlayFingerprint = "";
+                    if (clusterEglSurface != EGL14.EGL_NO_SURFACE) {
+                        renderClusterFrameLocked(System.nanoTime(), true);
+                        ensureEglCurrentLocked();
+                    }
+                };
+                pendingClusterMapRestore = restoreTask;
+                glHandler.postDelayed(restoreTask, 220L);
+                return;
+            }
+            clusterPrimaryIsMapApp = isMap;
+            clusterPrimaryPackage = cleanPkg;
             lastClusterOverlayFingerprint = "";
             if (clusterEglSurface != EGL14.EGL_NO_SURFACE) {
                 renderClusterFrameLocked(System.nanoTime(), true);
@@ -629,6 +733,16 @@ public final class CarDisplayGlCompositor {
         invalidateHomeOverlay();
     }
 
+    /** Highlights the currently pressed app icon or header pill on the GL Home Overlay. */
+    public void setHomePressedHit(int hit) {
+        noteUserInteraction();
+        if (this.homePressedHit == hit || released) return;
+        this.homePressedHit = hit;
+        if (homeOverlayVisible) {
+            invalidateHomeOverlay();
+        }
+    }
+
     /** Updates the iDrive rotary focus ring over a projected app card (normalized 0..1 coords). */
     public void setKnobFocusNormalized(int slot, float left, float top, float right, float bottom) {
         noteUserInteraction();
@@ -738,6 +852,7 @@ public final class CarDisplayGlCompositor {
         if (released) return;
         if (!visible) {
             homeFocusIndex = -1;
+            homePressedHit = CarDisplayLayout.HOME_HIT_NONE;
         }
         homeOverlayVisible = visible;
         if (visible) {
@@ -745,7 +860,7 @@ public final class CarDisplayGlCompositor {
             synchronized (homeBitmapLock) {
                 needRender = (readyHomeIdx < 0);
             }
-            if (needRender || homeFocusIndex >= 0) {
+            if (needRender || homeFocusIndex >= 0 || homePressedHit != CarDisplayLayout.HOME_HIT_NONE) {
                 scheduleHomeOverlayRender(0L);
             }
         }
@@ -754,6 +869,10 @@ public final class CarDisplayGlCompositor {
                 if (released) return;
                 lastDockStateKey = "";
                 renderCurrentFrameLocked();
+                if (clusterEglSurface != EGL14.EGL_NO_SURFACE) {
+                    renderClusterFrameLocked(System.nanoTime(), true);
+                    ensureEglCurrentLocked();
+                }
             });
         }
     }
@@ -801,6 +920,18 @@ public final class CarDisplayGlCompositor {
     /** Returns true when a live MediaSession is currently displayed on the Right Media Card. */
     public boolean hasActiveMediaSession() {
         return mediaSessionActive;
+    }
+
+    /** Toggles full-card multi-line lyrics mode on the Right Media Card. */
+    public boolean toggleLyricsExpanded() {
+        boolean next = !lyricsExpanded;
+        lyricsExpanded = next;
+        invalidateMediaCard();
+        return next;
+    }
+
+    public boolean isLyricsExpanded() {
+        return lyricsExpanded;
     }
 
     /** Flashes 120ms tactile press feedback on the tapped Right Media Card button or pill. */
@@ -853,12 +984,41 @@ public final class CarDisplayGlCompositor {
         boolean hasAccess = snap == null || snap.hasAccess;
         boolean isPlaying = snap != null && snap.isPlaying;
         mediaSessionVideoPlaying = isPlaying && DaemonRecoveryPolicy.isVideoPlaybackPackage(snap.packageName);
+        String nextClusterMediaLabel = "";
+        if (hasSession && isPlaying && snap.title != null && !snap.title.trim().isEmpty()) {
+            String t = snap.title.trim();
+            String a = snap.artist != null ? snap.artist.trim() : "";
+            nextClusterMediaLabel = a.isEmpty() ? t : (t + " · " + a);
+        }
+        boolean clusterMediaChanged = !nextClusterMediaLabel.equals(latestClusterMediaLabel);
+        latestClusterMediaLabel = nextClusterMediaLabel;
+        if (clusterMediaChanged && clusterEglSurface != EGL14.EGL_NO_SURFACE && glHandler != null) {
+            glHandler.post(() -> {
+                if (!released && clusterEglSurface != EGL14.EGL_NO_SURFACE) {
+                    renderClusterFrameLocked(System.nanoTime(), false);
+                    ensureEglCurrentLocked();
+                }
+            });
+        }
         int progHalfBucket = (hasSession && snap.durationMs > 0L)
             ? Math.max(0, Math.min(50, Math.round((snap.positionMs * 50f) / snap.durationMs)))
             : 0;
         long fiveSecBucket = hasSession ? (snap.positionMs / 5000L) : 0L;
         long durMs = hasSession ? snap.durationMs : 0L;
         String trackKey = snap != null ? snap.trackKey : "";
+        String lyricLine = (hasSession && isPlaying && snap.lyricLine != null) ? snap.lyricLine : "";
+        boolean showLyricsPage = hasSession && lyricsExpanded;
+        if (!hasSession && lyricsExpanded) {
+            lyricsExpanded = false;
+        }
+        String lyricWinSig = "";
+        if (showLyricsPage && isPlaying && snap != null && snap.lyricWindow != null) {
+            StringBuilder lsb = new StringBuilder();
+            for (String ln : snap.lyricWindow) {
+                lsb.append(ln != null ? ln : "").append('\u001f');
+            }
+            lyricWinSig = lsb.toString();
+        }
         boolean night = nightMode;
         int pressAction = pressedMediaAction;
         List<CarDisplayController.AppEntry> quickMusic = !hasSession
@@ -877,7 +1037,7 @@ public final class CarDisplayGlCompositor {
         }
         String vKey = minuteBucket + "|" + screenOff + "|" + night + "|" + hasSession + "|" + hasAccess + "|"
             + trackKey + "|" + isPlaying + "|" + progHalfBucket + "|" + durMs + "|" + fiveSecBucket
-            + "|" + pressAction + "|" + quickSig;
+            + "|" + lyricLine + "|" + showLyricsPage + "|" + lyricWinSig + "|" + pressAction + "|" + quickSig;
         if (sg.splitMode && sg.supportsSplit() && (needRender || forceMediaRepaint || !vKey.equals(mediaPollerVisualKey))) {
             mediaPollerVisualKey = vKey;
             renderMediaCardBitmapOnWorker(sg, snap, nowMs, screenOff, quickMusic, pressAction);
@@ -890,7 +1050,19 @@ public final class CarDisplayGlCompositor {
                 glHandler.post(mediaRepaintRunnable);
             }
         }
-        long nextDelayMs = hasSession ? (isPlaying ? 2500L : 4000L) : 15_000L;
+        long nextDelayMs;
+        if (!hasSession) {
+            nextDelayMs = 15_000L;
+        } else if (!isPlaying) {
+            nextDelayMs = 4000L;
+        } else if (snap.nextLyricDelayMs > 0L) {
+            nextDelayMs = Math.max(80L, Math.min(2500L, snap.nextLyricDelayMs + 25L));
+        } else if (dev.carbridge.probe.domain.MusicLyricsHelper.PKG_NETEASE_CLOUDMUSIC.equals(snap.packageName)
+                && lyricLine.isEmpty()) {
+            nextDelayMs = 1200L;
+        } else {
+            nextDelayMs = 2500L;
+        }
         if (!released && mediaHandler != null) {
             mediaHandler.postDelayed(mediaPollRunnable, nextDelayMs);
         }
@@ -1046,15 +1218,10 @@ public final class CarDisplayGlCompositor {
 
     private void onPrimaryFrameAvailable() {
         if (released || surfaceTexturePrimary == null) return;
-        try {
-            if (!ensureEglCurrentLocked()) return;
-            surfaceTexturePrimary.updateTexImage();
-            surfaceTexturePrimary.getTransformMatrix(stMatrixPrimary);
-            hasFirstFrame = true;
-            CarDisplayController.onVirtualDisplayFrameArrived(SystemClock.elapsedRealtime());
-        } catch (Throwable ignored) {
-            return;
-        }
+        primaryFramePending = true;
+        hasFirstFrame = true;
+        lastContentFrameNs = System.nanoTime();
+        CarDisplayController.onVirtualDisplayFrameArrived(SystemClock.elapsedRealtime());
         scheduleOrRenderLocked();
     }
 
@@ -1112,6 +1279,13 @@ public final class CarDisplayGlCompositor {
         if (released || surfaceTexturePrimary == null || eglDisplay == EGL14.EGL_NO_DISPLAY) return;
         try {
             if (!ensureEglCurrentLocked()) return;
+            if (primaryFramePending && surfaceTexturePrimary != null) {
+                primaryFramePending = false;
+                try {
+                    surfaceTexturePrimary.updateTexImage();
+                    surfaceTexturePrimary.getTransformMatrix(stMatrixPrimary);
+                } catch (Throwable ignored) {}
+            }
             maybeUploadHomeOverlayTextureLocked();
             if (!hasFirstFrame && !(homeOverlayVisible && homeOverlayTexAllocated)) return;
 
@@ -1176,24 +1350,161 @@ public final class CarDisplayGlCompositor {
         } catch (Throwable ignored) {}
     }
 
+    private static final class ClusterCardRenderState {
+        final boolean showLiveMap;
+        final boolean night;
+        final Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap;
+        final ClusterMapLayout.BannerModel model;
+        final String secondaryText;
+        final String remainTimeText;
+        final String etaClock;
+        final int signalColor;
+        final String signalText;
+        final float routeProgress;
+        final String mediaLabel;
+        final String standbyTitle;
+        final String standbySubtitle;
+        final String fingerprint;
+
+        ClusterCardRenderState(
+                boolean showLiveMap,
+                boolean night,
+                Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap,
+                ClusterMapLayout.BannerModel model,
+                String secondaryText,
+                String remainTimeText,
+                String etaClock,
+                int signalColor,
+                String signalText,
+                float routeProgress,
+                String mediaLabel,
+                String standbyTitle,
+                String standbySubtitle,
+                String fingerprint) {
+            this.showLiveMap = showLiveMap;
+            this.night = night;
+            this.snap = snap;
+            this.model = model;
+            this.secondaryText = secondaryText;
+            this.remainTimeText = remainTimeText;
+            this.etaClock = etaClock;
+            this.signalColor = signalColor;
+            this.signalText = signalText;
+            this.routeProgress = routeProgress;
+            this.mediaLabel = mediaLabel;
+            this.standbyTitle = standbyTitle;
+            this.standbySubtitle = standbySubtitle;
+            this.fingerprint = fingerprint;
+        }
+    }
+
+    private ClusterCardRenderState buildClusterCardRenderStateLocked(
+            boolean showLiveMap,
+            Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap) {
+        String etaClock = (snap != null && snap.etaEpochSec > 0L)
+            ? dockTimeFormat.format(new Date(snap.etaEpochSec * 1000L))
+            : dockTimeFormat.format(new Date());
+        ClusterMapLayout.BannerModel model = ClusterMapLayout.fromSnapshot(
+            snap, clusterShowEta, etaClock, ClusterMapLayout.clusterMapLabel(clusterPrimaryPackage));
+        boolean night = nightMode;
+        if (showLiveMap) {
+            String fp = "map|" + model.fingerprint + "|" + night + "|" + clusterOutW + "x" + clusterOutH
+                + "|" + clusterSafeX + "," + clusterSafeY + "," + clusterSafeW + "," + clusterSafeH;
+            return new ClusterCardRenderState(
+                true, night, snap, model, "", "", etaClock, 0, "", 0f, "", "", "", fp);
+        }
+
+        String secondaryText = (snap != null && snap.secondaryManeuver != null)
+            ? ClusterMapLayout.formatSecondaryManeuver(snap.secondaryManeuver)
+            : "";
+        String remainTimeText = (snap != null && snap.routeRemainTimeSec > 0)
+            ? ClusterMapLayout.formatRemainTimeMinutes(snap.routeRemainTimeSec)
+            : "";
+        AmapTrafficLightHelper.TrafficSignal trafficSig = AmapLinkNavTracker.queryFreshTrafficSignal();
+        int signalColor = trafficSig != null ? trafficSig.color : 0;
+        String signalText = trafficSig != null
+            ? trafficSig.formatLabel(android.os.SystemClock.elapsedRealtime())
+            : "";
+
+        float progress = 0f;
+        int progBucket = 0;
+        if (snap != null && snap.isActiveRoute() && snap.routeRemainDisM > 0) {
+            String rKey = (snap.destinationName != null ? snap.destinationName : "")
+                + "|" + (snap.sourceName != null ? snap.sourceName : "");
+            if (!rKey.equals(clusterRouteKey) || snap.routeRemainDisM > clusterMaxRouteRemainDisM) {
+                clusterRouteKey = rKey;
+                clusterMaxRouteRemainDisM = snap.routeRemainDisM;
+            }
+            if (clusterMaxRouteRemainDisM > 0) {
+                progress = Math.max(0.04f, Math.min(1.0f,
+                    1.0f - (snap.routeRemainDisM / (float) clusterMaxRouteRemainDisM)));
+                progBucket = Math.round(progress * 40f);
+            }
+        } else if (snap == null || !snap.isActiveRoute()) {
+            clusterRouteKey = "";
+            clusterMaxRouteRemainDisM = 0;
+        }
+
+        String mediaLabel = !model.activeRoute ? latestClusterMediaLabel : "";
+        String standbyTitle = (clusterPrimaryIsMapApp && !AppCatalog.isAmapPackage(clusterPrimaryPackage))
+            ? "地图巡航 · 仪表盘待机"
+            : "高德巡航 · 仪表盘待机";
+        String standbySubtitle = (clusterCardOnlyMode && clusterPrimaryIsMapApp)
+            ? "仪表盘精简模式"
+            : "主屏已切换至其他应用";
+        String fp = "cardA|" + model.fingerprint + "|" + night + "|" + secondaryText + "|"
+            + remainTimeText + "|" + signalColor + "|" + signalText + "|" + progBucket + "|"
+            + standbyTitle + "|" + standbySubtitle + "|" + mediaLabel + "|" + clusterOutW + "x" + clusterOutH
+            + "|" + clusterSafeX + "," + clusterSafeY + "," + clusterSafeW + "," + clusterSafeH;
+        return new ClusterCardRenderState(
+            false, night, snap, model, secondaryText, remainTimeText, etaClock,
+            signalColor, signalText, progress, mediaLabel, standbyTitle, standbySubtitle, fp);
+    }
+
     private void renderClusterFrameLocked(long renderNs, boolean forceRedraw) {
         if (released || clusterEglSurface == EGL14.EGL_NO_SURFACE || eglDisplay == EGL14.EGL_NO_DISPLAY
                 || clusterOutW <= 0 || clusterOutH <= 0) {
             return;
         }
-        if (!forceRedraw && lastClusterRenderNs != 0L && (renderNs - lastClusterRenderNs) < CLUSTER_MIN_INTERVAL_NS) {
-            return;
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap = Iap2RouteGuidanceHelper.selectFresherSnapshot(
+            AmapAutoNavTracker.queryCurrentSnapshot(),
+            AmapLinkNavTracker.queryCurrentSnapshot(),
+            CarMediaNotificationListener.queryNavNotificationSnapshot(),
+            android.os.SystemClock.elapsedRealtime());
+        boolean hasStructuredGuidance = snap != null && snap.isActiveRoute();
+        boolean showLiveMap = ClusterMapLayout.shouldShowClusterLiveMap(
+            clusterCardOnlyMode,
+            clusterPrimaryIsMapApp,
+            clusterPrimaryPackage,
+            hasStructuredGuidance,
+            homeOverlayVisible,
+            hasFirstFrame && surfaceTexturePrimary != null);
+        if (showLiveMap) {
+            if (!forceRedraw && lastClusterRenderNs != 0L && (renderNs - lastClusterRenderNs) < CLUSTER_MIN_INTERVAL_NS) {
+                return;
+            }
         }
+
+        ClusterCardRenderState cardState = buildClusterCardRenderStateLocked(showLiveMap, snap);
+        if (!showLiveMap) {
+            boolean dirty = !clusterOverlayTexAllocated
+                || !cardState.fingerprint.equals(lastClusterOverlayFingerprint);
+            if (!forceRedraw && !dirty && lastClusterRenderNs != 0L
+                    && (renderNs - lastClusterRenderNs) < 950_000_000L) {
+                return;
+            }
+        }
+
         try {
             if (!EGL14.eglMakeCurrent(eglDisplay, clusterEglSurface, clusterEglSurface, eglContext)) {
                 return;
             }
             lastClusterRenderNs = renderNs;
             GLES20.glViewport(0, 0, clusterOutW, clusterOutH);
-            GLES20.glClearColor(0.043f, 0.063f, 0.094f, 1f);
+            GLES20.glClearColor(0.020f, 0.031f, 0.051f, 1f);
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
-            if (clusterPrimaryIsMapApp && hasFirstFrame && surfaceTexturePrimary != null) {
+            if (showLiveMap) {
                 CarDisplayLayout.CardRect primaryCard = splitGeo.activePrimaryCard();
                 int srcW = Math.max(1, primaryCard.width);
                 int srcH = Math.max(1, primaryCard.height);
@@ -1208,12 +1519,16 @@ public final class CarDisplayGlCompositor {
             }
 
             if (dockProgramId != 0 && clusterOverlayTexId != 0) {
-                maybeUpdateClusterOverlayTextureLocked();
+                maybeUpdateClusterOverlayTextureLocked(cardState);
                 if (clusterOverlayTexAllocated) {
-                    GLES20.glEnable(GLES20.GL_BLEND);
-                    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-                    drawTextureQuadLocked(clusterOverlayTexId, -1f, -1f, 1f, 1f);
-                    GLES20.glDisable(GLES20.GL_BLEND);
+                    if (showLiveMap) {
+                        GLES20.glEnable(GLES20.GL_BLEND);
+                        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                        drawTextureQuadLocked(clusterOverlayTexId, -1f, -1f, 1f, 1f);
+                        GLES20.glDisable(GLES20.GL_BLEND);
+                    } else {
+                        drawTextureQuadLocked(clusterOverlayTexId, -1f, -1f, 1f, 1f);
+                    }
                 }
             }
 
@@ -1224,32 +1539,11 @@ public final class CarDisplayGlCompositor {
         } catch (Throwable ignored) {}
     }
 
-    private void maybeUpdateClusterOverlayTextureLocked() {
-        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap = Iap2RouteGuidanceHelper.selectFresherSnapshot(
-            AmapAutoNavTracker.queryCurrentSnapshot(),
-            AmapLinkNavTracker.queryCurrentSnapshot(),
-            android.os.SystemClock.elapsedRealtime());
-        String etaClock = null;
-        if (snap != null && snap.etaEpochSec > 0L) {
-            etaClock = dockTimeFormat.format(new Date(snap.etaEpochSec * 1000L));
-        } else {
-            etaClock = dockTimeFormat.format(new Date());
-        }
-        ClusterMapLayout.BannerModel model = ClusterMapLayout.fromSnapshot(snap, clusterShowEta, etaClock);
-        boolean night = nightMode;
-        boolean mapAppActive = clusterPrimaryIsMapApp;
-        if (!model.activeRoute && !mapAppActive) {
-            model = new ClusterMapLayout.BannerModel(
-                false, model.maneuverType, model.distanceText,
-                "未打开导航地图 · 仪表盘待机", model.remainingText, model.etaText,
-                model.lanes, "standby|" + model.etaText);
-        }
-        String fp = model.fingerprint + "|" + night + "|" + mapAppActive + "|" + clusterOutW + "x" + clusterOutH
-            + "|" + clusterSafeX + "," + clusterSafeY + "," + clusterSafeW + "," + clusterSafeH;
-        if (fp.equals(lastClusterOverlayFingerprint) && clusterOverlayTexAllocated) {
+    private void maybeUpdateClusterOverlayTextureLocked(ClusterCardRenderState state) {
+        if (state.fingerprint.equals(lastClusterOverlayFingerprint) && clusterOverlayTexAllocated) {
             return;
         }
-        lastClusterOverlayFingerprint = fp;
+        lastClusterOverlayFingerprint = state.fingerprint;
 
         int bmpW = Math.min(clusterOutW, 1280);
         int bmpH = Math.max(120, Math.round(clusterOutH * (bmpW / (float) Math.max(1, clusterOutW))));
@@ -1273,10 +1567,14 @@ public final class CarDisplayGlCompositor {
 
         Canvas canvas = new Canvas(clusterOverlayBitmap);
         canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR);
-        if (night && hasFirstFrame) {
-            canvas.drawColor(Color.argb(48, 0, 0, 0));
+        if (state.showLiveMap) {
+            if (state.night && hasFirstFrame) {
+                canvas.drawColor(Color.argb(48, 0, 0, 0));
+            }
+            drawClusterHudBanner(canvas, layout, state.model, state.night);
+        } else {
+            drawClusterStyleACard(canvas, layout, state);
         }
-        drawClusterHudBanner(canvas, layout, model, night);
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, clusterOverlayTexId);
         if (!clusterOverlayTexAllocated) {
@@ -1286,6 +1584,284 @@ public final class CarDisplayGlCompositor {
             GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, clusterOverlayBitmap);
         }
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
+    }
+
+    /** Renders the Style A immersive centered navigation/standby card inside {@code safeArea}. */
+    static void drawClusterStyleACard(
+            Canvas canvas,
+            ClusterMapLayout.Layout layout,
+            ClusterCardRenderState state) {
+        if (canvas == null || layout == null || state == null) return;
+        float vw = layout.viewW;
+        float vh = layout.viewH;
+        float cx = layout.safeX + layout.safeW * 0.5f;
+        float cy = layout.safeY + layout.safeH * 0.5f;
+        float s = Math.min(layout.safeW / 612f, layout.safeH / 526f);
+        float originX = cx - 306f * s;
+        float originY = layout.safeY + Math.max(0f, (layout.safeH - 526f * s) * 0.5f);
+
+        // 1. Ambient radial gradient background centered on safeArea
+        Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bgPaint.setShader(new RadialGradient(
+            cx, cy, Math.max(vw, vh) * 0.52f,
+            state.night
+                ? new int[] { Color.rgb(18, 32, 54), Color.rgb(11, 18, 30), Color.rgb(5, 8, 13) }
+                : new int[] { Color.rgb(27, 45, 71), Color.rgb(16, 27, 44), Color.rgb(9, 16, 26) },
+            new float[] { 0f, 0.55f, 1f },
+            Shader.TileMode.CLAMP));
+        canvas.drawRect(0f, 0f, vw, vh, bgPaint);
+
+        // Subtle perspective horizon lines
+        Paint lineP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        lineP.setColor(state.night ? Color.argb(15, 56, 189, 248) : Color.argb(23, 125, 211, 252));
+        lineP.setStrokeWidth(Math.max(1f, 1.5f * s));
+        for (int i = -3; i <= 3; i++) {
+            canvas.drawLine(cx + i * 24f * s, originY + 270f * s, cx + i * 180f * s, vh, lineP);
+        }
+
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        if (!state.model.activeRoute) {
+            // Standby / Cruise card
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(2f, 3f * s));
+            p.setColor(Color.argb(115, 56, 189, 248));
+            canvas.drawCircle(cx, originY + 128f * s, 34f * s, p);
+
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.rgb(56, 189, 248));
+            Path navTri = new Path();
+            navTri.moveTo(cx, originY + 106f * s);
+            navTri.lineTo(cx + 12f * s, originY + 144f * s);
+            navTri.lineTo(cx, originY + 136f * s);
+            navTri.lineTo(cx - 12f * s, originY + 144f * s);
+            navTri.close();
+            canvas.drawPath(navTri, p);
+
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setTypeface(TF_BOLD);
+            p.setFontFeatureSettings("tnum");
+            p.setColor(Color.rgb(248, 250, 252));
+            p.setTextSize(104f * s);
+            canvas.drawText(state.etaClock, cx, originY + 266f * s, p);
+
+            p.setFontFeatureSettings(null);
+            p.setTypeface(Typeface.SANS_SERIF);
+            p.setColor(Color.rgb(203, 213, 225));
+            p.setTextSize(26f * s);
+            canvas.drawText(state.standbyTitle, cx, originY + 328f * s, p);
+
+            p.setColor(Color.rgb(100, 116, 139));
+            p.setTextSize(20f * s);
+            canvas.drawText(state.standbySubtitle, cx, originY + 364f * s, p);
+
+            if (!state.mediaLabel.isEmpty()) {
+                p.setTextSize(22f * s);
+                String mTxt = android.text.TextUtils.ellipsize(
+                    "♪  " + state.mediaLabel,
+                    new android.text.TextPaint(p),
+                    layout.safeW - 84f * s,
+                    android.text.TextUtils.TruncateAt.END).toString();
+                float mw = p.measureText(mTxt) + 52f * s;
+                RectF pillRect = new RectF(cx - mw * 0.5f, originY + 422f * s, cx + mw * 0.5f, originY + 470f * s);
+                p.setColor(Color.argb(18, 255, 255, 255));
+                canvas.drawRoundRect(pillRect, 24f * s, 24f * s, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(Math.max(1f, 1.5f * s));
+                p.setColor(Color.argb(36, 255, 255, 255));
+                canvas.drawRoundRect(pillRect, 24f * s, 24f * s, p);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.rgb(226, 232, 240));
+                float baseY = pillRect.centerY() - (p.ascent() + p.descent()) * 0.5f;
+                canvas.drawText(mTxt, cx, baseY, p);
+            }
+            return;
+        }
+
+        // Active navigation Style A
+        // 1. Top traffic signal pill or subtitle
+        if (!state.signalText.isEmpty()) {
+            int dotColor;
+            int bgColor;
+            int borderColor;
+            int txtColor;
+            if (state.signalColor == AmapTrafficLightHelper.COLOR_RED) {
+                dotColor = Color.rgb(239, 68, 68);
+                bgColor = Color.argb(56, 239, 68, 68);
+                borderColor = Color.argb(190, 248, 113, 113);
+                txtColor = Color.rgb(254, 202, 202);
+            } else if (state.signalColor == AmapTrafficLightHelper.COLOR_GREEN) {
+                dotColor = Color.rgb(34, 197, 94);
+                bgColor = Color.argb(56, 34, 197, 94);
+                borderColor = Color.argb(190, 74, 222, 128);
+                txtColor = Color.rgb(187, 247, 208);
+            } else {
+                dotColor = Color.rgb(250, 204, 21);
+                bgColor = Color.argb(56, 234, 179, 8);
+                borderColor = Color.argb(190, 250, 204, 21);
+                txtColor = Color.rgb(254, 240, 138);
+            }
+            p.setTypeface(TF_SEMIBOLD);
+            p.setFontFeatureSettings("tnum");
+            p.setTextSize(22f * s);
+            float tw = p.measureText(state.signalText);
+            float pw = tw + 56f * s;
+            float ph = 40f * s;
+            float py = originY + 20f * s;
+            RectF sigRect = new RectF(cx - pw * 0.5f, py, cx + pw * 0.5f, py + ph);
+            p.setColor(bgColor);
+            canvas.drawRoundRect(sigRect, ph * 0.5f, ph * 0.5f, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1.5f, 2f * s));
+            p.setColor(borderColor);
+            canvas.drawRoundRect(sigRect, ph * 0.5f, ph * 0.5f, p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(dotColor);
+            canvas.drawCircle(sigRect.left + 22f * s, sigRect.centerY(), 7.5f * s, p);
+            p.setColor(txtColor);
+            p.setTextAlign(Paint.Align.LEFT);
+            canvas.drawText(state.signalText, sigRect.left + 38f * s,
+                sigRect.centerY() - (p.ascent() + p.descent()) * 0.5f, p);
+            p.setFontFeatureSettings(null);
+        } else {
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setColor(Color.argb(190, 148, 163, 184));
+            p.setTextSize(21f * s);
+            canvas.drawText("实时导航指引", cx, originY + 46f * s, p);
+        }
+
+        // 2. Soft glow + Large maneuver icon + Big distance
+        Paint glowP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        glowP.setShader(new RadialGradient(
+            cx, originY + 152f * s, 110f * s,
+            new int[] { Color.argb(56, 56, 189, 248), Color.argb(0, 56, 189, 248) },
+            null, Shader.TileMode.CLAMP));
+        canvas.drawCircle(cx, originY + 152f * s, 110f * s, glowP);
+
+        String[] distParts = ClusterMapLayout.splitDistance(state.snap != null ? state.snap.segRemainDisM : 0);
+        p.setStyle(Paint.Style.FILL);
+        p.setTypeface(TF_BOLD);
+        p.setFontFeatureSettings("tnum");
+        p.setTextSize(84f * s);
+        float numW = p.measureText(distParts[0]);
+        p.setTypeface(TF_SEMIBOLD);
+        p.setTextSize(34f * s);
+        float unitW = distParts[1].isEmpty() ? 0f : p.measureText(distParts[1]);
+        float gapAfterIcon = 22f * s;
+        float gapAfterNum = distParts[1].isEmpty() ? 0f : 8f * s;
+        float iconW = 104f * s;
+        float totalW = iconW + gapAfterIcon + numW + gapAfterNum + unitW;
+        float startX = cx - totalW * 0.5f;
+
+        drawManeuverGlyph(canvas, startX + iconW * 0.5f, originY + 158f * s, 52f * s, state.model.maneuverType);
+        p.setTextAlign(Paint.Align.LEFT);
+        p.setTypeface(TF_BOLD);
+        p.setFontFeatureSettings("tnum");
+        p.setColor(Color.WHITE);
+        p.setTextSize(84f * s);
+        canvas.drawText(distParts[0], startX + iconW + gapAfterIcon, originY + 188f * s, p);
+        if (!distParts[1].isEmpty()) {
+            p.setTypeface(TF_SEMIBOLD);
+            p.setColor(Color.rgb(203, 213, 225));
+            p.setTextSize(34f * s);
+            canvas.drawText(distParts[1], startX + iconW + gapAfterIcon + numW + gapAfterNum, originY + 184f * s, p);
+        }
+
+        // 3. Prefix + Road name + Secondary maneuver
+        p.setFontFeatureSettings(null);
+        p.setTextAlign(Paint.Align.CENTER);
+        p.setTypeface(Typeface.SANS_SERIF);
+        p.setColor(Color.rgb(148, 163, 184));
+        p.setTextSize(22f * s);
+        String prefix = (state.snap != null && state.snap.afterRoadName != null && !state.snap.afterRoadName.trim().isEmpty())
+            ? "进入" : "沿当前";
+        canvas.drawText(prefix, cx, originY + 236f * s, p);
+
+        p.setTypeface(TF_BOLD);
+        p.setColor(Color.rgb(248, 250, 252));
+        p.setTextSize(40f * s);
+        String roadEllip = android.text.TextUtils.ellipsize(
+            state.model.roadText, new android.text.TextPaint(p),
+            layout.safeW - 36f * s, android.text.TextUtils.TruncateAt.END).toString();
+        canvas.drawText(roadEllip, cx, originY + 282f * s, p);
+
+        if (!state.secondaryText.isEmpty()) {
+            p.setTypeface(Typeface.SANS_SERIF);
+            p.setColor(Color.rgb(148, 163, 184));
+            p.setTextSize(22f * s);
+            canvas.drawText(state.secondaryText, cx, originY + 324f * s, p);
+        }
+
+        // 4. Centered lane-guidance pill
+        if (!state.model.lanes.isEmpty()) {
+            int count = state.model.lanes.size();
+            float laneW = 54f * s;
+            float boxW = count * laneW + 24f * s;
+            float boxH = 58f * s;
+            float bx = cx - boxW * 0.5f;
+            float by = originY + 354f * s;
+            RectF laneRect = new RectF(bx, by, bx + boxW, by + boxH);
+            p.setColor(Color.argb(15, 255, 255, 255));
+            canvas.drawRoundRect(laneRect, 16f * s, 16f * s, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, 1.5f * s));
+            p.setColor(Color.argb(30, 255, 255, 255));
+            canvas.drawRoundRect(laneRect, 16f * s, 16f * s, p);
+            p.setStyle(Paint.Style.FILL);
+            Paint divP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            divP.setColor(Color.argb(30, 255, 255, 255));
+            divP.setStrokeWidth(Math.max(1f, s));
+            for (int i = 0; i < count; i++) {
+                Iap2RouteGuidanceHelper.LaneInfo li = state.model.lanes.get(i);
+                boolean good = li.status == Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED
+                    || li.status == Iap2RouteGuidanceHelper.LANE_STATUS_GOOD;
+                int deg = (li.angles != null && li.angles.length > 0) ? li.angles[0] : 0;
+                int color = good ? Color.rgb(56, 189, 248) : Color.argb(88, 148, 163, 184);
+                float lcx = bx + 12f * s + i * laneW + laneW * 0.5f;
+                drawLaneArrowGlyph(canvas, lcx, by + boxH * 0.5f, 19f * s, deg, color);
+                if (i < count - 1) {
+                    canvas.drawLine(lcx + laneW * 0.5f, by + 12f * s, lcx + laneW * 0.5f, by + boxH - 12f * s, divP);
+                }
+            }
+        }
+
+        // 5. Divider + Progress bar + Bottom ETA summary
+        float divY = originY + 434f * s;
+        float divLeft = originX + 44f * s;
+        float divRight = originX + 568f * s;
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(Math.max(1f, 1.5f * s));
+        p.setColor(Color.argb(26, 255, 255, 255));
+        canvas.drawLine(divLeft, divY, divRight, divY, p);
+        if (state.routeProgress > 0f) {
+            p.setStrokeWidth(Math.max(2f, 3f * s));
+            p.setColor(Color.rgb(56, 189, 248));
+            canvas.drawLine(divLeft, divY, divLeft + (divRight - divLeft) * state.routeProgress, divY, p);
+        }
+
+        p.setStyle(Paint.Style.FILL);
+        p.setTextAlign(Paint.Align.CENTER);
+        p.setTypeface(TF_SEMIBOLD);
+        p.setFontFeatureSettings("tnum");
+        p.setColor(Color.rgb(248, 250, 252));
+        p.setTextSize(26f * s);
+        String remDistClean = state.model.remainingText.replaceFirst("^剩余\\s*", "");
+        String etaClean = state.model.etaText.replaceFirst("^预计\\s*", "");
+        StringBuilder footer = new StringBuilder();
+        if (!remDistClean.isEmpty()) footer.append(remDistClean);
+        if (!state.remainTimeText.isEmpty()) {
+            if (footer.length() > 0) footer.append("  ·  ");
+            footer.append(state.remainTimeText);
+        }
+        if (!etaClean.isEmpty()) {
+            if (footer.length() > 0) footer.append("  ·  ");
+            footer.append(etaClean);
+        }
+        if (footer.length() > 0) {
+            String footEllip = android.text.TextUtils.ellipsize(
+                footer.toString(), new android.text.TextPaint(p),
+                layout.safeW - 36f * s, android.text.TextUtils.TruncateAt.END).toString();
+            canvas.drawText(footEllip, cx, originY + 478f * s, p);
+        }
     }
 
     /** Renders a dark BMW CarPlay cluster navigation HUD banner inside {@code safeArea}. */
@@ -1768,17 +2344,29 @@ public final class CarDisplayGlCompositor {
         String durStr = (hasSession && snap.durationMs > 0L) ? formatMediaMs(snap.durationMs) : "--:--";
 
         final int cOuterBg = night ? Color.rgb(10, 13, 20) : Color.rgb(236, 239, 245);
+        boolean hasAlbumBackdrop = hasSession && snap.albumArt != null && !snap.albumArt.isRecycled();
+        boolean darkPalette = night || hasAlbumBackdrop;
         final int cCardBgTop = night ? Color.rgb(22, 29, 44) : Color.rgb(255, 255, 255);
         final int cCardBgBottom = night ? Color.rgb(15, 20, 32) : Color.rgb(246, 248, 252);
-        final int cHairline = night ? Color.argb(28, 255, 255, 255) : Color.argb(26, 15, 23, 42);
-        final int cPrimaryText = night ? Color.rgb(248, 250, 252) : Color.rgb(15, 23, 42);
-        final int cSecondaryText = night ? Color.rgb(168, 182, 204) : Color.rgb(92, 106, 128);
-        final int cMutedText = night ? Color.rgb(138, 154, 180) : Color.rgb(116, 130, 152);
-        final int cTrackBg = night ? Color.argb(65, 255, 255, 255) : Color.rgb(222, 229, 239);
-        final int cRowBg = night ? Color.argb(185, 28, 37, 56) : Color.rgb(241, 245, 250);
-        final int cBtnBg = night ? Color.argb(215, 39, 51, 76) : Color.rgb(229, 235, 244);
-        final int cPillBg = night ? Color.argb(200, 30, 40, 60) : Color.rgb(236, 240, 247);
-        final int cAccent = night ? Color.rgb(10, 132, 255) : Color.rgb(0, 122, 255);
+        final int cHairline = darkPalette ? Color.argb(38, 255, 255, 255) : Color.argb(26, 15, 23, 42);
+        final int cPrimaryText = darkPalette ? Color.rgb(248, 250, 252) : Color.rgb(15, 23, 42);
+        final int cSecondaryText = darkPalette
+            ? (hasAlbumBackdrop ? Color.argb(218, 226, 235, 248) : Color.rgb(168, 182, 204))
+            : Color.rgb(92, 106, 128);
+        final int cMutedText = darkPalette
+            ? (hasAlbumBackdrop ? Color.argb(175, 206, 218, 236) : Color.rgb(138, 154, 180))
+            : Color.rgb(116, 130, 152);
+        final int cTrackBg = darkPalette ? Color.argb(72, 255, 255, 255) : Color.rgb(222, 229, 239);
+        final int cRowBg = darkPalette
+            ? (hasAlbumBackdrop ? Color.argb(118, 14, 20, 34) : Color.argb(185, 28, 37, 56))
+            : Color.rgb(241, 245, 250);
+        final int cBtnBg = darkPalette
+            ? (hasAlbumBackdrop ? Color.argb(145, 28, 38, 58) : Color.argb(215, 39, 51, 76))
+            : Color.rgb(229, 235, 244);
+        final int cPillBg = darkPalette
+            ? (hasAlbumBackdrop ? Color.argb(132, 18, 26, 42) : Color.argb(200, 30, 40, 60))
+            : Color.rgb(236, 240, 247);
+        final int cAccent = darkPalette ? Color.rgb(10, 132, 255) : Color.rgb(0, 122, 255);
 
         Canvas c = new Canvas(bmp);
         c.save();
@@ -1790,17 +2378,37 @@ public final class CarDisplayGlCompositor {
         cardBg.setShader(new LinearGradient(0f, 0f, 0f, h, cCardBgTop, cCardBgBottom, Shader.TileMode.CLAMP));
         c.drawRoundRect(cardRect, 26f, 26f, cardBg);
 
-        // Subtle CarPlay album-art ambient glow (top wash inside card clip)
-        if (hasSession && snap.albumArt != null && !snap.albumArt.isRecycled()) {
-            int ambient = extractAmbientAccent(snap.albumArt, cAccent);
-            int glowTop = Color.argb(night ? 46 : 26, Color.red(ambient), Color.green(ambient), Color.blue(ambient));
+        // Full-card blurred album-art ambient backdrop (Apple Music / HyperCar style)
+        if (hasAlbumBackdrop) {
             c.save();
             Path cardClip = new Path();
             cardClip.addRoundRect(cardRect, 26f, 26f, Path.Direction.CW);
             c.clipPath(cardClip);
+            Bitmap softBackdrop = createSoftBackdropBitmap(snap.albumArt);
+            if (softBackdrop != null && !softBackdrop.isRecycled()) {
+                Paint bgImgP = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                bgImgP.setAlpha(night ? 215 : 230);
+                c.drawBitmap(
+                    softBackdrop,
+                    new Rect(0, 0, softBackdrop.getWidth(), softBackdrop.getHeight()),
+                    cardRect,
+                    bgImgP);
+                softBackdrop.recycle();
+            }
+            int ambient = extractAmbientAccent(snap.albumArt, cAccent);
+            int scrimTop = Color.argb(night ? 128 : 112, 10, 14, 24);
+            int scrimMid = Color.argb(night ? 168 : 154,
+                Math.max(10, Color.red(ambient) / 6),
+                Math.max(14, Color.green(ambient) / 6),
+                Math.max(24, Color.blue(ambient) / 5));
+            int scrimBot = Color.argb(night ? 222 : 206, 8, 12, 20);
             Paint glowP = new Paint(Paint.ANTI_ALIAS_FLAG);
-            glowP.setShader(new LinearGradient(0f, 0f, 0f, h * 0.56f, glowTop, Color.TRANSPARENT, Shader.TileMode.CLAMP));
-            c.drawRect(0f, 0f, w, h * 0.56f, glowP);
+            glowP.setShader(new LinearGradient(
+                0f, 0f, 0f, h,
+                new int[] { scrimTop, scrimMid, scrimBot },
+                new float[] { 0f, 0.48f, 1f },
+                Shader.TileMode.CLAMP));
+            c.drawRect(cardRect, glowP);
             c.restore();
         }
 
@@ -1871,52 +2479,59 @@ public final class CarDisplayGlCompositor {
 
         if (hasSession) {
             boolean hasLyric = isPlaying && snap.lyricLine != null && !snap.lyricLine.isEmpty();
-            float artSize = Math.min(hasLyric ? 172f : 186f, h * (hasLyric ? 0.232f : 0.25f));
-            float artLeft = w * 0.05f;
-            float artTop = h * (hasLyric ? 0.128f : 0.14f);
-            RectF artDst = new RectF(artLeft, artTop, artLeft + artSize, artTop + artSize);
-            // Soft elevated shadow under album cover
-            Paint artShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
-            artShadow.setColor(cPillBg);
-            artShadow.setShadowLayer(18f, 0f, 8f, night ? Color.argb(135, 0, 0, 0) : Color.argb(54, 15, 23, 42));
-            c.drawRoundRect(artDst, 24f, 24f, artShadow);
-            if (snap.albumArt != null && !snap.albumArt.isRecycled()) {
-                c.save();
-                Path clip = new Path();
-                clip.addRoundRect(artDst, 24f, 24f, Path.Direction.CW);
-                c.clipPath(clip);
-                Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-                c.drawBitmap(snap.albumArt, new Rect(0, 0, snap.albumArt.getWidth(), snap.albumArt.getHeight()), artDst, bp);
-                c.restore();
+            if (lyricsExpanded) {
+                drawExpandedLyricsArea(c, w, h, snap, isPlaying, darkPalette, hasAlbumBackdrop,
+                    cPrimaryText, cSecondaryText, cMutedText, cAccent, cPillBg, hairline);
             } else {
-                Paint abg = new Paint(Paint.ANTI_ALIAS_FLAG);
-                abg.setColor(cPillBg);
-                c.drawRoundRect(artDst, 24f, 24f, abg);
-                drawVectorMusicNote(c, artDst.centerX(), artDst.centerY(), artSize * 0.24f, cAccent);
-            }
-            c.drawRoundRect(artDst, 24f, 24f, hairline);
+                float artSize = Math.min(hasLyric ? 148f : 186f, h * (hasLyric ? 0.198f : 0.25f));
+                float artLeft = w * 0.05f;
+                float artTop = h * (hasLyric ? 0.118f : 0.14f);
+                RectF artDst = new RectF(artLeft, artTop, artLeft + artSize, artTop + artSize);
+                // Soft elevated shadow under album cover
+                Paint artShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+                artShadow.setColor(cPillBg);
+                artShadow.setShadowLayer(18f, 0f, 8f, night ? Color.argb(135, 0, 0, 0) : Color.argb(54, 15, 23, 42));
+                c.drawRoundRect(artDst, 24f, 24f, artShadow);
+                if (snap.albumArt != null && !snap.albumArt.isRecycled()) {
+                    c.save();
+                    Path clip = new Path();
+                    clip.addRoundRect(artDst, 24f, 24f, Path.Direction.CW);
+                    c.clipPath(clip);
+                    Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                    c.drawBitmap(snap.albumArt, new Rect(0, 0, snap.albumArt.getWidth(), snap.albumArt.getHeight()), artDst, bp);
+                    c.restore();
+                } else {
+                    Paint abg = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    abg.setColor(cPillBg);
+                    c.drawRoundRect(artDst, 24f, 24f, abg);
+                    drawVectorMusicNote(c, artDst.centerX(), artDst.centerY(), artSize * 0.24f, cAccent);
+                }
+                c.drawRoundRect(artDst, 24f, 24f, hairline);
 
-            float textLeft = artLeft + artSize + 24f;
-            float textMaxW = w * 0.95f - textLeft;
-            Paint titleP = new Paint(Paint.ANTI_ALIAS_FLAG);
-            titleP.setColor(cPrimaryText);
-            titleP.setTypeface(TF_BOLD);
-            titleP.setTextSize(38f);
-            c.drawText(ellipsizeToWidth(snap.title, titleP, textMaxW), textLeft, artTop + artSize * 0.42f, titleP);
+                float textLeft = artLeft + artSize + 24f;
+                float textMaxW = w * 0.95f - textLeft;
+                Paint titleP = new Paint(Paint.ANTI_ALIAS_FLAG);
+                titleP.setColor(cPrimaryText);
+                titleP.setTypeface(TF_BOLD);
+                titleP.setTextSize(38f);
+                c.drawText(ellipsizeToWidth(snap.title, titleP, textMaxW), textLeft, artTop + artSize * 0.42f, titleP);
 
-            Paint artistP = new Paint(Paint.ANTI_ALIAS_FLAG);
-            artistP.setColor(cSecondaryText);
-            artistP.setTypeface(TF_SEMIBOLD);
-            artistP.setTextSize(27f);
-            String sub = snap.artist.isEmpty() ? (snap.album.isEmpty() ? "CarPlay 音频" : snap.album) : snap.artist;
-            c.drawText(ellipsizeToWidth(sub, artistP, textMaxW), textLeft, artTop + artSize * 0.77f, artistP);
+                Paint artistP = new Paint(Paint.ANTI_ALIAS_FLAG);
+                artistP.setColor(cSecondaryText);
+                artistP.setTypeface(TF_SEMIBOLD);
+                artistP.setTextSize(27f);
+                String sub = snap.artist.isEmpty() ? (snap.album.isEmpty() ? "CarPlay 音频" : snap.album) : snap.artist;
+                c.drawText(ellipsizeToWidth(sub, artistP, textMaxW), textLeft, artTop + artSize * 0.77f, artistP);
 
-            if (hasLyric) {
-                Paint lyricP = new Paint(Paint.ANTI_ALIAS_FLAG);
-                lyricP.setColor(cAccent);
-                lyricP.setTypeface(TF_SEMIBOLD);
-                lyricP.setTextSize(23f);
-                c.drawText(ellipsizeToWidth(snap.lyricLine, lyricP, w * 0.90f), w * 0.05f, h * 0.415f, lyricP);
+                if (hasLyric) {
+                    float pillLeft = w * 0.045f;
+                    float pillRight = w * 0.955f;
+                    float pillTop = h * 0.332f;
+                    float pillBot = h * 0.424f;
+                    drawLyricWashAndText(
+                        c, snap.lyricLine, pillLeft, pillTop, pillRight, pillBot,
+                        34f, 26f, darkPalette);
+                }
             }
 
             // Sleek Apple-style progress bar + tabular times
@@ -2289,6 +2904,228 @@ public final class CarDisplayGlCompositor {
         return text.substring(0, len) + "…";
     }
 
+    /** Fits {@code text} into {@code maxW} by scaling Paint textSize between {@code minPx} and {@code maxPx}. */
+    private static float fitTextSize(String text, Paint p, float maxPx, float minPx, float maxW) {
+        if (text == null || text.isEmpty() || maxW <= 20f) return maxPx;
+        p.setTextSize(maxPx);
+        float w = p.measureText(text);
+        if (w <= maxW || w <= 1f) return maxPx;
+        float scaled = maxPx * (maxW / w);
+        return Math.max(minPx, Math.min(maxPx, scaled));
+    }
+
+    /** Produces a smooth low-resolution ambient backdrop from album art without extra GPU passes. */
+    private static Bitmap createSoftBackdropBitmap(Bitmap art) {
+        if (art == null || art.isRecycled()) return null;
+        Bitmap tiny = null;
+        try {
+            tiny = Bitmap.createScaledBitmap(art, 20, 20, true);
+            return Bitmap.createScaledBitmap(tiny, 96, 96, true);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (tiny != null && !tiny.isRecycled()) {
+                tiny.recycle();
+            }
+        }
+    }
+
+    /**
+     * Draws a HyperCar-inspired soft horizontal glow wash and ice-blue-to-white gradient lyric text.
+     */
+    private static void drawLyricWashAndText(
+            Canvas c,
+            String text,
+            float left,
+            float top,
+            float right,
+            float bottom,
+            float maxPx,
+            float minPx,
+            boolean darkPalette) {
+        if (text == null || text.isEmpty()) return;
+        float cx = (left + right) * 0.5f;
+        float cy = (top + bottom) * 0.5f;
+
+        Paint washP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int washCenter = darkPalette ? Color.argb(46, 170, 232, 255) : Color.argb(34, 10, 118, 224);
+        int washMid = darkPalette ? Color.argb(26, 255, 255, 255) : Color.argb(18, 10, 118, 224);
+        washP.setShader(new LinearGradient(
+            left, cy, right, cy,
+            new int[] { Color.TRANSPARENT, washMid, washCenter, washMid, Color.TRANSPARENT },
+            new float[] { 0f, 0.16f, 0.50f, 0.84f, 1f },
+            Shader.TileMode.CLAMP));
+        c.drawRoundRect(new RectF(left, top, right, bottom), 18f, 18f, washP);
+
+        Paint lineP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int lineCol = darkPalette ? Color.argb(56, 188, 244, 255) : Color.argb(42, 10, 118, 224);
+        lineP.setShader(new LinearGradient(
+            left, bottom, right, bottom,
+            new int[] { Color.TRANSPARENT, lineCol, Color.TRANSPARENT },
+            new float[] { 0.08f, 0.50f, 0.92f },
+            Shader.TileMode.CLAMP));
+        c.drawRect(left + 12f, bottom - 1.5f, right - 12f, bottom, lineP);
+
+        Paint lyricP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        lyricP.setTypeface(TF_BOLD);
+        lyricP.setTextAlign(Paint.Align.CENTER);
+        float maxW = Math.max(40f, (right - left) - 24f);
+        float fitted = fitTextSize(text, lyricP, maxPx, minPx, maxW);
+        lyricP.setTextSize(fitted);
+        String drawn = ellipsizeToWidth(text, lyricP, maxW);
+        float halfW = Math.max(40f, lyricP.measureText(drawn) * 0.5f);
+        if (darkPalette) {
+            lyricP.setShadowLayer(10f, 0f, 2f, Color.argb(150, 0, 0, 0));
+            lyricP.setShader(new LinearGradient(
+                cx - halfW, cy, cx + halfW, cy,
+                new int[] { Color.rgb(188, 244, 255), Color.WHITE, Color.rgb(217, 231, 255) },
+                new float[] { 0f, 0.5f, 1f },
+                Shader.TileMode.CLAMP));
+        } else {
+            lyricP.setShader(new LinearGradient(
+                cx - halfW, cy, cx + halfW, cy,
+                new int[] { Color.rgb(9, 68, 86), Color.rgb(16, 27, 53), Color.rgb(34, 57, 103) },
+                new float[] { 0f, 0.5f, 1f },
+                Shader.TileMode.CLAMP));
+        }
+        Paint.FontMetrics fm = lyricP.getFontMetrics();
+        float baseY = cy - (fm.ascent + fm.descent) * 0.5f;
+        c.drawText(drawn, cx, baseY, lyricP);
+    }
+
+    /**
+     * Draws the full-card multi-line lyrics area (HyperCar-inspired: 5-line tiered-alpha centered view
+     * with soft horizontal wash and ice-blue gradient current line) inside the upper half of the Right Media Card.
+     */
+    private static void drawExpandedLyricsArea(
+            Canvas c,
+            int w,
+            int h,
+            CarMediaSessionTracker.NowPlayingSnapshot snap,
+            boolean isPlaying,
+            boolean darkPalette,
+            boolean hasAlbumBackdrop,
+            int cPrimaryText,
+            int cSecondaryText,
+            int cMutedText,
+            int cAccent,
+            int cPillBg,
+            Paint hairline) {
+        float areaLeft = w * 0.042f;
+        float areaRight = w * 0.958f;
+        float areaTop = h * 0.108f;
+        float areaBot = h * 0.428f;
+        float areaW = areaRight - areaLeft;
+        float cx = (areaLeft + areaRight) * 0.5f;
+
+        if (!hasAlbumBackdrop) {
+            Paint boxBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+            boxBg.setColor(darkPalette ? Color.argb(118, 14, 21, 36) : Color.argb(150, 236, 242, 250));
+            RectF boxRect = new RectF(areaLeft, areaTop, areaRight, areaBot);
+            c.drawRoundRect(boxRect, 20f, 20f, boxBg);
+            c.drawRoundRect(boxRect, 20f, 20f, hairline);
+        }
+
+        // Compact track title bar at the top of the lyrics panel so the song stays identifiable
+        Paint miniTitleP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        miniTitleP.setColor(cSecondaryText);
+        miniTitleP.setTypeface(TF_SEMIBOLD);
+        miniTitleP.setTextSize(20f);
+        miniTitleP.setTextAlign(Paint.Align.CENTER);
+        String trackHead = snap.artist.isEmpty() ? snap.title : (snap.title + " · " + snap.artist);
+        c.drawText(ellipsizeToWidth(trackHead, miniTitleP, areaW - 32f), cx, areaTop + 23f, miniTitleP);
+
+        String[] win = snap.lyricWindow;
+        boolean hasAny = false;
+        if (isPlaying && win != null && win.length == 5) {
+            for (String ln : win) {
+                if (ln != null && !ln.isEmpty()) {
+                    hasAny = true;
+                    break;
+                }
+            }
+        }
+        float contentTop = areaTop + 32f;
+        float contentBot = areaBot - 6f;
+        float contentH = Math.max(40f, contentBot - contentTop);
+        float maxTextW = areaW - 28f;
+
+        if (!hasAny) {
+            Paint emptyP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            emptyP.setColor(cMutedText);
+            emptyP.setTypeface(TF_SEMIBOLD);
+            emptyP.setTextSize(30f);
+            emptyP.setTextAlign(Paint.Align.CENTER);
+            String msg = isPlaying ? "暂无同步歌词（点此返回封面）" : "已暂停（点此返回封面）";
+            Paint.FontMetrics fm = emptyP.getFontMetrics();
+            float baseY = (contentTop + contentBot) * 0.5f - (fm.ascent + fm.descent) * 0.5f;
+            c.drawText(ellipsizeToWidth(msg, emptyP, maxTextW), cx, baseY, emptyP);
+            return;
+        }
+
+        String prev2 = win[0] != null ? win[0] : "";
+        String prevLine = win[1] != null ? win[1] : "";
+        String curLine = win[2] != null ? win[2] : "";
+        String nextLine = win[3] != null ? win[3] : "";
+        String next2 = win[4] != null ? win[4] : "";
+        boolean singleLineOnly = prev2.isEmpty() && prevLine.isEmpty() && nextLine.isEmpty() && next2.isEmpty() && !curLine.isEmpty();
+
+        if (singleLineOnly) {
+            float hlTop = contentTop + contentH * 0.18f;
+            float hlBot = contentBot - contentH * 0.18f;
+            drawLyricWashAndText(c, curLine, areaLeft + 8f, hlTop, areaRight - 8f, hlBot, 44f, 28f, darkPalette);
+            return;
+        }
+
+        boolean hasOuter = !prev2.isEmpty() || !next2.isEmpty();
+        float rowPrev2Cy = contentTop + contentH * 0.10f;
+        float rowPrev1Cy = contentTop + contentH * (hasOuter ? 0.27f : 0.20f);
+        float rowCurTop = contentTop + contentH * (hasOuter ? 0.36f : 0.34f);
+        float rowCurBot = contentTop + contentH * (hasOuter ? 0.64f : 0.68f);
+        float rowNext1Cy = contentTop + contentH * (hasOuter ? 0.73f : 0.82f);
+        float rowNext2Cy = contentTop + contentH * 0.90f;
+
+        Paint outerP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        outerP.setColor(darkPalette ? Color.argb(104, 226, 232, 240) : Color.argb(105, 51, 65, 85));
+        outerP.setTypeface(TF_SEMIBOLD);
+        outerP.setTextAlign(Paint.Align.CENTER);
+
+        Paint nearP = new Paint(Paint.ANTI_ALIAS_FLAG);
+        nearP.setColor(darkPalette ? Color.argb(190, 236, 242, 250) : Color.argb(185, 51, 65, 85));
+        nearP.setTypeface(TF_SEMIBOLD);
+        nearP.setTextAlign(Paint.Align.CENTER);
+
+        if (hasOuter && !prev2.isEmpty()) {
+            float sz = fitTextSize(prev2, outerP, 20f, 16f, maxTextW);
+            outerP.setTextSize(sz);
+            Paint.FontMetrics fm = outerP.getFontMetrics();
+            c.drawText(ellipsizeToWidth(prev2, outerP, maxTextW), cx, rowPrev2Cy - (fm.ascent + fm.descent) * 0.5f, outerP);
+        }
+        if (!prevLine.isEmpty()) {
+            float sz = fitTextSize(prevLine, nearP, hasOuter ? 24f : 27f, 19f, maxTextW);
+            nearP.setTextSize(sz);
+            Paint.FontMetrics fm = nearP.getFontMetrics();
+            c.drawText(ellipsizeToWidth(prevLine, nearP, maxTextW), cx, rowPrev1Cy - (fm.ascent + fm.descent) * 0.5f, nearP);
+        }
+        if (!nextLine.isEmpty()) {
+            float sz = fitTextSize(nextLine, nearP, hasOuter ? 24f : 27f, 19f, maxTextW);
+            nearP.setTextSize(sz);
+            Paint.FontMetrics fm = nearP.getFontMetrics();
+            c.drawText(ellipsizeToWidth(nextLine, nearP, maxTextW), cx, rowNext1Cy - (fm.ascent + fm.descent) * 0.5f, nearP);
+        }
+        if (hasOuter && !next2.isEmpty()) {
+            float sz = fitTextSize(next2, outerP, 20f, 16f, maxTextW);
+            outerP.setTextSize(sz);
+            Paint.FontMetrics fm = outerP.getFontMetrics();
+            c.drawText(ellipsizeToWidth(next2, outerP, maxTextW), cx, rowNext2Cy - (fm.ascent + fm.descent) * 0.5f, outerP);
+        }
+        if (!curLine.isEmpty()) {
+            drawLyricWashAndText(
+                c, curLine, areaLeft + 8f, rowCurTop, areaRight - 8f, rowCurBot,
+                hasOuter ? 36f : 40f, 26f, darkPalette);
+        }
+    }
+
     private void maybeUploadHomeOverlayTextureLocked() {
         if (!homeOverlayDirty || homeOverlayTexId == 0) {
             return;
@@ -2350,6 +3187,7 @@ public final class CarDisplayGlCompositor {
         int visibleCount = Math.min(entries.size(), CarDisplayLayout.HOME_MAX_VISIBLE_APPS);
         boolean night = nightMode;
         int focusIdx = homeFocusIndex;
+        int pressedHit = homePressedHit;
 
         final int cOuterBg = night ? Color.rgb(10, 13, 20) : Color.rgb(236, 239, 245);
         final int cPanelBgTop = night ? Color.rgb(18, 24, 38) : Color.rgb(249, 251, 254);
@@ -2392,12 +3230,19 @@ public final class CarDisplayGlCompositor {
         String time = mediaClockFormat.format(new Date(System.currentTimeMillis()));
         c.drawText(time + (sg.splitMode ? " · 双区布局" : " · 全屏模式"), w * 0.042f, h * 0.155f, subP);
 
+        Paint hdrPressStroke = makePressStroke(cAccent);
+        boolean splitPressed = (pressedHit == CarDisplayLayout.HOME_HIT_SPLIT_TOGGLE);
+        boolean stopPressed = (pressedHit == CarDisplayLayout.HOME_HIT_STOP_SESSION);
+        boolean closePressed = (pressedHit == CarDisplayLayout.HOME_HIT_CLOSE);
         drawMediaPillButton(c, w * 0.44f, h * 0.045f, w * 0.63f, h * 0.165f,
-            cSplitPill, hairline, cPrimaryText, sg.splitMode ? "切换全屏" : "切换分屏", 23f);
+            splitPressed ? applyPressTint(cSplitPill, night) : cSplitPill,
+            splitPressed ? hdrPressStroke : hairline, cPrimaryText, sg.splitMode ? "切换全屏" : "切换分屏", 23f);
         drawMediaPillButton(c, w * 0.65f, h * 0.045f, w * 0.81f, h * 0.165f,
-            cDangerPill, null, Color.WHITE, "结束投屏", 23f);
+            stopPressed ? applyPressTint(cDangerPill, night) : cDangerPill,
+            stopPressed ? makePressStroke(Color.WHITE) : null, Color.WHITE, "结束投屏", 23f);
         drawMediaPillButton(c, w * 0.83f, h * 0.045f, w * 0.96f, h * 0.165f,
-            cAccent, null, Color.WHITE, "返回", 23f);
+            closePressed ? applyPressTint(cAccent, night) : cAccent,
+            closePressed ? makePressStroke(Color.WHITE) : null, Color.WHITE, "返回", 23f);
 
         if (visibleCount <= 0) {
             Paint emptyP = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2440,6 +3285,7 @@ public final class CarDisplayGlCompositor {
                     gridL + (col + 1) * cellW - padX,
                     gridT + (r + 1) * cellH - padY);
                 boolean isFocused = (i == focusIdx);
+                boolean isPressed = (i == pressedHit);
                 // Borderless Apple CarPlay aesthetic: render focus halo only on rotary-selected app
                 if (isFocused) {
                     c.drawRoundRect(tile, 24f, 24f, focusTileBg);
@@ -2453,6 +3299,25 @@ public final class CarDisplayGlCompositor {
                 float iy = tile.top + innerH * 0.11f;
                 RectF iconDst = new RectF(ix, iy, ix + iconSize, iy + iconSize);
                 float ir = iconSize * 0.25f;
+                if (isPressed) {
+                    float hitPad = Math.max(10f, iconSize * 0.10f);
+                    RectF pressRect = new RectF(
+                        Math.max(tile.left, iconDst.left - hitPad),
+                        Math.max(tile.top, iconDst.top - hitPad),
+                        Math.min(tile.right, iconDst.right + hitPad),
+                        Math.min(tile.bottom, iconDst.bottom + (tile.bottom - iconDst.bottom) * 0.82f));
+                    Paint pressFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    pressFill.setColor(night ? Color.argb(82, 56, 189, 248) : Color.argb(46, 0, 122, 255));
+                    c.drawRoundRect(pressRect, 24f, 24f, pressFill);
+                    c.drawRoundRect(pressRect, 24f, 24f, focusRing);
+                    float shrink = iconSize * 0.04f;
+                    iconDst = new RectF(
+                        iconDst.left + shrink,
+                        iconDst.top + shrink,
+                        iconDst.right - shrink,
+                        iconDst.bottom - shrink);
+                    ir = iconDst.width() * 0.25f;
+                }
 
                 Bitmap iconBmp = (ctx != null)
                     ? CarDisplayController.getCachedAppIconBitmap(ctx, app.packageName, 128)
@@ -2463,6 +3328,11 @@ public final class CarDisplayGlCompositor {
                     clip.addRoundRect(iconDst, ir, ir, Path.Direction.CW);
                     c.clipPath(clip);
                     c.drawBitmap(iconBmp, new Rect(0, 0, iconBmp.getWidth(), iconBmp.getHeight()), iconDst, iconPaint);
+                    if (isPressed) {
+                        Paint dimP = new Paint(Paint.ANTI_ALIAS_FLAG);
+                        dimP.setColor(Color.argb(48, 0, 0, 0));
+                        c.drawRect(iconDst, dimP);
+                    }
                     c.restore();
                     c.drawRoundRect(iconDst, ir, ir, hairline);
                 } else {
@@ -2853,6 +3723,7 @@ public final class CarDisplayGlCompositor {
         if (released) return;
         released = true;
         CarMediaSessionTracker.removeListener(mediaSessionListener);
+        CarMediaSessionTracker.disconnectNeteaseLyricsBrowser();
         if (mediaHandler != null) {
             mediaHandler.removeCallbacksAndMessages(null);
         }
@@ -2926,6 +3797,10 @@ public final class CarDisplayGlCompositor {
             glHandler.removeCallbacks(staticRepaintRunnable);
             glHandler.removeCallbacks(mediaRepaintRunnable);
             glHandler.removeCallbacks(focusAnimRunnable);
+            if (pendingClusterMapRestore != null) {
+                glHandler.removeCallbacks(pendingClusterMapRestore);
+                pendingClusterMapRestore = null;
+            }
         }
         focusAnimActive = false;
         focusAnimScheduled = false;

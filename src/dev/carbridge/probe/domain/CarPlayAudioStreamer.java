@@ -35,9 +35,9 @@ public final class CarPlayAudioStreamer {
     public static final int OPUS_48K_SAMPLES_PER_FRAME = 960;
     public static final int RTP_PT_REALTIME_AUDIO = 96;
     public static final int RTP_PT_BUFFERED_AAC = 103;
-    // BMW /info reports ~191ms (9168 samples) DAC output latency; 21600 samples = 450ms total
-    // target latency gives a ~259ms network/decode jitter-buffer margin instead of 0.0ms.
-    public static final int DEFAULT_AUDIO_LATENCY_SAMPLES = 21600;
+    // BMW /info reports ~191ms (9168 samples) DAC output latency; 18240 samples = 380ms total
+    // target latency leaves a ~189ms network/decode jitter-buffer margin (70ms tighter than 450ms).
+    public static final int DEFAULT_AUDIO_LATENCY_SAMPLES = 18240;
     // BMW /info reports ~96ms (4608 samples) AltAudio (type=101) DAC latency; 9600 samples = 200ms.
     public static final int DEFAULT_NAV_AUDIO_LATENCY_SAMPLES = 9600;
 
@@ -509,7 +509,7 @@ public final class CarPlayAudioStreamer {
     private interface PacketSender {
         boolean isOpen();
         long send(byte[] frame, int seq, long ts, int ssrc, byte[] key, long nonce,
-                  SecretKeySpec spec, Cipher cipher, long framesSent)
+                  SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity)
             throws Exception;
     }
 
@@ -534,7 +534,7 @@ public final class CarPlayAudioStreamer {
 
             @Override
             public long send(byte[] aac, int seq, long ts, int ssrc, byte[] key, long nonce,
-                             SecretKeySpec spec, Cipher cipher, long framesSent)
+                             SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity)
                     throws Exception {
                 if (out == null) out = audioTcp.getOutputStream();
                 byte[] pkt = sealBufferedAudioPacket(aac, seq, ts, ssrc, key, nonce, spec, cipher);
@@ -623,20 +623,21 @@ public final class CarPlayAudioStreamer {
 
             @Override
             public long send(byte[] aac, int seq, long ts, int ssrc, byte[] key, long nonce,
-                             SecretKeySpec spec, Cipher cipher, long framesSent)
+                             SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity)
                     throws Exception {
                 boolean isFirst = (framesSent == 0L);
                 long nowNs = System.nanoTime();
                 double wallMs = NtpTimingResponder.currentMonotonicEpochMillis();
+                boolean reanchor = isFirst || discontinuity;
                 SyncDecision decision = !isMock
-                    ? clockTracker.evaluateBeforeSend(ts, nowNs, wallMs, isFirst)
-                    : (isFirst
+                    ? clockTracker.evaluateBeforeSend(ts, nowNs, wallMs, reanchor)
+                    : (reanchor
                         ? clockTracker.evaluateBeforeSend(ts, nowNs, wallMs, true)
                         : new SyncDecision(0L, false, false, false, 0.0, "mock"));
                 long effTs = ts + decision.advanceSamples;
-                boolean sendSync = isFirst || decision.forceFirstSync || ((framesSent % RTCP_SYNC_INTERVAL_FRAMES) == 0L);
-                boolean firstSyncHdr = isFirst || decision.forceFirstSync;
-                boolean rtpMarker = isFirst || decision.forceRtpMarker;
+                boolean sendSync = reanchor || decision.forceFirstSync || ((framesSent % RTCP_SYNC_INTERVAL_FRAMES) == 0L);
+                boolean firstSyncHdr = reanchor || decision.forceFirstSync;
+                boolean rtpMarker = reanchor || decision.forceRtpMarker;
                 if (audioControlUdp != null && !audioControlUdp.isClosed()
                         && remoteControlPort > 0 && targetAddr != null
                         && sendSync) {
@@ -728,8 +729,18 @@ public final class CarPlayAudioStreamer {
                         continue;
                     }
                     long dropped = source.drainDroppedFrameCount();
+                    boolean discontinuity = false;
                     if (dropped > 0L) {
                         rtpTimestamp += dropped * spf;
+                        source.requestRecoveryFadeIn();
+                        discontinuity = true;
+                        if (log != null) {
+                            log.event("AUDIO_QUEUE_DROPPED",
+                                "type=" + streamType + " transport=" + transportName
+                                + " dropped=" + dropped
+                                + " rtpTs=" + (rtpTimestamp & 0xFFFFFFFFL)
+                                + " frames=" + framesSent);
+                        }
                     }
                     if (paceUdp) {
                         long nowNs = System.nanoTime();
@@ -742,12 +753,12 @@ public final class CarPlayAudioStreamer {
                         }
                         lastUdpSendNs = System.nanoTime();
                     }
-                    long sentTs = sender.send(aac, seq & 0xFFFF, rtpTimestamp, ssrc, keyCopy, nonceCounter, keySpec, reusableCipher, framesSent);
+                    long sentTs = sender.send(aac, seq & 0xFFFF, rtpTimestamp, ssrc, keyCopy, nonceCounter, keySpec, reusableCipher, framesSent, discontinuity);
                     seq = (seq + 1) & 0xFFFF;
                     rtpTimestamp = sentTs + spf;
                     nonceCounter++;
                     framesSent++;
-                    if ((framesSent == 1L || framesSent % 500L == 0L) && log != null) {
+                    if ((framesSent == 1L || framesSent == 500L || framesSent % 3000L == 0L) && log != null) {
                         String levelSummary = source.drainLevelSummary();
                         log.event("AUDIO_STREAM_PUMPING",
                             "type=" + streamType + " transport=" + transportName + " frames=" + framesSent

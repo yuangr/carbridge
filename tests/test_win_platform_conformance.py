@@ -11,6 +11,7 @@ TOOLS_DIR = ROOT_DIR / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import carplay_test_platform as plat_mod  # noqa: E402
 from carplay_test_platform import ActiveSessionContext, CarPlayTestPlatform  # noqa: E402
 
 
@@ -403,6 +404,199 @@ class TestWinPlatformConformance(unittest.TestCase):
             s_sc.audio_setup_seen = True
             by_key_yes = {it["key"]: it["status"] for it in plat.compute_conformance_scorecard(s_sc, v_snap)["items"]}
             self.assertEqual(by_key_yes["change_modes_acks"], "PASS")
+
+    def test_iap2_hud_codec_and_decode(self) -> None:
+        ident = plat_mod.build_bmw_hud_identification_msg(component_id=1, allow_5204=True)
+        self.assertEqual(ident[:2], b"\x40\x40")
+        self.assertEqual(struct.unpack(">H", ident[4:6])[0], 0x1D01)
+        tlvs = dict(plat_mod.parse_iap2_tlvs(ident, 6))
+        self.assertIn(0x0007, tlvs)
+        self.assertIn(0x001E, tlvs)
+
+        start_msg = plat_mod.build_start_route_guidance_msg(component_id=1)
+        self.assertEqual(struct.unpack(">H", start_msg[4:6])[0], 0x5200)
+
+        # Build a BMW-compliant 0x5201 control message and verify decoding & gate checks
+        body_5201 = b"".join([
+            plat_mod.build_iap2_tlv(0x0000, struct.pack(">H", 1)),
+            plat_mod.build_iap2_tlv(0x0001, bytes([1])),
+            plat_mod.build_iap2_tlv(0x0003, "华盛路".encode("utf-8") + b"\x00"),
+            plat_mod.build_iap2_tlv(0x0005, struct.pack(">Q", 1800000000)),
+            plat_mod.build_iap2_tlv(0x0007, struct.pack(">I", 29950)),
+            plat_mod.build_iap2_tlv(0x0008, b"30.0\x00"),
+            plat_mod.build_iap2_tlv(0x0009, bytes([0])),
+            plat_mod.build_iap2_tlv(0x000E, struct.pack(">H", 1)),
+            plat_mod.build_iap2_tlv(0x000D, struct.pack(">H", 0)),
+            plat_mod.build_iap2_tlv(0x000A, struct.pack(">I", 120)),
+            plat_mod.build_iap2_tlv(0x000B, b"120\x00"),
+            plat_mod.build_iap2_tlv(0x000C, bytes([2])),
+        ])
+        msg_5201 = plat_mod.build_iap2_ctrl_msg(0x5201, body_5201)
+        dec = plat_mod.decode_iap2_route_guidance_msg(msg_5201)
+        self.assertIsNotNone(dec)
+        self.assertEqual(dec["route_state"], 1)
+        self.assertEqual(dec["current_road_name"], "华盛路")
+        self.assertTrue(dec["has_bmw_4field_gate"])
+        self.assertTrue(dec["order_0e_before_0d"])
+        self.assertEqual(dec["maneuver_list"], [0])
+
+        # Also verify link-framed (FF 5A) unwrapping for 0x5202
+        body_5202 = b"".join([
+            plat_mod.build_iap2_tlv(0x0000, struct.pack(">H", 1)),
+            plat_mod.build_iap2_tlv(0x0001, struct.pack(">H", 0)),
+            plat_mod.build_iap2_tlv(0x0003, bytes([2])),
+            plat_mod.build_iap2_tlv(0x0004, "中山路".encode("utf-8") + b"\x00"),
+        ])
+        ctrl_5202 = plat_mod.build_iap2_ctrl_msg(0x5202, body_5202)
+        link_5202 = plat_mod.CarPlayTestPlatform._build_iap2_frame(0x40, 1, 0, 1, ctrl_5202)
+        dec_m = plat_mod.decode_iap2_route_guidance_msg(link_5202)
+        self.assertIsNotNone(dec_m)
+        self.assertEqual(dec_m["msg_id"], 0x5202)
+        self.assertEqual(dec_m["maneuver_type"], 2)
+        self.assertEqual(dec_m["after_road_name"], "中山路")
+
+    def test_telephony_info_setup_and_aead_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            args = argparse.Namespace(
+                host="127.0.0.1",
+                rtsp_port=0,
+                event_port=0,
+                data_port=0,
+                alt_data_port=0,
+                audio_port=0,
+                telephony_port=6050,
+                telephony_control_port=6051,
+                timing_port=0,
+                keepalive_port=0,
+                web_port=0,
+                mode="viewareas",
+                omit_echo_conn_id=False,
+                strict_reject_nonstandard=False,
+                auto_events=False,
+                state_dir=td,
+                java_classes_dir="",
+                jbr_java="",
+            )
+            plat = plat_mod.CarPlayTestPlatform(args)
+            info = plistlib.loads(plat._info_bplist())
+            tel_fmts = [
+                r for r in info.get("audioFormats", [])
+                if r.get("type") == 100 and r.get("audioType") == "telephony"
+            ]
+            self.assertEqual(len(tel_fmts), 1)
+            self.assertTrue(tel_fmts[0]["audioInputFormats"] & 0x10000000)
+            self.assertTrue(tel_fmts[0]["audioOutputFormats"] & 0x10000000)
+
+            sess = plat_mod.ActiveSessionContext(1)
+            sess.peer_addr = "127.0.0.1:41234"
+            sess.hap_shared_secret = bytes(range(32))
+            req_pl = {
+                "streams": [
+                    {
+                        "type": 100,
+                        "audioType": "telephony",
+                        "streamConnectionID": 505,
+                        "audioFormat": 0x10000000,
+                        "ct": 8,
+                        "spf": 320,
+                        "sr": 16000,
+                        "input": True,
+                        "dataPort": 49001,
+                        "controlPort": 49002,
+                    }
+                ]
+            }
+            resp = plat._handle_telephony_setup(sess, "RTSP/1.0", 7, req_pl)
+            try:
+                hdr, body = resp.split(b"\r\n\r\n", 1)
+                self.assertIn(b"200 OK", hdr)
+                rsp_pl = plistlib.loads(body)
+                st0 = rsp_pl["streams"][0]
+                self.assertEqual(st0["type"], 100)
+                self.assertEqual(st0["streamConnectionID"], 505)
+                self.assertEqual(st0["dataPort"], 6050)
+                self.assertEqual(st0["controlPort"], 6051)
+                self.assertEqual(st0["status"], 0)
+
+                # Simulate a phone -> HU downlink RTP AEAD packet using Output key
+                dl_key = plat_mod.hkdf_sha512(
+                    sess.hap_shared_secret,
+                    b"DataStream-Salt505",
+                    b"DataStream-Output-Encryption-Key",
+                    32,
+                )
+                rtp_hdr = struct.pack(">BBHII", 0x80, 96, 42, 1600, 0x11223344)
+                nonce8 = struct.pack("<Q", 9)
+                ct_tag = plat_mod.ChaCha20Poly1305(dl_key).encrypt(
+                    b"\x00\x00\x00\x00" + nonce8, b"\xb8\xff\xfe", rtp_hdr[4:12]
+                )
+                ok = plat.telephony_hub.process_downlink_packet(
+                    rtp_hdr + ct_tag + nonce8, ("127.0.0.1", 49001)
+                )
+                self.assertTrue(ok)
+
+                # Verify HU -> phone uplink packet decrypts with Input key
+                ul_wire = plat.telephony_hub.build_uplink_packet(1, 0, 1, b"\xb8\xff\xfe")
+                self.assertIsNotNone(ul_wire)
+                ul_key = plat_mod.hkdf_sha512(
+                    sess.hap_shared_secret,
+                    b"DataStream-Salt505",
+                    b"DataStream-Input-Encryption-Key",
+                    32,
+                )
+                ul_plain = plat_mod.ChaCha20Poly1305(ul_key).decrypt(
+                    b"\x00\x00\x00\x00" + ul_wire[-8:], ul_wire[12:-8], ul_wire[4:12]
+                )
+                self.assertEqual(ul_plain, b"\xb8\xff\xfe")
+
+                snap = plat.telephony_hub.snapshot()
+                self.assertTrue(snap["active"])
+                self.assertEqual(snap["dl_decrypt_ok"], 1)
+                self.assertEqual(snap["dl_decrypt_errors"], 0)
+                self.assertEqual(snap["dl_last_seq"], 42)
+            finally:
+                if sess.telephony_stop_event is not None:
+                    sess.telephony_stop_event.set()
+                plat.telephony_hub.teardown()
+            self.assertFalse(plat.telephony_hub.snapshot()["active"])
+
+
+    def test_telephony_udp_loop_survives_connection_reset(self) -> None:
+        """Windows raises ConnectionResetError on recvfrom after an ICMP port-unreachable caused
+        by the shared uplink socket; the receive loop must keep processing downlink packets."""
+        import socket as _socket
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            plat = _make_platform(td)
+
+            class _ScriptedSock:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def settimeout(self, _t: float) -> None:
+                    pass
+
+                def recvfrom(self, _n: int):
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise ConnectionResetError(10054, "WSAECONNRESET")
+                    if self.calls == 2:
+                        return b"\x00" * 40, ("127.0.0.1", 49001)
+                    raise _socket.timeout()
+
+            sock = _ScriptedSock()
+            worker = threading.Thread(target=plat._telephony_udp_loop, args=(sock,), daemon=True)
+            worker.start()
+            deadline = time.time() + 5.0
+            while sock.calls < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            plat.stop_event.set()
+            worker.join(timeout=2.0)
+            snap = plat.telephony_hub.snapshot()
+            self.assertGreaterEqual(sock.calls, 3)
+            self.assertEqual(snap["dl_packets_rx"], 1)
 
 
 if __name__ == "__main__":

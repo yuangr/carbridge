@@ -115,36 +115,37 @@ public final class UiTheme {
             navActivePill = 0xFF1F3B66;
             ripple = 0x29A6C8FF;
         } else {
-            bg = 0xFFF7F9FC;
+            // Palette A: Porcelain Ice Blue — airy mist-gray canvas with pure white cards and cobalt accents
+            bg = 0xFFF1F5F9;
             card = 0xFFFFFFFF;
-            surfaceLow = 0xFFF0F4FA;
-            elevated = 0xFFE8EEF7;
-            primary = 0xFF1A68D1;
+            surfaceLow = 0xFFE8EEF5;
+            elevated = 0xFFDFE7F1;
+            primary = 0xFF0066FF;
             onPrimary = 0xFFFFFFFF;
-            primaryContainer = 0xFFD8E7FF;
-            onPrimaryContainer = 0xFF001C3B;
-            secondaryContainer = 0xFFDCE7F7;
-            onSecondaryContainer = 0xFF12233B;
-            heroBg = 0xFFE8F1FF;
-            heroBgEnd = 0xFFDCEAFF;
-            heroStreamingBg = 0xFFDCF5E7;
-            heroStreamingBgEnd = 0xFFCDEFD9;
+            primaryContainer = 0xFFE0F2FE;
+            onPrimaryContainer = 0xFF002B66;
+            secondaryContainer = 0xFFE2E8F0;
+            onSecondaryContainer = 0xFF0F172A;
+            heroBg = 0xFFE0F2FE;
+            heroBgEnd = 0xFFCDE9FE;
+            heroStreamingBg = 0xFFDCFCE7;
+            heroStreamingBgEnd = 0xFFBBF7D0;
             heroStreamingStroke = Color.TRANSPARENT;
-            onHero = 0xFF0A2140;
+            onHero = 0xFF002B66;
             heroStroke = Color.TRANSPARENT;
             success = 0xFF16794B;
-            successBg = 0xFFDCF5E7;
+            successBg = 0xFFDCFCE7;
             warn = 0xFF9A5B00;
             warnBg = 0xFFFEF0D5;
             danger = 0xFFC62828;
             dangerBg = 0xFFFDE2E2;
-            textPrimary = 0xFF171C23;
-            textSecondary = 0xFF5B6472;
-            border = 0xFFD8E0EB;
-            divider = 0x14171C23;
-            navBg = 0xFFF0F4FA;
-            navActivePill = 0xFFD8E7FF;
-            ripple = 0x1F1A68D1;
+            textPrimary = 0xFF0F172A;
+            textSecondary = 0xFF64748B;
+            border = 0xFFDCE4EE;
+            divider = 0x120F172A;
+            navBg = 0xFFFFFFFF;
+            navActivePill = 0xFFE0F2FE;
+            ripple = 0x1F0066FF;
         }
     }
 

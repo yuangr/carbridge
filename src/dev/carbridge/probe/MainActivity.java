@@ -32,6 +32,7 @@ import dev.carbridge.probe.data.AppPreferences;
 import dev.carbridge.probe.data.BuiltinAdbEngine;
 import dev.carbridge.probe.data.CarBridgeEngine;
 import dev.carbridge.probe.data.CarDisplayController;
+import dev.carbridge.probe.data.CarPlayAccessibilityService;
 import dev.carbridge.probe.data.GitHubReleaseUpdater;
 import dev.carbridge.probe.data.ScreenCaptureService;
 import dev.carbridge.probe.data.WifiEndpointManager;
@@ -132,6 +133,7 @@ public final class MainActivity extends Activity
     @Override
     protected void onResume() {
         super.onResume();
+        CarPlayAccessibilityService.tryEnsureEnabledViaSecureSettings(this);
         if (engine != null) {
             if (engine.hasBluetoothPermissions()) {
                 engine.refreshDevices();

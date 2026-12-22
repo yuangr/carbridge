@@ -72,6 +72,7 @@ public final class InfoDescriptorParser {
         public final String sourceVersion;
         public final CarPlayMicProtocol.MicStreamSpec micStreamSpec;
         public final CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec;
+        public final boolean keepAliveSendStatsAsBody;
 
         public DisplayDescriptor(
                 String uuid,
@@ -218,6 +219,34 @@ public final class InfoDescriptorParser {
                 String sourceVersion,
                 CarPlayMicProtocol.MicStreamSpec micStreamSpec,
                 CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec) {
+            this(uuid, widthPixels, heightPixels, maxFps, safeAreaWidth, safeAreaHeight,
+                safeAreaOriginX, safeAreaOriginY, bluetoothId, hidDevices, supportsMainHighAudioAac48k,
+                nightMode, altDisplay, supportsNavAudioType101, navAudioOutputFormats,
+                headunitModel, headunitManufacturer, sourceVersion, micStreamSpec, telephonyStreamSpec, true);
+        }
+
+        public DisplayDescriptor(
+                String uuid,
+                int widthPixels,
+                int heightPixels,
+                int maxFps,
+                int safeAreaWidth,
+                int safeAreaHeight,
+                int safeAreaOriginX,
+                int safeAreaOriginY,
+                String bluetoothId,
+                java.util.List<CarPlayHidDecoder.HidDeviceInfo> hidDevices,
+                boolean supportsMainHighAudioAac48k,
+                boolean nightMode,
+                AltDisplayDescriptor altDisplay,
+                boolean supportsNavAudioType101,
+                long navAudioOutputFormats,
+                String headunitModel,
+                String headunitManufacturer,
+                String sourceVersion,
+                CarPlayMicProtocol.MicStreamSpec micStreamSpec,
+                CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec,
+                boolean keepAliveSendStatsAsBody) {
             this.uuid = uuid;
             this.widthPixels = widthPixels;
             this.heightPixels = heightPixels;
@@ -240,6 +269,7 @@ public final class InfoDescriptorParser {
             this.sourceVersion = sourceVersion;
             this.micStreamSpec = micStreamSpec;
             this.telephonyStreamSpec = telephonyStreamSpec;
+            this.keepAliveSendStatsAsBody = keepAliveSendStatsAsBody;
         }
     }
 
@@ -468,10 +498,13 @@ public final class InfoDescriptorParser {
                 } else if (nmObj instanceof Number) {
                     parsedNightMode = ((Number) nmObj).intValue() != 0;
                 }
+                Object kaStatsObj = dict.get("keepAliveSendStatsAsBody");
+                boolean keepAliveStats = !(kaStatsObj instanceof Boolean && !((Boolean) kaStatsObj).booleanValue());
                 return new DisplayDescriptor(discoveredScreenUuid, discoveredWidth, discoveredHeight, discoveredFps,
                     safeW, safeH, safeX, safeY, discoveredBluetoothId, parsedHidDevices, supportsMainHighAudioAac48k,
                     parsedNightMode, parsedAltDisplay, supportsNavAudioType101, navAudioOutputFormats,
-                    parsedModel, parsedManufacturer, parsedSourceVersion, parsedMicSpec, parsedTelephonySpec);
+                    parsedModel, parsedManufacturer, parsedSourceVersion, parsedMicSpec, parsedTelephonySpec,
+                    keepAliveStats);
             } else {
                 log.event("AIRPLAY_PLIST_PARSED", "format=bplist length=" + body.length + "；检测到苹果二进制 Plist 但结构异常");
             }
@@ -859,6 +892,101 @@ public final class InfoDescriptorParser {
                     + (focus != null ? " focusTransfer=" + focus : "")
                     + " keys=" + vaMap.keySet());
             }
+        }
+    }
+
+    /**
+     * Summarizes a CarPlay {@code POST /feedback} response binary plist, extracting per-stream
+     * receiver metrics from either {@code streams} (list of stream dicts, used by BMW MGU22) or
+     * {@code statsDictionary} (map keyed by {@code streamConnectionID}, matching HyperCar
+     * {@code video_feedback.rs}). Missing numeric fields stay omitted while explicit zeros are
+     * preserved verbatim so vehicle logs can distinguish "receiver not decoding" vs "0 fps".
+     */
+    public static String summarizeFeedbackBody(byte[] body, long mainConnId, long altConnId) {
+        if (body == null || body.length == 0) {
+            return "state=empty_body";
+        }
+        if (body.length < 8 || body[0] != 'b' || body[1] != 'p') {
+            return "state=non_bplist len=" + body.length;
+        }
+        Map<String, Object> root = BinaryPlistReader.parseRootDict(body);
+        if (root == null || root.isEmpty()) {
+            return "state=invalid_plist len=" + body.length;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("keys=").append(root.keySet());
+        Object streamsObj = root.get("streams");
+        if (streamsObj instanceof List) {
+            List<?> list = (List<?>) streamsObj;
+            sb.append(" streamsCount=").append(list.size());
+            for (int i = 0; i < list.size() && i < 8; i++) {
+                Object item = list.get(i);
+                if (!(item instanceof Map)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> m = (Map<String, Object>) item;
+                sb.append(" s[").append(i).append("]={");
+                appendFeedbackRow(sb, m, null, mainConnId, altConnId);
+                sb.append('}');
+            }
+        }
+        Object statsObj = root.get("statsDictionary");
+        if (statsObj instanceof Map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> statsMap = (Map<String, Object>) statsObj;
+            sb.append(" statsCount=").append(statsMap.size());
+            int idx = 0;
+            for (Map.Entry<String, Object> entry : statsMap.entrySet()) {
+                if (idx++ >= 8) break;
+                if (!(entry.getValue() instanceof Map)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> row = (Map<String, Object>) entry.getValue();
+                sb.append(" stat[").append(entry.getKey()).append("]={");
+                appendFeedbackRow(sb, row, entry.getKey(), mainConnId, altConnId);
+                sb.append('}');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void appendFeedbackRow(
+            StringBuilder sb,
+            Map<String, Object> row,
+            String keyConnId,
+            long mainConnId,
+            long altConnId) {
+        boolean first = true;
+        Long connId = BinaryPlistReader.getLong(row, "streamConnectionID");
+        if (connId == null && keyConnId != null) {
+            try {
+                connId = Long.valueOf(Long.parseLong(keyConnId.trim()));
+            } catch (NumberFormatException ignored) {}
+        }
+        if (connId != null) {
+            String role = (altConnId > 0L && connId.longValue() == altConnId) ? "alt"
+                : ((mainConnId > 0L && connId.longValue() == mainConnId) ? "main" : "other");
+            sb.append("conn=").append(connId).append('(').append(role).append(')');
+            first = false;
+        }
+        String[] keys = new String[] {
+            "type", "stty", "rfps", "ltnc", "uuid", "sr", "rt", "sr_c", "pkts", "lost", "dataPort"
+        };
+        for (String k : keys) {
+            if (!row.containsKey(k)) continue;
+            Object v = row.get(k);
+            if (v instanceof Number || v instanceof Boolean || v instanceof String) {
+                if (!first) sb.append(' ');
+                sb.append(k).append('=');
+                if (v instanceof Double || v instanceof Float) {
+                    double d = ((Number) v).doubleValue();
+                    sb.append(Double.isFinite(d) ? String.format(java.util.Locale.US, "%.2f", d) : "NaN");
+                } else {
+                    sb.append(v);
+                }
+                first = false;
+            }
+        }
+        if (first) {
+            sb.append("keys=").append(row.keySet());
         }
     }
 

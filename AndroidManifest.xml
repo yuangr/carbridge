@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.carbridge.probe" android:versionCode="704" android:versionName="0.7.4">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.carbridge.probe" android:versionCode="800" android:versionName="0.8.0">
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
@@ -17,6 +17,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
@@ -24,6 +26,8 @@
     <queries>
         <package android:name="com.autonavi.amapauto" />
         <package android:name="com.autonavi.minimap" />
+        <package android:name="com.baidu.BaiduMap" />
+        <package android:name="com.netease.cloudmusic" />
         <package android:name="com.oplus.ocar" />
         <package android:name="com.baidu.carlife.oppo" />
         <package android:name="moe.shizuku.privileged.api" />
@@ -89,5 +93,12 @@
         </activity>
         <activity android:name="dev.carbridge.probe.ui.DeveloperLabActivity" android:exported="false" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale" />
         <receiver android:name="dev.carbridge.probe.data.AdbPairingReceiver" android:exported="false" />
+        <receiver android:name="dev.carbridge.probe.data.CarPlayAutomationReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="dev.carbridge.probe.ACTION_CONNECT" />
+                <action android:name="dev.carbridge.probe.ACTION_DISCONNECT" />
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

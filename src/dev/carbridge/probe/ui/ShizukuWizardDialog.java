@@ -133,7 +133,7 @@ public final class ShizukuWizardDialog {
         if (!wifiOn && !daemonReady && !canSelfUpgrade) {
             String wifiMsg = daemonOutdated
                 ? "当前未连接 Wi-Fi：本次从旧版引擎升级需要先连一下任意 Wi-Fi（家中 Wi-Fi 或车机热点均可，无需外网）。升级到新版后，今后更新 App 将支持无 Wi-Fi 静默自升级。"
-                : "当前未连接 Wi-Fi：Android 系统要求连接任意 Wi-Fi（家中 Wi-Fi 或宝马 DIRECT-BMW 热点均可，无需外网）后才能开启无线调试。";
+                : "当前未连接 Wi-Fi：Android 系统要求连接任意 Wi-Fi（家中 Wi-Fi 或车机无线热点均可，无需外网）后才能开启无线调试。";
             TextView wifiWarn = theme.label(activity,
                 wifiMsg,
                 12, theme.warn, false);
@@ -167,7 +167,7 @@ public final class ShizukuWizardDialog {
         LinearLayout primaryCard = theme.card(activity, 14);
         String primaryTitle;
         if (daemonReady) {
-            primaryTitle = "引擎已在线 · 可按需重新配对";
+            primaryTitle = hasSecure ? "引擎已在线 · 可按需重新配对" : "引擎已在线 · 建议补全自启权限";
         } else if (canSelfUpgrade) {
             primaryTitle = "一键静默升级虚拟屏引擎";
         } else if (paired) {
@@ -216,7 +216,10 @@ public final class ShizukuWizardDialog {
             suLp.bottomMargin = UiTheme.dp(activity, 10);
             primaryCard.addView(selfUpgradeBtn, suLp);
         } else if (paired && !daemonReady) {
-            final String autoBtnText = daemonOutdated ? "一键自动升级虚拟屏引擎" : "一键自动激活虚拟屏引擎";
+            final String autoBtnText = daemonOutdated
+                ? ("一键自动升级虚拟屏引擎 (v" + CarDisplayController.getDaemonProtocolVersion()
+                    + " → v" + CarDisplayProtocol.PROTOCOL_VERSION + ")")
+                : "一键自动激活虚拟屏引擎";
             Button autoBtn = theme.primaryButton(activity, autoBtnText);
             autoBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(
                 CarBridgeIcons.create(activity, CarBridgeIcons.Kind.BOLT, 18, theme.onPrimary), null, null, null);
@@ -254,6 +257,65 @@ public final class ShizukuWizardDialog {
                 asLp.bottomMargin = UiTheme.dp(activity, 10);
                 primaryCard.addView(adbSwitchBtn, asLp);
             }
+        } else if (daemonReady && !hasSecure) {
+            Button grantBtn = theme.primaryButton(activity, "立即授予自启权限并读取蓝牙");
+            grantBtn.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                ProjectionModeHelper.runOneClickSilentGrant(activity, theme, null);
+            });
+            LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(activity, 46));
+            gLp.topMargin = UiTheme.dp(activity, 10);
+            gLp.bottomMargin = UiTheme.dp(activity, 10);
+            primaryCard.addView(grantBtn, gLp);
+        }
+
+        if (!autoReadReady && !daemonReady) {
+            LinearLayout accPreBox = new LinearLayout(activity);
+            accPreBox.setOrientation(LinearLayout.VERTICAL);
+            accPreBox.setBackground(theme.roundedBg(activity, theme.surfaceLow, Color.TRANSPARENT, 0, 12));
+            int ap = UiTheme.dp(activity, 12);
+            accPreBox.setPadding(ap, ap, ap, ap);
+            accPreBox.addView(theme.label(activity,
+                "前置推荐 · 先开启无障碍（自动读 6 位配对码）", 13, theme.textPrimary, true));
+            TextView apSub = theme.label(activity,
+                "开启后无线配对可自动识别弹窗里的 6 位码；若开关呈灰色，点下方按钮进应用详情右上角 ⋮ 允许受限设置。",
+                12, theme.textSecondary, false);
+            apSub.setPadding(0, UiTheme.dp(activity, 4), 0, UiTheme.dp(activity, 8));
+            accPreBox.addView(apSub);
+
+            Button accFirstBtn = theme.tonalButton(activity, "去开启无障碍（CarBridge 触控服务）");
+            accFirstBtn.setOnClickListener(v -> {
+                Toast.makeText(activity,
+                    "请开启【CarBridge 触控服务】后返回继续无线配对",
+                    Toast.LENGTH_LONG).show();
+                try {
+                    activity.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                } catch (Throwable ignored) {}
+            });
+            accPreBox.addView(accFirstBtn, new LinearLayout.LayoutParams(-1, UiTheme.dp(activity, 44)));
+
+            Button accUnlockBtn = theme.capsuleButton(
+                activity, "开关灰显？打开应用详情「允许受限设置」",
+                Color.TRANSPARENT, Color.TRANSPARENT, theme.primary, 36);
+            accUnlockBtn.setTextSize(12);
+            accUnlockBtn.setOnClickListener(v -> {
+                Toast.makeText(activity,
+                    "请点右上角 ⋮ →「允许受限设置」，验证后返回即可开启无障碍",
+                    Toast.LENGTH_LONG).show();
+                try {
+                    Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", activity.getPackageName(), null));
+                    activity.startActivity(i);
+                } catch (Throwable ignored) {}
+            });
+            LinearLayout.LayoutParams auLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(activity, 36));
+            auLp.topMargin = UiTheme.dp(activity, 4);
+            accPreBox.addView(accUnlockBtn, auLp);
+
+            LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(-1, -2);
+            abLp.topMargin = UiTheme.dp(activity, 8);
+            abLp.bottomMargin = UiTheme.dp(activity, 8);
+            primaryCard.addView(accPreBox, abLp);
         }
 
         boolean collapsePairing = paired || daemonReady;
@@ -269,21 +331,7 @@ public final class ShizukuWizardDialog {
                 activity, theme, pairingToggleTitle, false, pairingContainer));
         }
 
-        // Clean 3-step numbered guide (foreground mDNS port auto-capture + optional Accessibility auto-read)
-        if (!autoReadReady && !daemonReady) {
-            Button accFirstBtn = theme.tonalButton(activity, "前置步骤：先开启无障碍（自动读配对码）");
-            accFirstBtn.setOnClickListener(v -> {
-                Toast.makeText(activity,
-                    "请开启【CarBridge 触控服务】后返回继续无线配对（若开关灰色，请先在应用详情右上角允许受限设置）",
-                    Toast.LENGTH_LONG).show();
-                try {
-                    activity.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                } catch (Throwable ignored) {}
-            });
-            LinearLayout.LayoutParams afLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(activity, 44));
-            afLp.topMargin = UiTheme.dp(activity, 10);
-            pairingContainer.addView(accFirstBtn, afLp);
-        }
+        // Clean 4-step numbered guide (foreground mDNS port auto-capture + optional Accessibility auto-read)
         if (autoReadReady && !daemonReady) {
             TextView autoTag = theme.label(activity,
                 "已开启无障碍自动识别：打开系统配对弹窗后将自动尝试读取 6 位配对码与端口（若系统屏蔽则自动退回通知栏仅输 6 位码）",

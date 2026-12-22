@@ -212,6 +212,37 @@ public final class H264VideoStreamer {
         buf[offset + 3] = (byte) ((bits >> 24) & 0xFF);
     }
 
+    /** Public lowercase hex formatter for safe protocol diagnostics (e.g. SPS/PPS avcC bytes). */
+    public static String hexBytes(byte[] data, int maxLen) {
+        return hexPrefix(data, maxLen);
+    }
+
+    /**
+     * Strips inline codec parameter-set NAL units (H.264 SPS=7/PPS=8; HEVC VPS=32/SPS=33/PPS=34/SEI=39,40)
+     * from AVCC 4-byte length-prefixed NAL units so encrypted {@code VideoFrame (opcode=0)} packets
+     * match strict CarPlay receivers (e.g. BMW MGU22 {@code type=111}) that expect parameter sets
+     * solely in {@code VideoConfig (opcode=1)}.
+     */
+    public static java.util.List<byte[]> stripInlineParameterSetNals(
+            java.util.List<byte[]> nals, boolean isHevc) {
+        java.util.List<byte[]> out = new java.util.ArrayList<>();
+        if (nals == null || nals.isEmpty()) return out;
+        for (byte[] nal : nals) {
+            if (isHevc) {
+                if (nal == null || nal.length < 6) continue;
+                int nt = (nal[4] >>> 1) & 0x3F;
+                if (nt >= 32 && nt <= 34) continue;
+                if (nt == 39 || nt == 40) continue;
+            } else {
+                if (nal == null || nal.length <= 4) continue;
+                int nt = nal[4] & 0x1F;
+                if (nt == 7 || nt == 8) continue;
+            }
+            out.add(nal);
+        }
+        return out;
+    }
+
     private static String hexPrefix(byte[] data, int maxLen) {
         if (data == null || data.length == 0 || maxLen <= 0) return "";
         int n = Math.min(data.length, maxLen);
@@ -871,6 +902,12 @@ public final class H264VideoStreamer {
     public static int injectKeyFrameFromSource(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
                                                int width, int height, VideoFrameSource source, ProbeSession.Log log,
                                                VideoStreamCipher cipher) {
+        return injectKeyFrameFromSource(udpSock, tcpSock, host, port, width, height, source, log, cipher, false);
+    }
+
+    public static int injectKeyFrameFromSource(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
+                                               int width, int height, VideoFrameSource source, ProbeSession.Log log,
+                                               VideoStreamCipher cipher, boolean stripInlineParamSets) {
         if (source == null) return 0;
         if ((udpSock == null || udpSock.isClosed()) && (tcpSock == null || tcpSock.isClosed())) {
             if (log != null) {
@@ -880,8 +917,9 @@ public final class H264VideoStreamer {
         }
         try {
             boolean useCipher = (cipher != null && cipher.matchesSocket(tcpSock));
-            byte[] avccForInline = useCipher ? source.codecConfig() : null;
-            return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height, source.keyFrameNalUnits(), log, cipher, avccForInline, source.isHevc());
+            byte[] avccForInline = (useCipher && !stripInlineParamSets) ? source.codecConfig() : null;
+            return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height,
+                source.keyFrameNalUnits(), log, cipher, avccForInline, source.isHevc(), stripInlineParamSets);
         } catch (Exception e) {
             if (log != null) {
                 log.event("VIDEO_INJECTION_WARN", "视频关键帧注入异常: " + e.getClass().getSimpleName());
@@ -898,6 +936,12 @@ public final class H264VideoStreamer {
     public static int injectQueuedFrameFromSource(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
                                                   int width, int height, VideoFrameSource source, ProbeSession.Log log,
                                                   VideoStreamCipher cipher) {
+        return injectQueuedFrameFromSource(udpSock, tcpSock, host, port, width, height, source, log, cipher, false);
+    }
+
+    public static int injectQueuedFrameFromSource(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
+                                                  int width, int height, VideoFrameSource source, ProbeSession.Log log,
+                                                  VideoStreamCipher cipher, boolean stripInlineParamSets) {
         if (source == null) return 0;
         if ((udpSock == null || udpSock.isClosed()) && (tcpSock == null || tcpSock.isClosed())) {
             return 0;
@@ -908,8 +952,9 @@ public final class H264VideoStreamer {
                 return 0;
             }
             boolean useCipher = (cipher != null && cipher.matchesSocket(tcpSock));
-            byte[] avccForInline = useCipher ? source.codecConfig() : null;
-            return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height, nals, log, cipher, avccForInline, source.isHevc());
+            byte[] avccForInline = (useCipher && !stripInlineParamSets) ? source.codecConfig() : null;
+            return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height,
+                nals, log, cipher, avccForInline, source.isHevc(), stripInlineParamSets);
         } catch (Exception e) {
             return 0;
         }
@@ -924,21 +969,34 @@ public final class H264VideoStreamer {
     private static int sendKeyFrameNalUnits(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
                                             int width, int height, java.util.List<byte[]> nals,
                                             ProbeSession.Log log, VideoStreamCipher cipher, byte[] avccForInline) throws Exception {
-        return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height, nals, log, cipher, avccForInline, false);
+        return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height, nals, log, cipher, avccForInline, false, false);
     }
 
     private static int sendKeyFrameNalUnits(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
                                             int width, int height, java.util.List<byte[]> nals,
                                             ProbeSession.Log log, VideoStreamCipher cipher, byte[] avccForInline,
                                             boolean isHevc) throws Exception {
+        return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height, nals, log, cipher, avccForInline, isHevc, false);
+    }
+
+    private static int sendKeyFrameNalUnits(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
+                                            int width, int height, java.util.List<byte[]> nals,
+                                            ProbeSession.Log log, VideoStreamCipher cipher, byte[] avccForInline,
+                                            boolean isHevc, boolean stripInlineParamSets) throws Exception {
         if (nals == null || nals.isEmpty()) return 0;
         long ntp = currentNtpTimestamp();
         boolean useCipher = (cipher != null && cipher.matchesSocket(tcpSock));
-        java.util.List<byte[]> effectiveNals = (useCipher && avccForInline != null)
-            ? (isHevc
+        java.util.List<byte[]> effectiveNals;
+        if (useCipher && stripInlineParamSets) {
+            effectiveNals = stripInlineParameterSetNals(nals, isHevc);
+            if (effectiveNals.isEmpty()) return 0;
+        } else if (useCipher && avccForInline != null) {
+            effectiveNals = isHevc
                 ? HevcBitstream.ensureHevcKeyFrameHasVpsSpsPps(nals, avccForInline)
-                : H264Bitstream.ensureIdrHasSpsPps(nals, avccForInline))
-            : nals;
+                : H264Bitstream.ensureIdrHasSpsPps(nals, avccForInline);
+        } else {
+            effectiveNals = nals;
+        }
 
         boolean udpOnly = (udpSock != null && tcpSock == null);
         int oversizedThreshold = udpOnly ? MAX_UDP_SINGLE_NAL_PAYLOAD : MAX_VIDEO_PAYLOAD;

@@ -4,6 +4,11 @@
 package dev.carbridge.probe.data;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -14,6 +19,8 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -63,6 +70,7 @@ public final class GitHubReleaseUpdater {
     private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
     private static final int MAX_REDIRECTS = 6;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
 
     private static volatile boolean autoCheckAttemptedThisProcess = false;
 
@@ -107,6 +115,10 @@ public final class GitHubReleaseUpdater {
             if (callback != null) {
                 MAIN.post(() -> callback.onFailed("无效的更新包地址"));
             }
+            return cancelled;
+        }
+        if (!DOWNLOAD_IN_FLIGHT.compareAndSet(false, true)) {
+            MAIN.post(() -> callback.onFailed("已有更新包正在下载中"));
             return cancelled;
         }
         final Context appCtx = ctx.getApplicationContext();
@@ -186,6 +198,11 @@ public final class GitHubReleaseUpdater {
                 MAIN.post(() -> callback.onFailed("下载内容不是有效的 APK 安装包，请改用浏览器下载"));
                 return;
             }
+            if (!hasMatchingSigningCertificate(appCtx, tempFile)) {
+                tempFile.delete();
+                MAIN.post(() -> callback.onFailed("安装包签名校验未通过，请改用浏览器下载"));
+                return;
+            }
             if (finalFile.exists()) {
                 finalFile.delete();
             }
@@ -201,6 +218,7 @@ public final class GitHubReleaseUpdater {
                 MAIN.post(() -> callback.onFailed("下载中断，请检查网络后重试或改用浏览器下载"));
             }
         } finally {
+            DOWNLOAD_IN_FLIGHT.set(false);
             if (conn != null) {
                 try {
                     conn.disconnect();
@@ -209,13 +227,70 @@ public final class GitHubReleaseUpdater {
         }
     }
 
-    private static HttpsURLConnection openHttpsWithRedirects(String startUrl) throws Exception {
-        String current = startUrl;
-        for (int hops = 0; hops < MAX_REDIRECTS; hops++) {
-            if (current == null || !current.startsWith("https://")) {
-                throw new SecurityException("Only HTTPS downloads are permitted");
+    private static boolean hasMatchingSigningCertificate(Context appCtx, File apkFile) {
+        if (appCtx == null || apkFile == null || !apkFile.isFile()) {
+            return false;
+        }
+        try {
+            PackageManager pm = appCtx.getPackageManager();
+            if (pm == null) return false;
+            PackageInfo selfInfo = getSigningPackageInfo(pm, appCtx.getPackageName());
+            byte[] selfDigest = primarySignerSha256(selfInfo);
+            if (selfDigest == null) {
+                return false;
             }
-            URL url = new URL(current);
+            PackageInfo archiveInfo = getArchiveSigningPackageInfo(pm, apkFile.getAbsolutePath());
+            if (archiveInfo == null || !appCtx.getPackageName().equals(archiveInfo.packageName)) {
+                return false;
+            }
+            byte[] archiveDigest = primarySignerSha256(archiveInfo);
+            return archiveDigest != null && Arrays.equals(selfDigest, archiveDigest);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PackageInfo getSigningPackageInfo(PackageManager pm, String pkg) throws Exception {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES));
+        }
+        return pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PackageInfo getArchiveSigningPackageInfo(PackageManager pm, String archivePath) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return pm.getPackageArchiveInfo(
+                archivePath,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES));
+        }
+        return pm.getPackageArchiveInfo(archivePath, PackageManager.GET_SIGNING_CERTIFICATES);
+    }
+
+    private static byte[] primarySignerSha256(PackageInfo info) {
+        if (info == null) return null;
+        SigningInfo si = info.signingInfo;
+        if (si == null) return null;
+        Signature[] signers = si.getApkContentsSigners();
+        if (signers == null || signers.length == 0 || signers[0] == null) {
+            return null;
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return md.digest(signers[0].toByteArray());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static HttpsURLConnection openHttpsWithRedirects(String startUrl) throws Exception {
+        URL url = new URL(startUrl);
+        for (int hops = 0; hops < MAX_REDIRECTS; hops++) {
+            if (!"https".equalsIgnoreCase(url.getProtocol())
+                    || !UpdateCheckerPolicy.isTrustedDownloadHost(url.getHost())) {
+                throw new SecurityException("Untrusted APK download URL");
+            }
             HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
@@ -232,7 +307,7 @@ public final class GitHubReleaseUpdater {
                 if (loc == null || loc.trim().isEmpty()) {
                     throw new IllegalStateException("Empty redirect location");
                 }
-                current = loc.trim();
+                url = new URL(url, loc.trim());
                 continue;
             }
             return conn;

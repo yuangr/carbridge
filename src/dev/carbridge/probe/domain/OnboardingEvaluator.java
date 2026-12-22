@@ -439,4 +439,70 @@ public final class OnboardingEvaluator {
             false,
             daemonReady);
     }
+
+    /** Next recommended step for the 5-step linear first-run setup UX. */
+    public static final class LinearSetupStep {
+        public final int stepNumber;
+        public final String title;
+        public final String subtitle;
+
+        public LinearSetupStep(int stepNumber, String title, String subtitle) {
+            this.stepNumber = stepNumber;
+            this.title = title;
+            this.subtitle = subtitle;
+        }
+    }
+
+    /**
+     * Evaluates the smooth linear onboarding order:
+     * 1) Bluetooth + Notifications (in-app dialogs)
+     * 2) Accessibility (recommended before wireless pairing for auto code read; skippable)
+     * 3) Wi-Fi + Wireless Debugging pairing (or upgrade when daemon is outdated)
+     * 4) Auto-grant remaining permissions (WRITE_SECURE, battery, media card, BT MAC)
+     * 5) Pair / select target vehicle
+     * 0) Ready to connect
+     */
+    public static LinearSetupStep evaluateLinearSetupStep(
+            boolean virtualDisplayEnabled,
+            boolean basePermReady,
+            boolean accessibilityReady,
+            boolean daemonReady,
+            boolean daemonOutdated,
+            boolean allRemainingReady,
+            boolean hasCar) {
+        if (!basePermReady) {
+            return new LinearSetupStep(
+                1,
+                "第 1 步：允许蓝牙与通知权限",
+                "通知权限用于无线调试填码提示，蓝牙用于发现车机。");
+        }
+        if (virtualDisplayEnabled && !daemonReady && !accessibilityReady && !daemonOutdated) {
+            return new LinearSetupStep(
+                2,
+                "第 2 步：开启无障碍服务（推荐，自动读配对码）",
+                "先开启无障碍，下一步无线调试可自动识别 6 位配对码；也可跳过改为手动输入。");
+        }
+        if (virtualDisplayEnabled && !daemonReady) {
+            return new LinearSetupStep(
+                3,
+                daemonOutdated ? "第 3 步：一键升级独立车机屏服务" : "第 3 步：连一次 Wi-Fi 完成无线调试配对",
+                "只需配对一次，激活后剩余权限将全自动静默完成。");
+        }
+        if (virtualDisplayEnabled && !allRemainingReady) {
+            return new LinearSetupStep(
+                4,
+                "第 4 步：一键补全自启与后台权限",
+                "补齐自启权限、后台防杀、音乐卡片同步与蓝牙识别码。");
+        }
+        if (!hasCar) {
+            return new LinearSetupStep(
+                5,
+                "第 5 步：配对或选择你的车机",
+                "在「我的车机」里选好常用车辆，以后上车一点就通。");
+        }
+        return new LinearSetupStep(
+            0,
+            "准备就绪，上车即连",
+            "所有权限与车机配置已完成。");
+    }
 }

@@ -29,6 +29,7 @@ import dev.carbridge.probe.data.CarDisplayController;
 import dev.carbridge.probe.data.CarMediaSessionTracker;
 import dev.carbridge.probe.data.CarPlayAccessibilityService;
 import dev.carbridge.probe.data.GitHubReleaseUpdater;
+import dev.carbridge.probe.domain.CarBridgeEdition;
 import dev.carbridge.probe.domain.CarDisplayLayout;
 import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.RtspRunState;
@@ -111,8 +112,14 @@ public final class SettingsTabView extends ScrollView {
     private final UiTheme.NavRow primaryZoomRow;
     private final UiTheme.SwitchRow highFpsRow;
     private final UiTheme.SwitchRow adaptiveFpsRow;
+    private final UiTheme.SwitchRow autoConnectBtRow;
+    private final UiTheme.SwitchRow autoResumeMusicRow;
     private final UiTheme.SwitchRow preferHevcRow;
+    private final UiTheme.SwitchRow preserveHostDensityRow;
+    private final UiTheme.SwitchRow amapUcarModeRow;
     private final UiTheme.SwitchRow clusterMapAltScreenRow;
+    private final UiTheme.SwitchRow clusterNavCardOnlyRow;
+    private final UiTheme.SwitchRow altScreenStripSpsPpsRow;
     private final UiTheme.SwitchRow vehicleGnssInjectRow;
 
     private boolean mirrorCompatExpanded;
@@ -128,6 +135,7 @@ public final class SettingsTabView extends ScrollView {
     private final UiTheme.SwitchRow independentNavAudioRow;
     private final UiTheme.SwitchRow carMicUplinkRow;
     private final UiTheme.SwitchRow telephonyCallBridgeRow;
+    private final UiTheme.SwitchRow voipCallBridgeRow;
     private final UiTheme.SwitchRow btHfpRow;
 
     // Appearance subpage rows
@@ -352,11 +360,27 @@ public final class SettingsTabView extends ScrollView {
 
         adaptiveFpsRow = theme.createSwitchRow(
             host,
-            "巡航智能省电控温",
-            "不操作屏幕几秒后平滑降频，减少手机发热",
+            "巡航智能省电控温（VFR）",
+            "不操作 6 秒降 30fps，画面静止 20 秒深度降 8fps，减少手机发热",
             AppPreferences.loadAdaptiveCruiseFps(host));
         adaptiveFpsRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveAdaptiveCruiseFps(host, checked));
+
+        autoConnectBtRow = theme.createSwitchRow(
+            host,
+            "上车蓝牙自动连接",
+            "检测到已选车机经典蓝牙上线时自动连接（手动断开后冷却 10 分钟）",
+            AppPreferences.loadAutoConnectOnBt(host));
+        autoConnectBtRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveAutoConnectOnBt(host, checked));
+
+        autoResumeMusicRow = theme.createSwitchRow(
+            host,
+            "联机自动续播音乐",
+            "车机视频画面建立约 1.5 秒后自动下发播放键续播音乐",
+            AppPreferences.loadAutoResumeMusic(host));
+        autoResumeMusicRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveAutoResumeMusic(host, checked));
 
         preferHevcRow = theme.createSwitchRow(
             host,
@@ -366,6 +390,22 @@ public final class SettingsTabView extends ScrollView {
         preferHevcRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.savePreferHevc(host, checked));
 
+        preserveHostDensityRow = theme.createSwitchRow(
+            host,
+            "原生 DPI 防断导航（无缝切回手机）",
+            "默认开启：车机虚拟屏保持与手机同 DPI，手机点开高德或断连不断导航；如需更低发热可关闭切回低温模式，或将手机系统分辨率调低一档",
+            AppPreferences.loadPreserveHostDensity(host));
+        preserveHostDensityRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.savePreserveHostDensity(host, checked));
+
+        amapUcarModeRow = theme.createSwitchRow(
+            host,
+            "高德车联独立界面（Ucar 模式）",
+            "默认关闭：开启后车机运行高德独立车联横屏（1:1 低发热），手机打开高德互不干扰，但手机路线不会自动同步到车机",
+            AppPreferences.loadAmapUcarMode(host));
+        amapUcarModeRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveAmapUcarMode(host, checked));
+
         clusterMapAltScreenRow = theme.createSwitchRow(
             host,
             "同步地图到汽车仪表盘",
@@ -374,6 +414,24 @@ public final class SettingsTabView extends ScrollView {
             true);
         clusterMapAltScreenRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveClusterMapAltScreen(host, checked));
+
+        clusterNavCardOnlyRow = theme.createSwitchRow(
+            host,
+            "仪表盘使用精简导航卡片（省电）",
+            "开启后始终显示转向/车道/红绿灯卡片；关闭后高德时显示实时地图、切应用时自动切卡片",
+            AppPreferences.loadClusterNavCardOnly(host),
+            true);
+        clusterNavCardOnlyRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveClusterNavCardOnly(host, checked));
+
+        altScreenStripSpsPpsRow = theme.createSwitchRow(
+            host,
+            "仪表盘副屏过滤内联 SPS/PPS",
+            "副屏黑屏对照诊断开关：默认关闭（保留内联 SPS/PPS，兼容宝马仪表盘），仅排查异常车机时开启",
+            AppPreferences.loadAltScreenStripSpsPps(host),
+            true);
+        altScreenStripSpsPpsRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveAltScreenStripSpsPps(host, checked));
 
         vehicleGnssInjectRow = theme.createSwitchRow(
             host,
@@ -388,9 +446,21 @@ public final class SettingsTabView extends ScrollView {
         perfCard.addView(theme.divider(host));
         perfCard.addView(adaptiveFpsRow.root);
         perfCard.addView(theme.divider(host));
+        perfCard.addView(autoConnectBtRow.root);
+        perfCard.addView(theme.divider(host));
+        perfCard.addView(autoResumeMusicRow.root);
+        perfCard.addView(theme.divider(host));
         perfCard.addView(preferHevcRow.root);
         perfCard.addView(theme.divider(host));
+        perfCard.addView(preserveHostDensityRow.root);
+        perfCard.addView(theme.divider(host));
+        perfCard.addView(amapUcarModeRow.root);
+        perfCard.addView(theme.divider(host));
         perfCard.addView(clusterMapAltScreenRow.root);
+        perfCard.addView(theme.divider(host));
+        perfCard.addView(clusterNavCardOnlyRow.root);
+        perfCard.addView(theme.divider(host));
+        perfCard.addView(altScreenStripSpsPpsRow.root);
         perfCard.addView(theme.divider(host));
         perfCard.addView(vehicleGnssInjectRow.root);
         pageDisplayView.addView(perfCard);
@@ -481,20 +551,37 @@ public final class SettingsTabView extends ScrollView {
 
         carMicUplinkRow = theme.createSwitchRow(
             host,
-            "方向盘语音键唤醒助手",
-            "按方向盘语音键可直接说话设导航或切歌，不支持时自动用手机收音",
+            "方向盘语音键使用车机麦克风",
+            "默认关闭并直转手机语音助手，避免部分车机触发麦克风流后静音",
             AppPreferences.loadCarMicUplink(host));
         carMicUplinkRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveCarMicUplink(host, checked));
 
         telephonyCallBridgeRow = theme.createSwitchRow(
             host,
-            "车机音响接听电话",
-            "来电时自动通过车机扬声器通话，挂断后自动继续放歌",
+            "车机音响接听运营商电话（实验）",
+            CarBridgeEdition.supportsVoipDuplexCallBridge()
+                ? "普通电话通过车机扬声器通话；若部分机型对方无声可关闭，不影响微信语音"
+                : "普通电话通过车机扬声器通话（部分机型若对方无声可关闭并改用原车蓝牙免提）",
             AppPreferences.loadTelephonyCallBridge(host),
             true);
         telephonyCallBridgeRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveTelephonyCallBridge(host, checked));
+
+        if (CarBridgeEdition.supportsVoipDuplexCallBridge()) {
+            voipCallBridgeRow = theme.createSwitchRow(
+                host,
+                "车机音响接听微信语音",
+                "Android 17+ 微信语音通话自动双向走车机扬声器与车顶麦",
+                AppPreferences.loadVoipCallBridge(host),
+                true);
+            voipCallBridgeRow.toggle.setOnCheckedChangeListener((b, checked) -> {
+                AppPreferences.saveVoipCallBridge(host, checked);
+                dev.carbridge.probe.data.CarPlayTelephonyBridge.refreshVoipConfig(host);
+            });
+        } else {
+            voipCallBridgeRow = null;
+        }
 
         btHfpRow = theme.createSwitchRow(
             host,
@@ -512,6 +599,10 @@ public final class SettingsTabView extends ScrollView {
         audioCard.addView(theme.divider(host));
         audioCard.addView(telephonyCallBridgeRow.root);
         audioCard.addView(theme.divider(host));
+        if (voipCallBridgeRow != null) {
+            audioCard.addView(voipCallBridgeRow.root);
+            audioCard.addView(theme.divider(host));
+        }
         audioCard.addView(btHfpRow.root);
         pageAudioView.addView(audioCard);
         root.addView(pageAudioView);
@@ -840,9 +931,15 @@ public final class SettingsTabView extends ScrollView {
         splitModeRow.toggle.setEnabled(idle);
         autoSplitLaunchRow.toggle.setEnabled(idle);
         highFpsRow.toggle.setEnabled(idle);
-        adaptiveFpsRow.toggle.setEnabled(idle && highFpsRow.toggle.isChecked());
+        adaptiveFpsRow.toggle.setEnabled(idle);
+        autoConnectBtRow.toggle.setEnabled(true);
+        autoResumeMusicRow.toggle.setEnabled(true);
         preferHevcRow.toggle.setEnabled(idle);
+        preserveHostDensityRow.toggle.setEnabled(idle);
+        amapUcarModeRow.toggle.setEnabled(idle);
         clusterMapAltScreenRow.toggle.setEnabled(idle);
+        clusterNavCardOnlyRow.toggle.setEnabled(idle);
+        altScreenStripSpsPpsRow.toggle.setEnabled(idle);
         vehicleGnssInjectRow.toggle.setEnabled(idle);
         forceLandscapeRow.toggle.setEnabled(idle);
         mirrorPhoneRow.toggle.setEnabled(idle);
@@ -850,6 +947,9 @@ public final class SettingsTabView extends ScrollView {
         independentNavAudioRow.toggle.setEnabled(idle);
         carMicUplinkRow.toggle.setEnabled(idle);
         telephonyCallBridgeRow.toggle.setEnabled(idle);
+        if (voipCallBridgeRow != null) {
+            voipCallBridgeRow.toggle.setEnabled(idle);
+        }
         btHfpRow.toggle.setEnabled(idle);
 
         updateMirrorCompatVisibility();

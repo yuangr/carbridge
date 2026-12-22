@@ -46,6 +46,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+DISPLAY_UUID_ALT_BMW_IC = "dd44b566-fa53-4893-b573-b6344b262958"
+
 from carplay_bench_receiver import (  # noqa: E402
     DISPLAY_UUID_PRIMARY,
     G_3072,
@@ -138,6 +140,238 @@ def parse_hvc1_or_hvcc_record(data: bytes) -> Dict[str, Any]:
         "paramNals": param_nals,
         "dims": dims,
     }
+
+
+IAP2_MSG_IDENTIFICATION_INFO = 0x1D01
+IAP2_MSG_IDENTIFICATION_ACCEPTED = 0x1D02
+IAP2_MSG_START_ROUTE_GUIDANCE = 0x5200
+IAP2_MSG_ROUTE_GUIDANCE_UPDATE = 0x5201
+IAP2_MSG_ROUTE_GUIDANCE_MANEUVER = 0x5202
+IAP2_MSG_STOP_ROUTE_GUIDANCE = 0x5203
+IAP2_MSG_ROUTE_GUIDANCE_LANE = 0x5204
+
+
+def build_iap2_tlv(tlv_id: int, value: bytes = b"") -> bytes:
+    return struct.pack(">HH", 4 + len(value), tlv_id & 0xFFFF) + value
+
+
+def build_iap2_ctrl_msg(msg_id: int, body: bytes = b"") -> bytes:
+    return struct.pack(">BBHH", 0x40, 0x40, 6 + len(body), msg_id & 0xFFFF) + body
+
+
+def build_bmw_hud_identification_msg(
+    component_id: int = 1,
+    road_max: int = 64,
+    dst_max: int = 64,
+    after_max: int = 64,
+    desc_max: int = 64,
+    man_cap: int = 2,
+    lane_cap: int = 12,
+    allow_5204: bool = True,
+) -> bytes:
+    """Build a BMW MGU22/MGU-59 aligned 0x1D01 IdentificationInformation control message."""
+    recv_ids = [IAP2_MSG_ROUTE_GUIDANCE_UPDATE, IAP2_MSG_ROUTE_GUIDANCE_MANEUVER]
+    if allow_5204:
+        recv_ids.append(IAP2_MSG_ROUTE_GUIDANCE_LANE)
+    recv_bytes = b"".join(struct.pack(">H", mid) for mid in recv_ids)
+    comp_sub = b"".join([
+        build_iap2_tlv(0x0000, struct.pack(">H", component_id)),
+        build_iap2_tlv(0x0002, struct.pack(">H", road_max)),
+        build_iap2_tlv(0x0003, struct.pack(">H", dst_max)),
+        build_iap2_tlv(0x0004, struct.pack(">H", after_max)),
+        build_iap2_tlv(0x0005, struct.pack(">H", desc_max)),
+        build_iap2_tlv(0x0006, struct.pack(">H", man_cap)),
+        build_iap2_tlv(0x0008, struct.pack(">H", lane_cap)),
+    ])
+    body = b"".join([
+        build_iap2_tlv(0x0007, recv_bytes),
+        build_iap2_tlv(0x001E, comp_sub),
+    ])
+    return build_iap2_ctrl_msg(IAP2_MSG_IDENTIFICATION_INFO, body)
+
+
+def build_start_route_guidance_msg(
+    component_id: int = 1,
+    req_source_name: bool = True,
+    req_supports_rg: bool = True,
+    req_exit_info: bool = False,
+) -> bytes:
+    parts = [build_iap2_tlv(0x0000, struct.pack(">H", component_id))]
+    if req_source_name:
+        parts.append(build_iap2_tlv(0x0001, b""))
+    if req_supports_rg:
+        parts.append(build_iap2_tlv(0x0002, b""))
+    if req_exit_info:
+        parts.append(build_iap2_tlv(0x0003, b""))
+    return build_iap2_ctrl_msg(IAP2_MSG_START_ROUTE_GUIDANCE, b"".join(parts))
+
+
+def build_stop_route_guidance_msg(component_id: int = 1) -> bytes:
+    return build_iap2_ctrl_msg(
+        IAP2_MSG_STOP_ROUTE_GUIDANCE,
+        build_iap2_tlv(0x0000, struct.pack(">H", component_id)),
+    )
+
+
+def unwrap_iap2_control_payload(raw: bytes) -> Optional[bytes]:
+    if not raw:
+        return None
+    if len(raw) >= 6 and raw[0] == 0x40 and raw[1] == 0x40:
+        return raw
+    if len(raw) >= 16 and raw[0] == 0xFF and raw[1] == 0x5A:
+        frame_len = struct.unpack(">H", raw[2:4])[0]
+        end = min(len(raw), frame_len)
+        if end >= 16:
+            payload = raw[9 : end - 1]
+            if len(payload) >= 6 and payload[0] == 0x40 and payload[1] == 0x40:
+                return payload
+    return None
+
+
+def parse_iap2_tlvs(payload: bytes, offset: int = 6) -> List[Tuple[int, bytes]]:
+    if len(payload) < offset:
+        return []
+    limit = len(payload)
+    if offset == 6 and len(payload) >= 6 and payload[0] == 0x40 and payload[1] == 0x40:
+        declared = struct.unpack(">H", payload[2:4])[0]
+        limit = min(len(payload), declared)
+    out: List[Tuple[int, bytes]] = []
+    pos = offset
+    while pos + 4 <= limit:
+        tlv_len, tlv_id = struct.unpack(">HH", payload[pos : pos + 4])
+        if tlv_len < 4 or pos + tlv_len > limit:
+            break
+        out.append((tlv_id, payload[pos + 4 : pos + tlv_len]))
+        pos += tlv_len
+    return out
+
+
+def _decode_iap2_utf8(val: bytes) -> str:
+    return val.rstrip(b"\x00").decode("utf-8", errors="replace")
+
+
+def decode_iap2_route_guidance_msg(raw: bytes) -> Optional[Dict[str, Any]]:
+    ctrl = unwrap_iap2_control_payload(raw)
+    if not ctrl or len(ctrl) < 6:
+        return None
+    declared, msg_id = struct.unpack(">HH", ctrl[2:6])
+    tlvs = parse_iap2_tlvs(ctrl, 6)
+    base: Dict[str, Any] = {
+        "msg_id": msg_id,
+        "msg_hex": f"0x{msg_id:04X}",
+        "len": min(len(ctrl), declared),
+    }
+    if msg_id == IAP2_MSG_IDENTIFICATION_ACCEPTED:
+        base["kind"] = "identification_accepted"
+        return base
+
+    if msg_id == IAP2_MSG_ROUTE_GUIDANCE_UPDATE:
+        base["kind"] = "route_guidance_update"
+        seen_ids: List[int] = []
+        for tid, val in tlvs:
+            seen_ids.append(tid)
+            if tid == 0x0000 and len(val) == 2:
+                base["component_id"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0001 and len(val) == 1:
+                base["route_state"] = val[0]
+            elif tid == 0x0002 and len(val) == 1:
+                base["maneuver_state"] = val[0]
+            elif tid == 0x0003:
+                base["current_road_name"] = _decode_iap2_utf8(val)
+            elif tid == 0x0004:
+                base["destination_name"] = _decode_iap2_utf8(val)
+            elif tid == 0x0005 and len(val) == 8:
+                base["eta"] = struct.unpack(">Q", val)[0]
+            elif tid == 0x0006 and len(val) == 8:
+                base["time_remaining"] = struct.unpack(">Q", val)[0]
+            elif tid == 0x0007 and len(val) == 4:
+                base["distance_remaining"] = struct.unpack(">I", val)[0]
+            elif tid == 0x0008:
+                base["distance_string"] = _decode_iap2_utf8(val)
+            elif tid == 0x0009 and len(val) == 1:
+                base["distance_units"] = val[0]
+            elif tid == 0x000A and len(val) == 4:
+                base["dist_to_maneuver"] = struct.unpack(">I", val)[0]
+            elif tid == 0x000B:
+                base["dist_to_maneuver_string"] = _decode_iap2_utf8(val)
+            elif tid == 0x000C and len(val) == 1:
+                base["dist_to_maneuver_units"] = val[0]
+            elif tid == 0x000D:
+                base["maneuver_list"] = [
+                    struct.unpack(">H", val[i : i + 2])[0]
+                    for i in range(0, len(val) - (len(val) % 2), 2)
+                ]
+            elif tid == 0x000E and len(val) == 2:
+                base["maneuver_count"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0010 and len(val) == 2:
+                base["lane_guidance_index"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0011 and len(val) == 2:
+                base["lane_guidance_total_count"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0012 and len(val) == 1:
+                base["lane_guidance_showing"] = bool(val[0])
+            elif tid == 0x0013:
+                base["source_name"] = _decode_iap2_utf8(val)
+            elif tid == 0x0014 and len(val) == 1:
+                base["source_supports_rg"] = bool(val[0])
+        seen_set = set(seen_ids)
+        base["has_bmw_4field_gate"] = {0x0005, 0x0007, 0x0008, 0x0009}.issubset(seen_set)
+        if 0x000E in seen_ids and 0x000D in seen_ids:
+            base["order_0e_before_0d"] = seen_ids.index(0x000E) < seen_ids.index(0x000D)
+        return base
+
+    if msg_id == IAP2_MSG_ROUTE_GUIDANCE_MANEUVER:
+        base["kind"] = "maneuver_update"
+        for tid, val in tlvs:
+            if tid == 0x0000 and len(val) == 2:
+                base["component_id"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0001 and len(val) == 2:
+                base["index"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0002:
+                base["description"] = _decode_iap2_utf8(val)
+            elif tid == 0x0003 and len(val) == 1:
+                base["maneuver_type"] = val[0]
+            elif tid == 0x0004:
+                base["after_road_name"] = _decode_iap2_utf8(val)
+            elif tid == 0x0005 and len(val) == 4:
+                base["distance_between"] = struct.unpack(">I", val)[0]
+            elif tid == 0x0006:
+                base["distance_string"] = _decode_iap2_utf8(val)
+            elif tid == 0x0007 and len(val) == 1:
+                base["distance_units"] = val[0]
+            elif tid == 0x0008 and len(val) == 1:
+                base["driving_side"] = val[0]
+            elif tid == 0x0009 and len(val) == 1:
+                base["junction_type"] = val[0]
+        return base
+
+    if msg_id == IAP2_MSG_ROUTE_GUIDANCE_LANE:
+        base["kind"] = "lane_guidance_update"
+        lanes: List[Dict[str, Any]] = []
+        for tid, val in tlvs:
+            if tid == 0x0000 and len(val) == 2:
+                base["component_id"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0001 and len(val) == 2:
+                base["index"] = struct.unpack(">H", val)[0]
+            elif tid == 0x0002:
+                lane_info: Dict[str, Any] = {"angles": []}
+                for sub_id, sub_val in parse_iap2_tlvs(val, 0):
+                    if sub_id == 0x0000 and len(sub_val) == 2:
+                        lane_info["position"] = struct.unpack(">H", sub_val)[0]
+                    elif sub_id == 0x0001 and len(sub_val) == 1:
+                        lane_info["status"] = sub_val[0]
+                    elif sub_id == 0x0002 and len(sub_val) == 2:
+                        lane_info["angles"].append(struct.unpack(">h", sub_val)[0])
+                    elif sub_id == 0x0003 and len(sub_val) == 2:
+                        lane_info["highlighted_angle"] = struct.unpack(">h", sub_val)[0]
+                lanes.append(lane_info)
+            elif tid == 0x0003:
+                base["description"] = _decode_iap2_utf8(val)
+        base["lane_count"] = len(lanes)
+        base["lanes"] = lanes
+        return base
+
+    base["kind"] = "other"
+    return base
 
 
 def build_touch_hid_descriptor(max_x: int = 2732, max_y: int = 794) -> bytes:
@@ -639,6 +873,232 @@ class AudioStreamHub:
             }
 
 
+class TelephonyAudioHub:
+    """Duplex CarPlay telephony (type=100 audioType=telephony) UDP/RTP AEAD hub."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.active: bool = False
+        self.stream_conn_id: int = 0
+        self.audio_format: int = 0
+        self.sample_rate: int = 16000
+        self.spf: int = 320
+        self.ct: int = 8
+        self.client_ip: str = ""
+        self.client_data_port: int = 0
+        self.client_control_port: int = 0
+        self.observed_peer: Optional[Tuple[str, int]] = None
+        self.dl_aead: Optional[ChaCha20Poly1305] = None
+        self.ul_aead: Optional[ChaCha20Poly1305] = None
+        self.dl_packets_rx: int = 0
+        self.dl_bytes_rx: int = 0
+        self.dl_decrypt_ok: int = 0
+        self.dl_decrypt_errors: int = 0
+        self.dl_last_pt: int = 0
+        self.dl_last_seq: int = 0
+        self.dl_last_ts: int = 0
+        self.dl_last_payload_len: int = 0
+        self.rtcp_sync_rx: int = 0
+        self.ul_packets_tx: int = 0
+        self.ul_bytes_tx: int = 0
+        self.ul_tx_errors: int = 0
+        self.setup_count: int = 0
+        self.teardown_count: int = 0
+        self.errors: List[str] = []
+
+    def reset_session(self) -> None:
+        with self.lock:
+            self.active = False
+            self.stream_conn_id = 0
+            self.audio_format = 0
+            self.sample_rate = 16000
+            self.spf = 320
+            self.ct = 8
+            self.client_ip = ""
+            self.client_data_port = 0
+            self.client_control_port = 0
+            self.observed_peer = None
+            self.dl_aead = None
+            self.ul_aead = None
+            self.dl_packets_rx = 0
+            self.dl_bytes_rx = 0
+            self.dl_decrypt_ok = 0
+            self.dl_decrypt_errors = 0
+            self.dl_last_pt = 0
+            self.dl_last_seq = 0
+            self.dl_last_ts = 0
+            self.dl_last_payload_len = 0
+            self.rtcp_sync_rx = 0
+            self.ul_packets_tx = 0
+            self.ul_bytes_tx = 0
+            self.ul_tx_errors = 0
+            self.setup_count = 0
+            self.teardown_count = 0
+            self.errors = []
+
+    def arm(
+        self,
+        shared_secret: Optional[bytes],
+        stream_conn_id: int,
+        audio_format: int,
+        sample_rate: int,
+        spf: int,
+        ct: int,
+        client_ip: str,
+        client_data_port: int,
+        client_control_port: int,
+    ) -> bool:
+        dl_aead: Optional[ChaCha20Poly1305] = None
+        ul_aead: Optional[ChaCha20Poly1305] = None
+        if shared_secret and len(shared_secret) >= 32:
+            salt = f"DataStream-Salt{stream_conn_id}".encode("ascii")
+            dl_key = hkdf_sha512(shared_secret, salt, b"DataStream-Output-Encryption-Key", 32)
+            ul_key = hkdf_sha512(shared_secret, salt, b"DataStream-Input-Encryption-Key", 32)
+            dl_aead = ChaCha20Poly1305(dl_key)
+            ul_aead = ChaCha20Poly1305(ul_key)
+        with self.lock:
+            self.active = dl_aead is not None
+            self.stream_conn_id = stream_conn_id
+            self.audio_format = audio_format
+            self.sample_rate = sample_rate if sample_rate > 0 else 16000
+            self.spf = spf if spf > 0 else 320
+            self.ct = ct
+            self.client_ip = client_ip
+            self.client_data_port = client_data_port
+            self.client_control_port = client_control_port
+            self.observed_peer = None
+            self.dl_aead = dl_aead
+            self.ul_aead = ul_aead
+            self.dl_packets_rx = 0
+            self.dl_bytes_rx = 0
+            self.dl_decrypt_ok = 0
+            self.dl_decrypt_errors = 0
+            self.dl_last_pt = 0
+            self.dl_last_seq = 0
+            self.dl_last_ts = 0
+            self.dl_last_payload_len = 0
+            self.rtcp_sync_rx = 0
+            self.ul_packets_tx = 0
+            self.ul_bytes_tx = 0
+            self.ul_tx_errors = 0
+            self.setup_count += 1
+            self.errors = []
+        return dl_aead is not None
+
+    def teardown(self) -> None:
+        with self.lock:
+            if self.active:
+                self.teardown_count += 1
+            self.active = False
+            self.dl_aead = None
+            self.ul_aead = None
+
+    def process_downlink_packet(self, raw: bytes, addr: Tuple[str, int]) -> bool:
+        with self.lock:
+            self.dl_packets_rx += 1
+            self.dl_bytes_rx += len(raw)
+            self.observed_peer = addr
+            aead = self.dl_aead
+            if aead is None or len(raw) < 36:
+                self.dl_decrypt_errors += 1
+                if len(self.errors) < 20:
+                    self.errors.append(
+                        f"DL pkt rejected: armed={aead is not None} len={len(raw)}"
+                    )
+                return False
+            v_p_x_cc, m_pt, seq, ts, _ssrc = struct.unpack(">BBHII", raw[:12])
+            aad = raw[4:12]
+            nonce8 = raw[-8:]
+            nonce12 = b"\x00\x00\x00\x00" + nonce8
+            ct_and_tag = raw[12:-8]
+        try:
+            plain = aead.decrypt(nonce12, ct_and_tag, aad)
+        except Exception as exc:
+            with self.lock:
+                self.dl_decrypt_errors += 1
+                if len(self.errors) < 20:
+                    self.errors.append(f"DL AEAD fail seq={seq}: {exc}")
+            return False
+        with self.lock:
+            self.dl_decrypt_ok += 1
+            self.dl_last_pt = m_pt & 0x7F
+            self.dl_last_seq = seq
+            self.dl_last_ts = ts
+            self.dl_last_payload_len = len(plain)
+        return True
+
+    def process_rtcp_sync(self, raw: bytes, addr: Tuple[str, int]) -> None:
+        with self.lock:
+            self.rtcp_sync_rx += 1
+
+    def build_uplink_packet(
+        self, seq: int, rtp_ts: int, nonce_val: int, payload: bytes, ssrc: int = 0x54454C31
+    ) -> Optional[bytes]:
+        with self.lock:
+            aead = self.ul_aead
+        if aead is None:
+            return None
+        rtp_hdr = struct.pack(">BBHII", 0x80, 96, seq & 0xFFFF, rtp_ts & 0xFFFFFFFF, ssrc & 0xFFFFFFFF)
+        aad = rtp_hdr[4:12]
+        nonce8 = struct.pack("<Q", nonce_val)
+        nonce12 = b"\x00\x00\x00\x00" + nonce8
+        ct_and_tag = aead.encrypt(nonce12, payload, aad)
+        return rtp_hdr + ct_and_tag + nonce8
+
+    def record_uplink_tx(self, wire_len: int) -> None:
+        with self.lock:
+            self.ul_packets_tx += 1
+            self.ul_bytes_tx += wire_len
+
+    def record_uplink_error(self, err: str) -> None:
+        with self.lock:
+            self.ul_tx_errors += 1
+            if len(self.errors) < 20:
+                self.errors.append(err)
+
+    def get_uplink_target(self) -> Optional[Tuple[str, int]]:
+        with self.lock:
+            if self.observed_peer is not None:
+                return self.observed_peer
+            if self.client_ip and self.client_data_port > 0:
+                return (self.client_ip, self.client_data_port)
+            return None
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "active": self.active,
+                "stream_conn_id": self.stream_conn_id,
+                "audio_format": self.audio_format,
+                "sample_rate": self.sample_rate,
+                "spf": self.spf,
+                "ct": self.ct,
+                "client_ip": self.client_ip,
+                "client_data_port": self.client_data_port,
+                "client_control_port": self.client_control_port,
+                "observed_peer": (
+                    f"{self.observed_peer[0]}:{self.observed_peer[1]}"
+                    if self.observed_peer is not None
+                    else None
+                ),
+                "dl_packets_rx": self.dl_packets_rx,
+                "dl_bytes_rx": self.dl_bytes_rx,
+                "dl_decrypt_ok": self.dl_decrypt_ok,
+                "dl_decrypt_errors": self.dl_decrypt_errors,
+                "dl_last_pt": self.dl_last_pt,
+                "dl_last_seq": self.dl_last_seq,
+                "dl_last_ts": self.dl_last_ts,
+                "dl_last_payload_len": self.dl_last_payload_len,
+                "rtcp_sync_rx": self.rtcp_sync_rx,
+                "ul_packets_tx": self.ul_packets_tx,
+                "ul_bytes_tx": self.ul_bytes_tx,
+                "ul_tx_errors": self.ul_tx_errors,
+                "setup_count": self.setup_count,
+                "teardown_count": self.teardown_count,
+                "errors": list(self.errors[-10:]),
+            }
+
+
 class ActiveSessionContext:
     """Mutable state for the current (or latest) CarPlay RTSP/Events/Stream session."""
 
@@ -692,10 +1152,31 @@ class ActiveSessionContext:
         self.iap2_tunnel_connected: bool = False
         self.iap2_tunnel_handshake_ok: bool = False
         self.iap2_tunnel_mode: str = ""
+        self.hud_state: Dict[str, Any] = {
+            "subscribed": False,
+            "component_id": 1,
+            "ident_sent": False,
+            "ident_accepted": False,
+            "start_sent": False,
+            "rx_total": 0,
+            "rx_1d02": 0,
+            "rx_5201": 0,
+            "rx_5202": 0,
+            "rx_5204": 0,
+            "latest_5201": None,
+            "maneuvers": {},
+            "latest_5204": None,
+            "recent_events": [],
+        }
         self.audio_setup_seen: bool = False
         self.audio_stream_conn_id: int = 0
         self.audio_shk: Optional[bytes] = None
         self.audio_data_port: int = 0
+        self.telephony_setup_seen: bool = False
+        self.telephony_stream_conn_id: int = 0
+        self.telephony_data_port: int = 0
+        self.telephony_control_port: int = 0
+        self.telephony_stop_event: Optional[threading.Event] = None
         self.scenario_state: Dict[str, Any] = {
             "running": False,
             "status": "idle",
@@ -753,6 +1234,7 @@ class CarPlayTestPlatform:
             "Waiting for secondary map stream on TCP altPort (6031)...",
         )
         self.audio_hub = AudioStreamHub()
+        self.telephony_hub = TelephonyAudioHub()
         self.logs: deque[Dict[str, Any]] = deque(maxlen=200)
         self.log_lock = threading.Lock()
 
@@ -773,6 +1255,7 @@ class CarPlayTestPlatform:
         self._active_alt_data_sock: Optional[socket.socket] = None
         self._audio_lock = threading.Lock()
         self._active_audio_sock: Optional[socket.socket] = None
+        self._telephony_udp_sock: Optional[socket.socket] = None
 
     def log(self, level: str, stage: str, msg: str) -> None:
         entry = {
@@ -950,11 +1433,18 @@ class CarPlayTestPlatform:
                     "audioInputFormats": 0x30000010,
                     "audioOutputFormats": 0x30000010,
                 },
+                {
+                    "type": 100,
+                    "audioType": "telephony",
+                    "audioInputFormats": 0x30000000,
+                    "audioOutputFormats": 0x30000000,
+                },
                 {"type": 101, "audioInputFormats": 0x1000000, "audioOutputFormats": 0x1000000},
                 {"type": 102, "audioType": "media", "audioOutputFormats": 0x00800000},
             ],
             "audioLatencies": [
                 {"type": 100, "inputLatencyMicros": 0, "outputLatencyMicros": 50000, "audioType": "default"},
+                {"type": 100, "inputLatencyMicros": 96000, "outputLatencyMicros": 72000, "audioType": "telephony"},
                 {"type": 101, "inputLatencyMicros": 0, "outputLatencyMicros": 50000, "audioType": "media"},
                 {"type": 102, "outputLatencyMicros": 191000, "audioType": "media"},
             ],
@@ -1368,6 +1858,91 @@ class CarPlayTestPlatform:
         self.log("INFO", "HID_HARDKEY_TX", f"Sent hardkey action={act} packets={len(frames)}")
         return {**last_res, "action": act, "packets": len(frames)}
 
+    def _record_iap2_hud_message(self, s: ActiveSessionContext, raw_data: bytes) -> None:
+        decoded = decode_iap2_route_guidance_msg(raw_data)
+        if not decoded:
+            return
+        hud = s.hud_state
+        hud["rx_total"] += 1
+        msg_id = decoded["msg_id"]
+        if msg_id == IAP2_MSG_IDENTIFICATION_ACCEPTED:
+            hud["rx_1d02"] += 1
+            hud["ident_accepted"] = True
+            self.log("INFO", "IAP2_HUD_RX", "0x1D02 IdentificationAccepted")
+        elif msg_id == IAP2_MSG_ROUTE_GUIDANCE_UPDATE:
+            hud["rx_5201"] += 1
+            hud["latest_5201"] = decoded
+            self.log(
+                "INFO",
+                "IAP2_HUD_RX",
+                f"0x5201 state={decoded.get('route_state')} road={decoded.get('current_road_name', '')} "
+                f"remM={decoded.get('distance_remaining')} segM={decoded.get('dist_to_maneuver')} "
+                f"manCnt={decoded.get('maneuver_count')} gate4={decoded.get('has_bmw_4field_gate')} "
+                f"0eBefore0d={decoded.get('order_0e_before_0d')}",
+            )
+        elif msg_id == IAP2_MSG_ROUTE_GUIDANCE_MANEUVER:
+            hud["rx_5202"] += 1
+            slot = str(decoded.get("index", 0))
+            hud["maneuvers"][slot] = decoded
+            self.log(
+                "INFO",
+                "IAP2_HUD_RX",
+                f"0x5202 slot={slot} type={decoded.get('maneuver_type')} "
+                f"after={decoded.get('after_road_name', '')} desc={decoded.get('description', '')}",
+            )
+        elif msg_id == IAP2_MSG_ROUTE_GUIDANCE_LANE:
+            hud["rx_5204"] += 1
+            hud["latest_5204"] = decoded
+            self.log(
+                "INFO",
+                "IAP2_HUD_RX",
+                f"0x5204 index={decoded.get('index')} lanes={decoded.get('lane_count')}",
+            )
+        ev = dict(decoded)
+        ev["ts_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        hud["recent_events"] = (hud["recent_events"] + [ev])[-15:]
+
+    def start_hud_route_guidance(
+        self,
+        component_id: int = 1,
+        allow_5204: bool = True,
+    ) -> Dict[str, Any]:
+        with self.session_lock:
+            s = self.session
+        if not s.event_sock:
+            return {"ok": False, "error": "No active eventPort (5001) connection"}
+        cid = max(1, int(component_id))
+        ident_res = None
+        if not s.hud_state.get("ident_sent"):
+            ident_msg = build_bmw_hud_identification_msg(component_id=cid, allow_5204=allow_5204)
+            ident_res = self.send_event_to_active_session("iAPSendMessage", {"data": ident_msg})
+            if not ident_res.get("ok"):
+                return {"ok": False, "error": f"0x1D01 failed: {ident_res.get('error')}"}
+            s.hud_state["ident_sent"] = True
+            time.sleep(0.15)
+        start_msg = build_start_route_guidance_msg(component_id=cid)
+        start_res = self.send_event_to_active_session("iAPSendMessage", {"data": start_msg})
+        if not start_res.get("ok"):
+            return {"ok": False, "error": f"0x5200 failed: {start_res.get('error')}"}
+        s.hud_state["subscribed"] = True
+        s.hud_state["start_sent"] = True
+        s.hud_state["component_id"] = cid
+        self.log("INFO", "IAP2_HUD_SUBSCRIBE", f"Sent 0x1D01+0x5200 comp={cid} allow_5204={allow_5204}")
+        return {"ok": True, "component_id": cid, "ident_ack": ident_res, "start_ack": start_res}
+
+    def stop_hud_route_guidance(self, component_id: int = 1) -> Dict[str, Any]:
+        with self.session_lock:
+            s = self.session
+        if not s.event_sock:
+            return {"ok": False, "error": "No active eventPort (5001) connection"}
+        cid = max(1, int(component_id))
+        stop_msg = build_stop_route_guidance_msg(component_id=cid)
+        res = self.send_event_to_active_session("iAPSendMessage", {"data": stop_msg})
+        if res.get("ok"):
+            s.hud_state["subscribed"] = False
+            self.log("INFO", "IAP2_HUD_STOP", f"Sent 0x5203 comp={cid}")
+        return res
+
     def send_control_teardown(self) -> Dict[str, Any]:
         with self.session_lock:
             s = self.session
@@ -1679,7 +2254,9 @@ class CarPlayTestPlatform:
                 if not s.connected:
                     return
 
-                # Step 3: changeUIContext + borrow(3) (resourceID=1 only -> expect (2,1), res2=(2,2), and stream TEARDOWN)
+                # Step 3: changeUIContext + borrow(3) (resourceID=1 only -> expect (2,1)).
+                # Since v0.8.1 the client pauses frame pumping and keeps the live type=110 TCP socket
+                # open (no stream TEARDOWN) so a following unborrow(4) can resume without SETUP.
                 td_before3 = s.stream_teardown_count
                 self.send_event_to_active_session("changeUIContext", {"url": "bmw://overlay"})
                 time.sleep(0.15)
@@ -1691,50 +2268,50 @@ class CarPlayTestPlatform:
                         ]
                     },
                 )
-                deadline3 = time.monotonic() + 1.5
-                while time.monotonic() < deadline3 and s.connected:
-                    if s.stream_teardown_count > td_before3:
-                        break
-                    time.sleep(0.05)
+                # Drain any frames already in flight before borrow ACK, then verify quiet window.
+                time.sleep(0.2)
+                rx_before3 = self.video_hub.video_frames_rx
+                time.sleep(1.0)
                 r1_b = self._extract_res1((res3.get("ack") or {}).get("ack_body"))
-                r2_b = self._extract_res2((res3.get("ack") or {}).get("ack_body"))
-                res2_ok = (r2_b is None) or (r2_b.get("entity") == 2 and r2_b.get("permanentEntity") == 2)
+                paused3 = self.video_hub.video_frames_rx - rx_before3 <= 1
                 ok3 = (
                     bool(res3.get("ok"))
                     and r1_b is not None
                     and r1_b.get("entity") == 2
                     and r1_b.get("permanentEntity") == 1
-                    and res2_ok
-                    and s.stream_teardown_count > td_before3
+                    and s.stream_teardown_count == td_before3
+                    and s.connected
+                    and paused3
                 )
                 record_step(
-                    "3. borrow(3) 车机暂借主屏并拆流",
+                    "3. borrow(3) 车机暂借主屏并暂停推流(保活 TCP)",
                     ok3,
-                    f"res1={r1_b}, res2={r2_b}, stream_teardown {td_before3}->{s.stream_teardown_count}",
+                    f"res1={r1_b}, stream_teardown {td_before3}->{s.stream_teardown_count}, "
+                    f"paused={paused3} (rx {rx_before3}->{self.video_hub.video_frames_rx})",
                 )
                 if not s.connected:
                     return
 
-                # Step 4: changeUIContext(mobilephone:) + unborrow(4) -> expect (1,1) + rebuild SETUP /1 with higher connId
+                # Step 4: changeUIContext(mobilephone:) + unborrow(4) -> expect (1,1) and same-connection
+                # resume (avcC refresh + IDR) without a new SETUP /1 (since v0.8.1).
                 prev_setup4 = s.stream_setup_count
                 prev_conn4 = s.stream_conn_id
+                prev_cfg4 = self.video_hub.video_config_count
+                prev_rx4 = self.video_hub.video_frames_rx
                 self.send_event_to_active_session("changeUIContext", {"url": "mobilephone:"})
                 time.sleep(0.15)
                 res4 = self.send_event_to_active_session(
                     "changeModes", {"resources": [{"resourceID": 1, "transferType": 4}]}
                 )
                 deadline4 = time.monotonic() + 2.5
-                rebuilt4 = False
+                resumed4 = False
                 while time.monotonic() < deadline4 and s.connected:
                     if (
-                        s.stream_setup_count > prev_setup4
-                        and s.stream_conn_id > prev_conn4
+                        self.video_hub.video_config_count > prev_cfg4
+                        and self.video_hub.video_frames_rx > prev_rx4
                         and self.video_hub.stream_conn_id == s.stream_conn_id
-                        and self.video_hub.video_config_count == 1
-                        and self.video_hub.first_frame_has_idr is True
-                        and self.video_hub.video_frames_rx > 0
                     ):
-                        rebuilt4 = True
+                        resumed4 = True
                         break
                     time.sleep(0.08)
                 r1_u = self._extract_res1((res4.get("ack") or {}).get("ack_body"))
@@ -1743,13 +2320,15 @@ class CarPlayTestPlatform:
                     and r1_u is not None
                     and r1_u.get("entity") == 1
                     and r1_u.get("permanentEntity") == 1
-                    and rebuilt4
+                    and resumed4
+                    and s.stream_setup_count == prev_setup4
+                    and s.stream_conn_id == prev_conn4
                 )
                 record_step(
-                    "4. unborrow(4) 归还主屏并重建流",
+                    "4. unborrow(4) 归还主屏并原地刷新恢复",
                     ok4,
                     f"res1={r1_u}, setup_cnt {prev_setup4}->{s.stream_setup_count}, connId {prev_conn4}->{s.stream_conn_id}, "
-                    f"avcC={self.video_hub.video_config_count}, rx={self.video_hub.video_frames_rx}",
+                    f"avcC {prev_cfg4}->{self.video_hub.video_config_count}, rx {prev_rx4}->{self.video_hub.video_frames_rx}",
                 )
                 if not s.connected:
                     return
@@ -1818,22 +2397,87 @@ class CarPlayTestPlatform:
                     f"avcC={self.video_hub.video_config_count}, first_idr={self.video_hub.first_frame_has_idr}, rx={self.video_hub.video_frames_rx}",
                 )
 
-                # Step 8: verify post-RECORD disableBluetooth without unsupported SETUP /1 (type=130)
+                # Step 8: verify no unsupported SETUP /1 (type=130) after RECORD. disableBluetooth is
+                # intentionally skipped when the default "preserve BT audio/HFP" switch is on, so only
+                # the tunnel probe is asserted.
                 deadline8 = time.monotonic() + 2.0
                 while time.monotonic() < deadline8 and s.connected:
                     if s.disable_bluetooth_seen:
                         break
                     time.sleep(0.08)
-                ok8 = bool(s.disable_bluetooth_seen and not s.iap2_tunnel_setup_seen)
+                ok8 = bool(not s.iap2_tunnel_setup_seen)
                 record_step(
-                    "8. RECORD 后 disableBluetooth 且不发 type=130 干扰 /1",
+                    "8. RECORD 后不发 type=130 干扰 /1（disableBluetooth 视保留蓝牙音频设置）",
                     ok8,
                     f"disable_bt={s.disable_bluetooth_seen}, tunnel_130_sent={s.iap2_tunnel_setup_seen}",
                 )
+
+                # Step 9: BMW instrument-cluster media -> map switch (altScreen stopUI -> showUI)
+                if self.alt_video_hub.active and self.alt_video_hub.video_frames_rx > 0:
+                    prev_alt_cid = self.alt_video_hub.stream_conn_id
+                    prev_main_rx9 = self.video_hub.video_frames_rx
+                    prev_td_cnt9 = s.stream_teardown_count
+                    prev_alt_cfg9 = self.alt_video_hub.video_config_count
+                    self.send_event_to_active_session("requestUI", {"url": "nowplaying:"})
+                    time.sleep(0.25)
+                    self.send_event_to_active_session("stopUI", {"uuid": DISPLAY_UUID_ALT_BMW_IC})
+                    time.sleep(1.2)
+                    paused_alt_rx = self.alt_video_hub.video_frames_rx
+                    paused_alt_active = self.alt_video_hub.active
+                    paused_alt_cid = self.alt_video_hub.stream_conn_id
+                    paused_td_cnt = s.stream_teardown_count
+                    self.send_event_to_active_session(
+                        "showUI",
+                        {
+                            "uuid": DISPLAY_UUID_ALT_BMW_IC,
+                            "url": "maps:/car/instrumentcluster/map?showETA=yes&showCompass=user",
+                        },
+                    )
+                    time.sleep(0.01)
+                    self.send_event_to_active_session("forceKeyFrame", {"uuid": DISPLAY_UUID_ALT_BMW_IC})
+                    time.sleep(0.25)
+                    self.send_event_to_active_session("requestUI", {"url": "maps:"})
+                    resumed = False
+                    for _ in range(30):
+                        if (
+                            self.alt_video_hub.active
+                            and self.alt_video_hub.stream_conn_id == prev_alt_cid
+                            and self.alt_video_hub.video_frames_rx >= paused_alt_rx + 2
+                            and self.alt_video_hub.video_config_count > prev_alt_cfg9
+                        ):
+                            resumed = True
+                            break
+                        time.sleep(0.1)
+                    ok9 = (
+                        paused_alt_active
+                        and paused_alt_cid == prev_alt_cid
+                        and paused_td_cnt == prev_td_cnt9
+                        and resumed
+                        and self.alt_video_hub.all_black is False
+                        and not self.alt_video_hub.decode_errors
+                        and self.video_hub.active
+                        and self.video_hub.video_frames_rx >= prev_main_rx9
+                    )
+                    record_step(
+                        "9. 仪表盘多媒体切回地图(stopUI保活暂停->showUI+forceKeyFrame同流恢复)无黑屏且主屏不断流",
+                        ok9,
+                        f"alt_connId {prev_alt_cid}->{self.alt_video_hub.stream_conn_id}, "
+                        f"td {prev_td_cnt9}->{s.stream_teardown_count}, "
+                        f"alt_cfg {prev_alt_cfg9}->{self.alt_video_hub.video_config_count}, "
+                        f"alt_rx {paused_alt_rx}->{self.alt_video_hub.video_frames_rx}, "
+                        f"alt_dec={self.alt_video_hub.decoded_frames}, alt_black={self.alt_video_hub.all_black}, "
+                        f"main_active={self.video_hub.active}, main_rx {prev_main_rx9}->{self.video_hub.video_frames_rx}",
+                    )
+                else:
+                    record_step(
+                        "9. 仪表盘多媒体切回地图(stopUI->showUI)无黑屏且主屏不断流",
+                        True,
+                        "skipped (altScreen type=111 not active in current mode/settings)",
+                    )
             except Exception as exc:
                 record_step("scenario_exception", False, f"{type(exc).__name__}: {exc}")
             finally:
-                all_ok = len(s.scenario_state["steps"]) == 8 and all(st["ok"] for st in s.scenario_state["steps"])
+                all_ok = len(s.scenario_state["steps"]) == 9 and all(st["ok"] for st in s.scenario_state["steps"])
                 s.scenario_state["running"] = False
                 s.scenario_state["status"] = "pass" if all_ok else "fail"
                 s.scenario_state["ended_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1892,6 +2536,7 @@ class CarPlayTestPlatform:
         conn.settimeout(30.0)
         self.video_hub.reset_stream_stats()
         self.audio_hub.reset_session(None, 0)
+        self.telephony_hub.reset_session()
         self.log("INFO", "RTSP_CONNECT", f"Session #{s.session_num} connected from {peer}")
         return s
 
@@ -2046,6 +2691,12 @@ class CarPlayTestPlatform:
                     is_iap2_tunnel_setup = any(
                         isinstance(it, dict) and it.get("type") == 130 for it in streams_list
                     )
+                    is_telephony_setup = any(
+                        isinstance(it, dict)
+                        and it.get("type") == 100
+                        and it.get("audioType") == "telephony"
+                        for it in streams_list
+                    )
                     is_mic_input_setup = any(
                         isinstance(it, dict)
                         and it.get("input") is True
@@ -2060,6 +2711,8 @@ class CarPlayTestPlatform:
                     )
                     if is_iap2_tunnel_setup:
                         resp_bytes = self._handle_iap2_tunnel_setup(s, proto, cseq, pl)
+                    elif is_telephony_setup:
+                        resp_bytes = self._handle_telephony_setup(s, proto, cseq, pl)
                     elif is_mic_input_setup:
                         resp_bytes = self._handle_mic_input_setup(s, proto, cseq, pl)
                     elif is_audio_setup:
@@ -2159,6 +2812,10 @@ class CarPlayTestPlatform:
                                 s.hid_input_mode_seen = int(p_obj["hidInputMode"])
                             except (TypeError, ValueError):
                                 pass
+                    elif cmd_type == "iAPSendMessage":
+                        p_obj = pl.get("params")
+                        if isinstance(p_obj, dict) and isinstance(p_obj.get("data"), (bytes, bytearray)):
+                            self._record_iap2_hud_message(s, bytes(p_obj["data"]))
                     if cmd_type == "modesChanged" and s.take_1_sent_mono is not None:
                         p_obj = pl.get("params")
                         if isinstance(p_obj, dict):
@@ -2173,8 +2830,54 @@ class CarPlayTestPlatform:
                         proto, "200 OK", cseq, "application/x-apple-binary-plist", plistlib.dumps({}, fmt=plistlib.FMT_BINARY)
                     )
                 elif method == "POST" and path == "/feedback":
+                    fb_streams: List[Dict[str, Any]] = []
+                    fb_stats: Dict[str, Any] = {}
+                    main_conn = getattr(s, "video_stream_conn_id", None)
+                    if main_conn:
+                        main_fps = float(round(getattr(s, "video_fps", 0.0) or 0.0, 2))
+                        fb_streams.append(
+                            {
+                                "type": 110,
+                                "streamConnectionID": int(main_conn),
+                                "rfps": main_fps,
+                                "ltnc": 12.0,
+                            }
+                        )
+                        fb_stats[str(int(main_conn))] = {
+                            "stty": 110,
+                            "type": 110,
+                            "rfps": main_fps,
+                            "ltnc": 12.0,
+                        }
+                    alt_conn = getattr(s, "alt_stream_conn_id", None)
+                    if alt_conn and self._active_alt_data_sock is not None:
+                        alt_fps = float(round(getattr(s, "alt_video_fps", 0.0) or 0.0, 2))
+                        fb_streams.append(
+                            {
+                                "type": 111,
+                                "streamConnectionID": int(alt_conn),
+                                "uuid": DISPLAY_UUID_ALT_BMW_IC,
+                                "rfps": alt_fps,
+                                "ltnc": 15.0,
+                            }
+                        )
+                        fb_stats[str(int(alt_conn))] = {
+                            "stty": 111,
+                            "type": 111,
+                            "uuid": DISPLAY_UUID_ALT_BMW_IC,
+                            "rfps": alt_fps,
+                            "ltnc": 15.0,
+                        }
+                    fb_payload: Dict[str, Any] = {}
+                    if fb_streams:
+                        fb_payload["streams"] = fb_streams
+                        fb_payload["statsDictionary"] = fb_stats
                     resp_bytes = self._build_rtsp_response(
-                        proto, "200 OK", cseq, "application/x-apple-binary-plist", plistlib.dumps({}, fmt=plistlib.FMT_BINARY)
+                        proto,
+                        "200 OK",
+                        cseq,
+                        "application/x-apple-binary-plist",
+                        plistlib.dumps(fb_payload, fmt=plistlib.FMT_BINARY),
                     )
                 elif method == "TEARDOWN":
                     td_pl = None
@@ -2190,15 +2893,43 @@ class CarPlayTestPlatform:
                         rec_entry["stream_teardown"] = td_streams
                         s.stream_teardown_count += 1
                         s.rtsp_history.append(rec_entry)
-                        is_mic_teardown = any(
-                            isinstance(it, dict) and it.get("type") in (100, 107)
-                            for it in td_streams
-                        )
+                        td_types = {
+                            it.get("type") for it in td_streams if isinstance(it, dict)
+                        }
+                        is_mic_teardown = bool(td_types & {100, 107})
+                        is_audio_teardown = 102 in td_types
                         if is_mic_teardown:
                             mic_ev = getattr(s, "mic_stop_event", None)
                             if mic_ev is not None:
                                 mic_ev.set()
-                        else:
+                            tel_ev = getattr(s, "telephony_stop_event", None)
+                            if tel_ev is not None:
+                                tel_ev.set()
+                            if 100 in td_types:
+                                self.telephony_hub.teardown()
+                        # Only close the data socket that the TEARDOWN actually targets: type=111 is
+                        # the altScreen cluster stream, type=102 is MainHighAudio, type=100/107 are
+                        # telephony/mic UDP, and type=110 (or unlabelled) is main screen video.
+                        with s.control_write_lock:
+                            try:
+                                reader.write_all(resp_bytes)
+                            except OSError:
+                                pass
+                        self.log("INFO", "RTSP_STREAM_TEARDOWN", f"Session #{s.session_num} stream TEARDOWN #{s.stream_teardown_count} ({td_streams}) -> keep session open")
+                        if is_audio_teardown:
+                            with self._audio_lock:
+                                if self._active_audio_sock is not None:
+                                    try:
+                                        self._active_audio_sock.close()
+                                    except OSError:
+                                        pass
+                                    self._active_audio_sock = None
+                        is_main_video_teardown = (
+                            110 in td_types
+                            or not td_types
+                            or bool(td_types - {100, 102, 107, 111, 130})
+                        )
+                        if is_main_video_teardown:
                             with self._data_lock:
                                 if self._active_data_sock is not None:
                                     try:
@@ -2206,12 +2937,14 @@ class CarPlayTestPlatform:
                                     except OSError:
                                         pass
                                     self._active_data_sock = None
-                        with s.control_write_lock:
-                            try:
-                                reader.write_all(resp_bytes)
-                            except OSError:
-                                pass
-                        self.log("INFO", "RTSP_STREAM_TEARDOWN", f"Session #{s.session_num} stream TEARDOWN #{s.stream_teardown_count} ({td_streams}) -> keep session open")
+                        if 111 in td_types:
+                            with self._alt_data_lock:
+                                if self._active_alt_data_sock is not None:
+                                    try:
+                                        self._active_alt_data_sock.close()
+                                    except OSError:
+                                        pass
+                                    self._active_alt_data_sock = None
                         continue
                     s.teardown_received = True
                     s.rtsp_history.append(rec_entry)
@@ -2508,7 +3241,9 @@ class CarPlayTestPlatform:
                             if avcc_info["spsParsed"]:
                                 sps0 = avcc_info["spsParsed"][0]
                                 hub.sps_dims = [sps0["width"], sps0["height"]]
-                            if hub.video_config_count > 1:
+                            # Since v0.8.13 the app intentionally refreshes the altScreen VideoConfig on
+                            # every cluster forceKeyFrame, so repeats on the alt hub are not warnings.
+                            if hub.video_config_count > 1 and hub is not self.alt_video_hub:
                                 hub.stream_warnings.append(
                                     f"Duplicate mid-stream VideoConfig (avcC #{hub.video_config_count})"
                                 )
@@ -2712,6 +3447,165 @@ class CarPlayTestPlatform:
             "application/x-apple-binary-plist",
             plistlib.dumps(rsp_dict, fmt=plistlib.FMT_BINARY),
         )
+
+    def _handle_telephony_setup(
+        self, s: ActiveSessionContext, proto: str, cseq: Any, pl: Dict[str, Any]
+    ) -> bytes:
+        conn_id = 501
+        audio_fmt = 0x10000000
+        spf = 320
+        sr = 16000
+        ct = 8
+        client_data_port = 0
+        client_control_port = 0
+        for item in pl.get("streams") or []:
+            if isinstance(item, dict) and item.get("type") == 100 and item.get("audioType") == "telephony":
+                for key, target in (
+                    ("streamConnectionID", "conn_id"),
+                    ("audioFormat", "audio_fmt"),
+                    ("spf", "spf"),
+                    ("sr", "sr"),
+                    ("ct", "ct"),
+                    ("dataPort", "client_data_port"),
+                    ("controlPort", "client_control_port"),
+                ):
+                    try:
+                        if key in item and item[key] is not None:
+                            val = int(item[key])
+                            if target == "conn_id":
+                                conn_id = val
+                            elif target == "audio_fmt":
+                                audio_fmt = val
+                            elif target == "spf":
+                                spf = val
+                            elif target == "sr":
+                                sr = val
+                            elif target == "ct":
+                                ct = val
+                            elif target == "client_data_port":
+                                client_data_port = val
+                            elif target == "client_control_port":
+                                client_control_port = val
+                    except (TypeError, ValueError):
+                        pass
+                break
+
+        prev_ev = getattr(s, "telephony_stop_event", None)
+        if prev_ev is not None:
+            prev_ev.set()
+
+        tel_port = int(self.ports_bound.get("telephony") or getattr(self.args, "telephony_port", 6050))
+        tel_ctrl_port = int(
+            self.ports_bound.get("telephony_control") or getattr(self.args, "telephony_control_port", 6051)
+        )
+        client_ip = (s.peer_addr.split(":")[0] if ":" in s.peer_addr else s.peer_addr).strip() or "127.0.0.1"
+        armed = self.telephony_hub.arm(
+            shared_secret=s.hap_shared_secret,
+            stream_conn_id=conn_id,
+            audio_format=audio_fmt,
+            sample_rate=sr,
+            spf=spf,
+            ct=ct,
+            client_ip=client_ip,
+            client_data_port=client_data_port,
+            client_control_port=client_control_port,
+        )
+        s.telephony_setup_seen = True
+        s.telephony_stream_conn_id = conn_id
+        s.telephony_data_port = tel_port
+        s.telephony_control_port = tel_ctrl_port
+
+        stop_ev = threading.Event()
+        s.telephony_stop_event = stop_ev
+
+        if armed:
+            def _telephony_ul_worker() -> None:
+                is_pcm = (ct == 1) or bool((audio_fmt & 0x10) or (audio_fmt & 0x40))
+                samples_per_pkt = spf if spf > 0 else (sr // 50)
+                frame_bytes = (b"\x00" * (samples_per_pkt * 2)) if is_pcm else b"\xb8\xff\xfe"
+                seq = 1
+                nonce_val = 1
+                rtp_ts = 0
+                while not stop_ev.is_set() and not self.stop_event.is_set():
+                    sock = self._telephony_udp_sock
+                    target = self.telephony_hub.get_uplink_target()
+                    if sock is not None and target is not None:
+                        wire = self.telephony_hub.build_uplink_packet(seq, rtp_ts, nonce_val, frame_bytes)
+                        if wire is not None:
+                            try:
+                                sock.sendto(wire, target)
+                                self.telephony_hub.record_uplink_tx(len(wire))
+                            except OSError as exc:
+                                self.telephony_hub.record_uplink_error(f"UL sendto {target}: {exc}")
+                            seq = (seq + 1) & 0xFFFF
+                            nonce_val += 1
+                            rtp_ts = (rtp_ts + samples_per_pkt) & 0xFFFFFFFF
+                    stop_ev.wait(0.02)
+
+            threading.Thread(
+                target=_telephony_ul_worker,
+                daemon=True,
+                name=f"telephony-ul-{conn_id}",
+            ).start()
+
+        rsp_dict = {
+            "streams": [
+                {
+                    "type": 100,
+                    "audioType": "telephony",
+                    "streamConnectionID": conn_id,
+                    "dataPort": tel_port,
+                    "controlPort": tel_ctrl_port,
+                    "status": 0,
+                }
+            ]
+        }
+        self.log(
+            "INFO",
+            "RTSP_TELEPHONY_SETUP",
+            f"Stream SETUP type=100 (telephony fmt=0x{audio_fmt:x} sr={sr} spf={spf} ct={ct}) "
+            f"-> dataPort={tel_port} controlPort={tel_ctrl_port} connId={conn_id} "
+            f"client={client_ip}:{client_data_port} armed={armed}",
+        )
+        return self._build_rtsp_response(
+            proto,
+            "200 OK",
+            cseq,
+            "application/x-apple-binary-plist",
+            plistlib.dumps(rsp_dict, fmt=plistlib.FMT_BINARY),
+        )
+
+    def _telephony_udp_loop(self, sock: socket.socket) -> None:
+        sock.settimeout(1.0)
+        while not self.stop_event.is_set():
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except ConnectionResetError:
+                # Windows surfaces an earlier sendto() ICMP port-unreachable as WSAECONNRESET on
+                # the next recvfrom(). The uplink worker shares this socket, so a closed phone
+                # port used to kill this receive loop permanently. Keep listening.
+                continue
+            except OSError:
+                break
+            if data:
+                try:
+                    self.telephony_hub.process_downlink_packet(data, addr)
+                except Exception as exc:
+                    self.log("WARN", "TELEPHONY_DL_DECODE_ERR", f"{type(exc).__name__}: {exc}")
+
+    def _telephony_ctrl_udp_loop(self, sock: socket.socket) -> None:
+        sock.settimeout(1.0)
+        while not self.stop_event.is_set():
+            try:
+                data, addr = sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if data:
+                self.telephony_hub.process_rtcp_sync(data, addr)
 
     def _handle_mic_input_setup(
         self, s: ActiveSessionContext, proto: str, cseq: Any, pl: Dict[str, Any]
@@ -3083,6 +3977,8 @@ class CarPlayTestPlatform:
                 pkt, addr = sock.recvfrom(512)
             except socket.timeout:
                 continue
+            except ConnectionResetError:
+                continue
             except OSError:
                 break
             self.timing_packets_rx += 1
@@ -3112,6 +4008,8 @@ class CarPlayTestPlatform:
             try:
                 pkt, addr = sock.recvfrom(512)
             except socket.timeout:
+                continue
+            except ConnectionResetError:
                 continue
             except OSError:
                 break
@@ -3185,8 +4083,12 @@ class CarPlayTestPlatform:
                 "iap2_tunnel_connected": s.iap2_tunnel_connected,
                 "iap2_tunnel_handshake_ok": s.iap2_tunnel_handshake_ok,
                 "iap2_tunnel_mode": s.iap2_tunnel_mode,
+                "hud": dict(s.hud_state),
                 "audio_setup_seen": s.audio_setup_seen,
                 "audio_data_port": s.audio_data_port,
+                "telephony_setup_seen": s.telephony_setup_seen,
+                "telephony_data_port": s.telephony_data_port,
+                "telephony_control_port": s.telephony_control_port,
                 "hid_touch_tx": s.hid_touch_tx,
                 "hid_hardkey_tx": s.hid_hardkey_tx,
                 "hid_input_mode_seen": s.hid_input_mode_seen,
@@ -3199,6 +4101,7 @@ class CarPlayTestPlatform:
             "video": video_snap,
             "alt_video": self.alt_video_hub.snapshot_telemetry(),
             "audio": self.audio_hub.snapshot(),
+            "telephony": self.telephony_hub.snapshot(),
             "scorecard": scorecard,
             "scenario": dict(s.scenario_state),
             "logs": recent_logs,
@@ -3278,6 +4181,9 @@ class CarPlayTestPlatform:
         data_srv = bind_tcp(self.args.data_port)
         alt_data_srv = bind_tcp(int(getattr(self.args, "alt_data_port", 6031)))
         audio_srv = bind_tcp(int(getattr(self.args, "audio_port", 6040)))
+        telephony_udp = bind_udp(int(getattr(self.args, "telephony_port", 6050)))
+        telephony_ctrl_udp = bind_udp(int(getattr(self.args, "telephony_control_port", 6051)))
+        self._telephony_udp_sock = telephony_udp
         timing_udp = bind_udp(self.args.timing_port)
         ka_udp = bind_udp(self.args.keepalive_port)
 
@@ -3287,6 +4193,8 @@ class CarPlayTestPlatform:
             "data": data_srv.getsockname()[1],
             "alt_data": alt_data_srv.getsockname()[1],
             "audio": audio_srv.getsockname()[1],
+            "telephony": telephony_udp.getsockname()[1],
+            "telephony_control": telephony_ctrl_udp.getsockname()[1],
             "timing": timing_udp.getsockname()[1],
             "keepalive": ka_udp.getsockname()[1],
             "web": self.args.web_port,
@@ -3298,6 +4206,8 @@ class CarPlayTestPlatform:
             (self._data_server_loop, data_srv),
             (self._alt_data_server_loop, alt_data_srv),
             (self._audio_server_loop, audio_srv),
+            (self._telephony_udp_loop, telephony_udp),
+            (self._telephony_ctrl_udp_loop, telephony_ctrl_udp),
             (self._timing_udp_loop, timing_udp),
             (self._keepalive_udp_loop, ka_udp),
         ):
@@ -3310,6 +4220,7 @@ class CarPlayTestPlatform:
             "PLATFORM_READY",
             f"Web=http://127.0.0.1:{self.ports_bound['web']} | LAN={detect_lan_ipv4s()} | "
             f"RTSP={self.ports_bound['rtsp']} Event={self.ports_bound['event']} Data={self.ports_bound['data']} AltData={self.ports_bound['alt_data']} Audio={self.ports_bound['audio']} "
+            f"TelephonyUDP={self.ports_bound['telephony']}/{self.ports_bound['telephony_control']} "
             f"TimingUDP={self.ports_bound['timing']} KeepAliveUDP={self.ports_bound['keepalive']}",
         )
         try:
@@ -3319,7 +4230,8 @@ class CarPlayTestPlatform:
         finally:
             self.stop_event.set()
             web_srv.server_close()
-            for sock in (rtsp_srv, event_srv, data_srv, alt_data_srv, audio_srv, timing_udp, ka_udp):
+            self._telephony_udp_sock = None
+            for sock in (rtsp_srv, event_srv, data_srv, alt_data_srv, audio_srv, telephony_udp, telephony_ctrl_udp, timing_udp, ka_udp):
                 try:
                     sock.close()
                 except OSError:
@@ -3511,6 +4423,15 @@ class CarPlayTestPlatform:
                     self._send_json(200, platform.send_hid_hardkey(str(body.get("action", ""))))
                 elif path == "/api/run_bmw_scenario":
                     self._send_json(200, platform.run_bmw_scenario())
+                elif path == "/api/hud/subscribe":
+                    self._send_json(200, platform.start_hud_route_guidance(
+                        component_id=int(body.get("component_id", 1)),
+                        allow_5204=bool(body.get("allow_5204", True)),
+                    ))
+                elif path == "/api/hud/stop":
+                    self._send_json(200, platform.stop_hud_route_guidance(
+                        component_id=int(body.get("component_id", 1)),
+                    ))
                 elif path == "/api/clear_pairing":
                     platform.clear_pairing()
                     self._send_json(200, {"ok": True})
@@ -3604,6 +4525,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <button id="audioPlayBtn" class="primary" onclick="toggleAudioPlay()">🔊 开启电脑低延迟播音 (PCM 48kHz)</button>
         <span id="audioTelemetry" style="font-size:12px;color:var(--muted);">音频流空闲 (MainHighAudio type=102)</span>
         <audio id="liveAudio" preload="none" style="height:28px;display:none;"></audio>
+        <div id="telephonyTelemetry" style="width:100%;font-size:12px;color:var(--muted);margin-top:2px;">通话音频空闲 (Telephony type=100 UDP)</div>
       </div>
       <div class="btn-row" style="margin-top:10px;">
         <button class="primary" onclick="runSelfTest()">一键本地自检推流 (BenchSenderRunner)</button>
@@ -3632,9 +4554,12 @@ DASHBOARD_HTML = r"""<!doctype html>
         <button onclick="sendEv('changeModes',{resources:[{resourceID:1,transferType:4}]})">unborrow(4) 还屏</button>
         <button onclick="sendEv('changeModes',{resources:[{resourceID:1,transferType:1,transferPriority:500}]})">take(1) 车机收屏</button>
         <button onclick="sendEv('changeUIContext',{uuid:'13997179-6b5c-4b0c-b182-4de0b4b3ff43'})">changeUIContext</button>
+        <button onclick="hudSubscribe()">订阅 HUD (0x1D01+0x5200)</button>
+        <button onclick="hudStop()">停止 HUD (0x5203)</button>
         <button class="danger" onclick="sendEv('TEARDOWN')">下发 RTSP TEARDOWN</button>
       </div>
       <div id="evStatus" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+      <div id="hudStatus" style="font-size:12px;color:var(--muted);margin-top:6px;">HUD (iAP2 RouteGuidance): 未订阅</div>
       <pre id="scenarioPre" style="margin-top:8px;max-height:150px;"></pre>
     </div>
 
@@ -3704,6 +4629,19 @@ async function runBmwScenario() {
   el.textContent = '正在执行 BMW MGU-48 8步全场景回放...';
   const res = await postJson('/api/run_bmw_scenario', {});
   el.textContent = res.ok ? '已启动 8 步全场景回放...' : ('无法执行: ' + res.error);
+  refresh();
+}
+async function hudSubscribe() {
+  const el = document.getElementById('evStatus');
+  el.textContent = '正在发送 iAP2 0x1D01 + 0x5200 HUD 订阅...';
+  const res = await postJson('/api/hud/subscribe', {component_id: 1, allow_5204: true});
+  el.textContent = res.ok ? 'HUD 订阅已下发 (0x1D01+0x5200)' : ('HUD 订阅失败: ' + res.error);
+  refresh();
+}
+async function hudStop() {
+  const el = document.getElementById('evStatus');
+  const res = await postJson('/api/hud/stop', {component_id: 1});
+  el.textContent = res.ok ? 'HUD 已停止 (0x5203)' : ('HUD 停止失败: ' + res.error);
   refresh();
 }
 let currentCarDims = [2732, 794];
@@ -3985,7 +4923,7 @@ async function refresh() {
     const s = await (await fetch('/api/state')).json();
     const p = s.ports || {};
     document.getElementById('netInfo').textContent =
-      `LAN IP: ${(s.lan_ips||[]).join(', ') || '127.0.0.1'} | RTSP:${p.rtsp} Event:${p.event} Video:${p.data} Audio:${p.audio||'-'} TimingUDP:${p.timing} KeepAliveUDP:${p.keepalive} | Paired:${(s.paired_controllers||[]).length}`;
+      `LAN IP: ${(s.lan_ips||[]).join(', ') || '127.0.0.1'} | RTSP:${p.rtsp} Event:${p.event} Video:${p.data} Audio:${p.audio||'-'} TelUDP:${p.telephony||'-'}/${p.telephony_control||'-'} TimingUDP:${p.timing} KeepAliveUDP:${p.keepalive} | Paired:${(s.paired_controllers||[]).length}`;
 
     if (document.activeElement.id !== 'cfgMode') document.getElementById('cfgMode').value = s.config.mode;
     document.getElementById('cfgOmit').checked = !!s.config.omit_echo_conn_id;
@@ -4012,6 +4950,13 @@ async function refresh() {
         ? `MainHighAudio(102) 已解密 ${a.decrypt_ok} 帧 | 错 ${a.decrypt_errors || 0} | ${a.live_kbps || 0} kbps | 电平 ${a.audio_level_pct || 0}% (PT=${a.last_pt} seq=${a.last_seq})`
         : (sess.audio_setup_seen ? 'MainHighAudio SETUP 200 OK，等待手机 AAC-LC 音频帧...' : '音频流空闲 (MainHighAudio type=102)');
     }
+    const telEl = document.getElementById('telephonyTelemetry');
+    if (telEl) {
+      const tel = s.telephony || {};
+      telEl.textContent = tel.setup_count > 0
+        ? `Telephony(100) ${tel.active ? '通话中' : '已挂断'} | conn=${tel.stream_conn_id} | 下行解密=${tel.dl_decrypt_ok}/${tel.dl_packets_rx} 错=${tel.dl_decrypt_errors} RTCP=${tel.rtcp_sync_rx} | 上行TX=${tel.ul_packets_tx}`
+        : '通话音频空闲 (Telephony type=100 UDP)';
+    }
     const bq = document.getElementById('bFrameQuality');
     if (v.decoded_frames === 0) badge(bq, 'NO PIXELS', '');
     else if (v.all_black) badge(bq, 'ALL BLACK!', 'err');
@@ -4036,6 +4981,15 @@ async function refresh() {
       altMetaEl.textContent = av.decoded_frames > 0
         ? `type=111 已解码 ${av.decoded_frames} 帧 (${av.width}x${av.height} · ${av.live_fps} fps · ${av.live_kbps} kbps · conn=${av.stream_conn_id})`
         : '等待副屏推流 (开启设置中 altScreen 开关并在车机切至仪表盘地图)...';
+    }
+    const hudEl = document.getElementById('hudStatus');
+    if (hudEl) {
+      const hd = sess.hud || {};
+      const u5201 = hd.latest_5201 || {};
+      const m0 = (hd.maneuvers || {})['0'] || {};
+      hudEl.textContent = hd.rx_5201 > 0
+        ? `HUD (iAP2): 已订阅=${hd.subscribed} | 1D02:${hd.rx_1d02} 5201:${hd.rx_5201} 5202:${hd.rx_5202} 5204:${hd.rx_5204} | state=${u5201.route_state} road=${u5201.current_road_name||'-'} -> ${m0.after_road_name||'-'} (${u5201.dist_to_maneuver_string||'-'} / rem=${u5201.distance_string||'-'})`
+        : `HUD (iAP2 RouteGuidance): subscribed=${!!hd.subscribed} | 1D02:${hd.rx_1d02||0} 5201:${hd.rx_5201||0} 5202:${hd.rx_5202||0} 5204:${hd.rx_5204||0}`;
     }
     const sc = s.scorecard || {summary:{}, items:[]};
     const sm = sc.summary || {};
@@ -4100,6 +5054,8 @@ def main() -> int:
     parser.add_argument("--data-port", type=int, default=6030)
     parser.add_argument("--alt-data-port", type=int, default=6031)
     parser.add_argument("--audio-port", type=int, default=6040)
+    parser.add_argument("--telephony-port", type=int, default=6050)
+    parser.add_argument("--telephony-control-port", type=int, default=6051)
     parser.add_argument("--timing-port", type=int, default=6020)
     parser.add_argument("--keepalive-port", type=int, default=5020)
     parser.add_argument("--web-port", type=int, default=8765)

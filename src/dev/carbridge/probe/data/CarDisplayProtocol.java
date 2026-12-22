@@ -32,7 +32,17 @@ public final class CarDisplayProtocol {
     public static final int PROTOCOL_VERSION_ONE_CLICK_GRANT = 15;
     public static final int PROTOCOL_VERSION_HEADLESS_BRIGHTNESS_GUARD = 16;
     public static final int PROTOCOL_VERSION_FAST_HEADLESS_FOCUS = 17;
-    public static final int PROTOCOL_VERSION = 17;
+    public static final int PROTOCOL_VERSION_GNSS_LOCATION_PERM = 18;
+    public static final int PROTOCOL_VERSION_SHELL_TIMEOUT_AND_AUDIO_LOCK = 19;
+    public static final int PROTOCOL_VERSION_DISPLAY_CONTROL_POWER_OFF = 20;
+    public static final int PROTOCOL_VERSION_VOICE_ASSIST_AND_COMPAT_FIX = 21;
+    public static final int PROTOCOL_VERSION_FREEFORM_LANDSCAPE_DIAG = 22;
+    public static final int PROTOCOL_VERSION_FULLSCREEN_SWITCH_AND_NAV_FIX = 23;
+    public static final int PROTOCOL_VERSION_SHELL_DEVNULL_FIX = 24;
+    public static final int PROTOCOL_VERSION_VOIP_CALL_BRIDGE = 25;
+    public static final int PROTOCOL_VERSION_DAEMON_BUILD_STAMP = 26;
+    public static final int PROTOCOL_VERSION = 26;
+    public static final int DAEMON_BUILD_REVISION = 825;
 
     public static final int WAKE_MODE_FAILED = 0;
     public static final int WAKE_MODE_INDEPENDENT_GROUP = 1;
@@ -68,6 +78,12 @@ public final class CarDisplayProtocol {
     public static final int TX_STOP_PSTN_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 27;
     public static final int TX_GRANT_ALL_APP_PERMS = IBinder.FIRST_CALL_TRANSACTION + 28;
     public static final int TX_GET_LOCAL_BT_MAC = IBinder.FIRST_CALL_TRANSACTION + 29;
+    public static final int TX_INSPECT_DISPLAY_TOP_ACTIVITY = IBinder.FIRST_CALL_TRANSACTION + 30;
+    public static final int TX_CONFIGURE_VOIP_CALL_BRIDGE = IBinder.FIRST_CALL_TRANSACTION + 31;
+    public static final int TX_SET_WECHAT_CALL_HINT = IBinder.FIRST_CALL_TRANSACTION + 32;
+    public static final int TX_QUERY_VOIP_CALL_AUDIO_READY = IBinder.FIRST_CALL_TRANSACTION + 33;
+    public static final int TX_ATTACH_VOIP_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 34;
+    public static final int TX_STOP_VOIP_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 35;
 
     private CarDisplayProtocol() {}
 }

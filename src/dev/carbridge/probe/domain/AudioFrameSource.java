@@ -51,6 +51,11 @@ public interface AudioFrameSource {
 
     void release();
 
+    /** Releases capture/codec resources for an in-session telephony handoff without sending disconnect media pause. */
+    default void releaseForTelephonyHandoff() {
+        release();
+    }
+
     /** Factory creating per-session audio capture sources after CarPlay video/audio negotiation. */
     interface Factory {
         AudioFrameSource create(ProbeSession.Log log);

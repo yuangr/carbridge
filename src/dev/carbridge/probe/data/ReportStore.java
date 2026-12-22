@@ -146,7 +146,26 @@ public final class ReportStore {
     public void finish(String result){
         synchronized(this){
             if(report==null)return;
-            try{report.put("result",result).put("duration_ms",Math.max(0,android.os.SystemClock.elapsedRealtime()-started));}
+            try{
+                long durationMs=Math.max(0,android.os.SystemClock.elapsedRealtime()-started);
+                dev.carbridge.probe.domain.SessionHealthSummary summary=
+                    new dev.carbridge.probe.domain.SessionHealthSummary();
+                for(JSONObject ev:eventBuffer.snapshot()){
+                    if(ev!=null){
+                        summary.record(ev.optString("stage"),ev.optString("detail"));
+                    }
+                }
+                String summaryText=summary.formatSummary(durationMs);
+                JSONObject summaryEv=new JSONObject()
+                    .put("elapsed_ms",durationMs)
+                    .put("stage","SESSION_HEALTH_SUMMARY")
+                    .put("detail",summaryText);
+                eventBuffer.add(summaryEv);
+                appendVisibleEvent(summaryEv);
+                report.put("health_summary",summaryText)
+                    .put("result",result)
+                    .put("duration_ms",durationMs);
+            }
             catch(Exception e){throw new IllegalStateException(e);}
         }
         flushNow();

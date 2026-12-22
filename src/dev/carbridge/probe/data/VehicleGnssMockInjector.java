@@ -38,8 +38,11 @@ public final class VehicleGnssMockInjector {
 
     private boolean providerRegistered = false;
     private boolean grantAttempted = false;
+    private boolean locationGrantAttempted = false;
     private boolean permissionDeniedLogged = false;
+    private boolean refDeniedLogged = false;
     private boolean driftRejectLogged = false;
+    private boolean datumWaitingLogged = false;
     private long lastInjectedFixReceivedAtMs = 0L;
     private long injectedCount = 0L;
     private long lastStatusLogMs = 0L;
@@ -84,7 +87,7 @@ public final class VehicleGnssMockInjector {
         }
 
         if (datumCalibrator.getMode() == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING) {
-            refreshNativeReference(lm, nowMs);
+            refreshNativeReference(lm, nowMs, log);
         }
         long refAgeMs = hasNativeRef ? Math.max(0L, nowMs - nativeRefTimeMs) : Long.MAX_VALUE;
         Iap2VehicleLocationHelper.DatumCalibrationDecision cal = datumCalibrator.evaluate(
@@ -97,7 +100,13 @@ public final class VehicleGnssMockInjector {
                 cal.rawDeltaM, cal.convertedDeltaM));
         }
         if (cal.rejected) {
-            if (!driftRejectLogged && log != null) {
+            if (cal.mode == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING && !hasNativeRef) {
+                if (!datumWaitingLogged && log != null) {
+                    datumWaitingLogged = true;
+                    log.event("VEHICLE_GNSS_DATUM_WAITING",
+                        "reason=no_native_ref action=keep_phone_gnss");
+                }
+            } else if (!driftRejectLogged && log != null) {
                 driftRejectLogged = true;
                 log.event("VEHICLE_GNSS_OFFSET_REJECTED", String.format(Locale.ROOT,
                     "ref=%s refAcc=%.0fm rawDeltaM=%.0f convDeltaM=%.0f action=keep_phone_gnss",
@@ -171,7 +180,7 @@ public final class VehicleGnssMockInjector {
         }
     }
 
-    private void refreshNativeReference(LocationManager lm, long nowMs) {
+    private void refreshNativeReference(LocationManager lm, long nowMs, ProbeSession.Log log) {
         // Before GPS_PROVIDER is overridden, prefer real GPS_PROVIDER first, then FUSED/NETWORK.
         // Once GPS_PROVIDER is mocked, only consult unmocked NETWORK_PROVIDER so we never compare
         // against our own injected mock fix.
@@ -208,7 +217,16 @@ public final class VehicleGnssMockInjector {
                 if (LocationManager.GPS_PROVIDER.equals(provider) && acc <= 40f && ageMs <= 60_000L) {
                     break;
                 }
-            } catch (SecurityException | IllegalArgumentException ignored) {
+            } catch (SecurityException sec) {
+                if (!refDeniedLogged && log != null) {
+                    refDeniedLogged = true;
+                    log.event("VEHICLE_GNSS_REF_DENIED", "provider=" + provider + " err=SecurityException");
+                }
+                if (!locationGrantAttempted) {
+                    locationGrantAttempted = true;
+                    CarDisplayController.grantMockLocation();
+                }
+            } catch (IllegalArgumentException ignored) {
             } catch (Throwable ignored) {}
         }
     }
@@ -278,8 +296,11 @@ public final class VehicleGnssMockInjector {
         }
         providerRegistered = false;
         grantAttempted = false;
+        locationGrantAttempted = false;
         permissionDeniedLogged = false;
+        refDeniedLogged = false;
         driftRejectLogged = false;
+        datumWaitingLogged = false;
         lastInjectedFixReceivedAtMs = 0L;
         injectedCount = 0L;
         lastStatusLogMs = 0L;

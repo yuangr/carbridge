@@ -2,6 +2,22 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.8.0 · 2026-12-22（社区版 Core 架构解耦、低功耗 VFR、倒车保活恢复、仪表盘副屏保活防黑屏与通话/音频流畅度优化）
+- **核心稳定性与低功耗**：
+  - 引入三档 VFR 自适应降帧（60/30/20fps）、弱链过期非 IDR 帧丢弃与会话健康摘要（`SESSION_HEALTH_SUMMARY`）。
+  - 倒车/借屏（`borrow(3)`）保持主屏 TCP `type=110` 存活，归还（`unborrow(4)`）由视频泵线程顺序刷新 `avcC + IDR` 瞬时恢复。
+  - 新增高版本 Android 虚拟屏横屏覆写、`AppCatalog` 去硬编码、`tun*` VPN 网卡排除、守护进程 `DAEMON_BUILD_REVISION` 自动升级与无障碍静默自恢复。
+  - 蓝牙 ACL 自动连接、分层自动续播（过滤 `com.android.server.telecom` 等非音乐系统包）与断开自动暂停媒体。
+- **仪表盘副屏与导航/媒体体验**：
+  - 仪表盘副屏 `type=111` 收到 `stopUI` 时改为保活暂停，切回地图收到 `showUI + forceKeyFrame` 同流刷新 `avcC + IDR`，显著减少切回黑屏。
+  - 恢复 `uiContextURLs` / `maps:` 归属同步、预热副屏编码器、补充完整 `turnByTurn` `modesChanged` 与 `/feedback` 统计解析；支持非高德地图在卡片模式回退实时地图镜像与动态巡航标签。
+  - 主屏应用浮层精确点击命中与按压反馈；媒体卡支持专辑封面模糊氛围底图与 5 行渐变可展开歌词。
+- **音频与基础通话优化（保留原车蓝牙 HFP 优先）**：
+  - 主音频 `type=102` 目标延迟与缓冲调优（380ms + 队列丢帧断点重同步），并新增 `commOverlay` 通话防回声暂停与挂断后自动恢复媒体播放。
+  - 基础运营商通话 `type=100` 增加蓝牙 HFP SCO 仲裁、下行 60ms 抖动余量声明、`URGENT_AUDIO` 线程优先级、`RtpEncryptor` / `RtpDecryptor` `Cipher` 复用与 `peerControlPort=0` 单调时间戳平滑。
+  - 社区版与扩展能力通过 `CarBridgeEdition` 编译期接口解耦，默认保持纯开源核心实现。
+- **模拟台与测试**：同步更新 `tools/carplay_test_platform.py`（含 Windows UDP `ConnectionResetError` 防御）与全量 `ProbeTests` 回归断言。
+
 ## 0.7.4 · 2026-12-17（优化电源键熄屏闪烁、修复锁屏点亮后亮灭循环、精确旋钮焦点与音乐全屏显示）
 - **根因定位**：
   1. **电源键熄屏时车机停顿约 0.5 秒且手机快闪一下**：`wakeUpVirtualDisplay()` 原先阻塞执行 3 次 `settings/cmd` 子进程并等待 `80ms` 才调用 `wakeUpDevice()`，导致车机主屏中断与手机端亮屏窗口超过 `120–150ms`。

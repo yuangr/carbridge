@@ -907,6 +907,10 @@ public final class Iap2VehicleLocationHelper {
                 return new DatumCalibrationDecision(
                     lockedMode, wgsFromGcj[0], wgsFromGcj[1], rawDeltaM, convDeltaM, false, justLocked);
             }
+            if (lockedMode == GnssDatumMode.AUTO_PENDING && inChina) {
+                return new DatumCalibrationDecision(
+                    lockedMode, carLat, carLon, rawDeltaM, convDeltaM, true, false);
+            }
             return new DatumCalibrationDecision(
                 lockedMode, carLat, carLon, rawDeltaM, convDeltaM, false, justLocked);
         }

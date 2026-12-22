@@ -3,10 +3,15 @@
 
 package dev.carbridge.probe.ui;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.widget.Button;
@@ -17,6 +22,8 @@ import android.widget.Toast;
 import dev.carbridge.probe.data.AppPreferences;
 import dev.carbridge.probe.data.BuiltinAdbEngine;
 import dev.carbridge.probe.data.CarDisplayController;
+import dev.carbridge.probe.data.CarMediaSessionTracker;
+import dev.carbridge.probe.data.CarPlayAccessibilityService;
 import dev.carbridge.probe.data.WifiEndpointManager;
 
 /**
@@ -202,13 +209,13 @@ public final class ProjectionModeHelper {
         }
         if (!CarDisplayController.supportsOneClickGrant()) {
             if (CarDisplayController.supportsDaemonSelfUpgrade()) {
-                Toast.makeText(host, "正在升级虚拟屏引擎至 v15 以支持一键授权...", Toast.LENGTH_SHORT).show();
+                Toast.makeText(host, "正在升级虚拟屏引擎以支持一键授权...", Toast.LENGTH_SHORT).show();
                 CarDisplayController.selfUpgradeDaemonAsync(host, true, ok -> {
                     if (host.isFinishing() || host.isDestroyed()) return;
                     if (ok && CarDisplayController.supportsOneClickGrant()) {
                         runOneClickSilentGrant(host, theme, onDone);
                     } else {
-                        Toast.makeText(host, "引擎尚未升至 v15，请重新打开无线调试向导", Toast.LENGTH_LONG).show();
+                        Toast.makeText(host, "引擎升级未完成，请重新打开无线调试向导", Toast.LENGTH_LONG).show();
                         ShizukuWizardDialog.show(host, theme);
                     }
                 });
@@ -222,25 +229,71 @@ public final class ProjectionModeHelper {
         CarDisplayController.grantAllAppPermissionsAndDetectMacAsync(host, res -> {
             if (host.isFinishing() || host.isDestroyed()) return;
             if (onDone != null) onDone.run();
+            if (!res.supported) {
+                BottomSheetDialogHelper.showMessage(
+                    host,
+                    theme,
+                    "自动授权未能完成",
+                    "与虚拟屏引擎通信失败或引擎版本过旧（需 v24 及以上），请先在「独立虚拟屏引擎」中升级引擎后再试。",
+                    "去检查引擎",
+                    () -> ShizukuWizardDialog.show(host, theme),
+                    "关闭",
+                    null);
+                return;
+            }
+            boolean secureOk = res.writeSecureOk || BuiltinAdbEngine.hasWriteSecureSettings(host);
+            boolean runtimeOk = res.runtimePermsOk || hasBaseRuntimePerms(host);
+            boolean batteryOk = res.batteryOk || isBatteryUnrestricted(host);
+            boolean notifListenerOk = res.notificationListenerOk
+                || CarMediaSessionTracker.isNotificationAccessEnabled(host);
+            boolean accOk = res.accessibilityOk || CarPlayAccessibilityService.isServiceEnabled();
+            int okCount = (secureOk ? 1 : 0) + (runtimeOk ? 1 : 0) + (batteryOk ? 1 : 0)
+                + (notifListenerOk ? 1 : 0) + (accOk ? 1 : 0);
+
             String savedMac = AppPreferences.loadControllerBtMac(host);
             String macLine = !savedMac.isEmpty()
                 ? ("✓ 手机蓝牙识别码已自动识别 (" + savedMac + ")")
                 : "• 手机蓝牙识别码：系统未公开，可按需手动填写";
             String msg = macLine + "\n"
-                + (res.writeSecureOk ? "✓ " : "• ") + "开机自动恢复服务权限\n"
-                + (res.runtimePermsOk ? "✓ " : "• ") + "蓝牙、通知与语音基础权限\n"
-                + (res.batteryOk ? "✓ " : "• ") + "允许后台持续运行（锁屏不断连）\n"
-                + (res.notificationListenerOk ? "✓ " : "• ") + "同步音乐封面与切歌控制\n"
-                + (res.accessibilityOk ? "✓ " : "• ") + "车机旋钮与触控反控辅助";
+                + (secureOk ? "✓ " : "✗ ") + "开机自动恢复服务权限 (WRITE_SECURE)\n"
+                + (runtimeOk ? "✓ " : "✗ ") + "蓝牙、通知与语音基础权限\n"
+                + (batteryOk ? "✓ " : "✗ ") + "允许后台持续运行（锁屏不断连）\n"
+                + (notifListenerOk ? "✓ " : "✗ ") + "同步音乐封面与切歌控制\n"
+                + (accOk ? "✓ " : "✗ ") + "车机旋钮与触控反控辅助";
+            if (!secureOk) {
+                msg += "\n\n提示：若「开机自动恢复权限」仍未开启，请先确认虚拟屏引擎已升级至 v24，或检查手机「开发者选项」中的「USB 调试（安全设置）」/「禁止权限监控」。";
+            }
             BottomSheetDialogHelper.showMessage(
                 host,
                 theme,
-                res.grantedCount() >= 4 ? "权限已全部自动开启" : "已完成部分权限开启",
+                okCount == 5 ? "全部权限已就绪" : ("已完成部分权限开启（" + okCount + "/5）"),
                 msg,
                 "完成",
                 null,
                 null,
                 null);
         });
+    }
+
+    private static boolean hasBaseRuntimePerms(Context ctx) {
+        if (ctx == null) return false;
+        boolean btConnect = ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean btScan = ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean notif = Build.VERSION.SDK_INT < 33
+            || ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+        return btConnect && btScan && notif;
+    }
+
+    private static boolean isBatteryUnrestricted(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 }

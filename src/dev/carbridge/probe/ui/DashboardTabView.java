@@ -85,6 +85,8 @@ public final class DashboardTabView extends ScrollView {
     private final Button primaryBtn;
     private final Button finishEarlyBtn;
     private final Button screenOffBtn;
+    private final LinearLayout phoneRemoteRow;
+    private final TextView clusterModeBtn;
 
     // Progressive-disclosure readiness area
     private final LinearLayout setupPendingCard;
@@ -243,6 +245,40 @@ public final class DashboardTabView extends ScrollView {
         LinearLayout.LayoutParams soLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 46));
         soLp.topMargin = UiTheme.dp(host, 10);
         heroCard.addView(screenOffBtn, soLp);
+
+        phoneRemoteRow = new LinearLayout(host);
+        phoneRemoteRow.setOrientation(LinearLayout.HORIZONTAL);
+        phoneRemoteRow.setVisibility(View.GONE);
+        addRemoteQuickBtn(phoneRemoteRow, "桌面", false, () -> CarDisplayController.toggleHomeOverlay(null));
+        addRemoteQuickBtn(phoneRemoteRow, "返回", false, CarDisplayController::dispatchVirtualBackKey);
+        addRemoteQuickBtn(phoneRemoteRow, "高德", false, () -> {
+            CarDisplayController.setHomeOverlayVisible(false);
+            boolean ok = CarDisplayController.launchPackageOnDisplay(dev.carbridge.probe.domain.AppCatalog.PKG_AMAP_PHONE, null)
+                || CarDisplayController.launchPackageOnDisplay(dev.carbridge.probe.domain.AppCatalog.PKG_AMAP_AUTO, null);
+            host.runOnUiThread(() -> Toast.makeText(
+                host, ok ? "已切到高德地图" : "未检测到高德地图", Toast.LENGTH_SHORT).show());
+        });
+        addRemoteQuickBtn(phoneRemoteRow, "播/停", true, () -> CarMediaSessionTracker.playPause(host));
+        LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 40));
+        prLp.topMargin = UiTheme.dp(host, 8);
+        heroCard.addView(phoneRemoteRow, prLp);
+
+        clusterModeBtn = theme.label(host, "仪表盘：实时地图 · 点此切精简卡片", 13, theme.onSecondaryContainer, 600);
+        clusterModeBtn.setGravity(Gravity.CENTER);
+        clusterModeBtn.setSingleLine(true);
+        clusterModeBtn.setBackground(theme.rippleBg(host, theme.card, Color.TRANSPARENT, 0, 12));
+        clusterModeBtn.setVisibility(View.GONE);
+        clusterModeBtn.setOnClickListener(v -> {
+            boolean nextCardOnly = !AppPreferences.loadClusterNavCardOnly(host);
+            AppPreferences.saveClusterNavCardOnly(host, nextCardOnly);
+            refresh();
+            Toast.makeText(host,
+                nextCardOnly ? "仪表盘已切为精简导航卡片" : "仪表盘已切为实时地图镜像",
+                Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams cmLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 38));
+        cmLp.topMargin = UiTheme.dp(host, 8);
+        heroCard.addView(clusterModeBtn, cmLp);
 
         LinearLayout.LayoutParams hcLp = new LinearLayout.LayoutParams(-1, -2);
         hcLp.bottomMargin = UiTheme.dp(host, 14);
@@ -491,13 +527,19 @@ public final class DashboardTabView extends ScrollView {
         boolean batteryFree = isBatteryOptimizationIgnored();
         boolean accOn = CarPlayAccessibilityService.isServiceEnabled();
         boolean mediaOn = CarMediaSessionTracker.isNotificationAccessEnabled(host);
+        boolean hasSecure = BuiltinAdbEngine.hasWriteSecureSettings(host);
         String savedBtMac = AppPreferences.loadControllerBtMac(host).trim();
         boolean btMacAuto = AppPreferences.isControllerBtMacAutoDetected(host);
         boolean btMacReady = !savedBtMac.isEmpty();
 
         OnboardingEvaluator.ModeEnvReport envReport = OnboardingEvaluator.evaluateModeEnvironment(
             vdEnabled, daemonReady, btMacReady, basePermReady, batteryFree, mediaOn, accOn, hasCar);
-        boolean allEnvReady = envReport.readyCount == envReport.totalCount;
+        boolean allRemainingReady = hasSecure && btMacReady && batteryFree && mediaOn && accOn;
+        OnboardingEvaluator.LinearSetupStep linearStep = OnboardingEvaluator.evaluateLinearSetupStep(
+            vdEnabled, basePermReady, accOn, daemonReady, daemonOutdated, allRemainingReady, hasCar);
+        boolean allEnvReady = vdEnabled
+            ? (linearStep.stepNumber == 0)
+            : (envReport.readyCount == envReport.totalCount);
 
         boolean active = engine.isSessionActive();
         boolean vdActive = CarDisplayController.isVirtualDisplayActive();
@@ -539,7 +581,9 @@ public final class DashboardTabView extends ScrollView {
                 heroStatusText.setText("待准备");
                 heroStatusText.setTextColor(theme.warn);
                 heroTitle.setText("还差几步就能上车使用");
-                heroDetail.setText(plainNextStepHint(vdEnabled, daemonReady, hasCar, basePermReady, envReport));
+                heroDetail.setText(vdEnabled
+                    ? linearStep.subtitle
+                    : plainNextStepHint(vdEnabled, daemonReady, hasCar, basePermReady, envReport));
             }
         }
 
@@ -572,6 +616,16 @@ public final class DashboardTabView extends ScrollView {
         screenOffBtn.setCompoundDrawablesWithIntrinsicBounds(
             CarBridgeIcons.create(host, phoneOff ? CarBridgeIcons.Kind.SUN : CarBridgeIcons.Kind.MOON,
                 18, theme.primary), null, null, null);
+        phoneRemoteRow.setVisibility(canTogglePhoneScreen && !phoneOff ? View.VISIBLE : View.GONE);
+        boolean showClusterQuickToggle = canTogglePhoneScreen && !phoneOff
+            && AppPreferences.loadClusterMapAltScreen(host);
+        clusterModeBtn.setVisibility(showClusterQuickToggle ? View.VISIBLE : View.GONE);
+        if (showClusterQuickToggle) {
+            boolean cardOnly = AppPreferences.loadClusterNavCardOnly(host);
+            clusterModeBtn.setText(cardOnly
+                ? "仪表盘：精简导航卡片 · 点此切实时地图"
+                : "仪表盘：实时地图镜像 · 点此切精简卡片");
+        }
 
         // --- Progressive-Disclosure Readiness Area ---
         if (allEnvReady) {
@@ -583,10 +637,11 @@ public final class DashboardTabView extends ScrollView {
         } else {
             setupPendingCard.setVisibility(View.VISIBLE);
             setupReadyStrip.setVisibility(View.GONE);
-            int remain = Math.max(1, envReport.totalCount - envReport.readyCount);
+            int dispReady = vdEnabled ? (envReport.readyCount + (hasSecure ? 1 : 0)) : envReport.readyCount;
+            int dispTotal = vdEnabled ? (envReport.totalCount + 1) : envReport.totalCount;
+            int remain = Math.max(1, dispTotal - dispReady);
             setupProgressBadge.setText("还差 " + remain + " 项 · 去完成 ›");
-            final float ratio = envReport.totalCount > 0
-                ? ((float) envReport.readyCount / envReport.totalCount) : 0f;
+            final float ratio = dispTotal > 0 ? ((float) dispReady / dispTotal) : 0f;
             setupProgressFill.post(() -> {
                 View parent = (View) setupProgressFill.getParent();
                 if (parent != null && parent.getWidth() > 0) {
@@ -596,8 +651,12 @@ public final class DashboardTabView extends ScrollView {
                     setupProgressFill.setLayoutParams(lp);
                 }
             });
-            setupNextTitle.setText(plainNextStepTitle(vdEnabled, daemonReady, daemonOutdated, hasCar, basePermReady));
-            setupNextSub.setText(plainNextStepHint(vdEnabled, daemonReady, hasCar, basePermReady, envReport));
+            setupNextTitle.setText(vdEnabled
+                ? linearStep.title
+                : plainNextStepTitle(vdEnabled, daemonReady, daemonOutdated, hasCar, basePermReady));
+            setupNextSub.setText(vdEnabled
+                ? linearStep.subtitle
+                : plainNextStepHint(vdEnabled, daemonReady, hasCar, basePermReady, envReport));
         }
 
         // --- Update 2-Column Quick Tiles ---
@@ -612,7 +671,7 @@ public final class DashboardTabView extends ScrollView {
         } else if (currentPage == PAGE_ENV) {
             rebuildEnvSubPage(vdEnabled, daemonOn, daemonReady, daemonOutdated,
                 btMacReady, btMacAuto, savedBtMac, basePermReady, btPerm, notifOn,
-                batteryFree, mediaOn, accOn);
+                batteryFree, mediaOn, accOn, hasSecure);
         }
     }
 
@@ -754,7 +813,7 @@ public final class DashboardTabView extends ScrollView {
             boolean vdEnabled, boolean daemonOn, boolean daemonReady, boolean daemonOutdated,
             boolean btMacReady, boolean btMacAuto, String savedBtMac,
             boolean basePermReady, boolean btPerm, boolean notifOn,
-            boolean batteryFree, boolean mediaOn, boolean accOn) {
+            boolean batteryFree, boolean mediaOn, boolean accOn, boolean hasSecure) {
         envPageBody.removeAllViews();
         envPageModeChip.setText(vdEnabled ? "独立车机屏" : "直接投屏");
 
@@ -775,18 +834,69 @@ public final class DashboardTabView extends ScrollView {
         envPageBody.addView(modeJumpCard, mjLp);
 
         if (vdEnabled) {
-            envPageBody.addView(theme.sectionTitle(host, "第 1 步 · 开启独立车机屏"));
+            // Step 1: Bluetooth & Notifications (low-friction in-app dialogs, needed for pairing notification)
+            envPageBody.addView(theme.sectionTitle(host, "第 1 步 · 基础权限（蓝牙与通知，5 秒）"));
+            LinearLayout baseCard = theme.m3ListCard(host);
+            baseCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BELL, "蓝牙与通知权限",
+                "用来弹出无线配对通知、发现车机并在状态栏保持连接",
+                basePermReady, "已开启", "去开启",
+                () -> requestBasePermissions(btPerm, notifOn)));
+            if (!basePermReady) {
+                Button baseStepBtn = theme.primaryButton(host, "允许蓝牙与通知权限");
+                baseStepBtn.setOnClickListener(v -> requestBasePermissions(btPerm, notifOn));
+                LinearLayout.LayoutParams bsLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 46));
+                int sp1 = UiTheme.dp(host, 12);
+                bsLp.setMargins(sp1, UiTheme.dp(host, 4), sp1, sp1);
+                baseCard.addView(baseStepBtn, bsLp);
+            }
+            envPageBody.addView(baseCard);
+
+            // Step 2: Accessibility (recommended BEFORE wireless debugging so 6-digit code auto-reads)
+            envPageBody.addView(theme.sectionTitle(host, "第 2 步 · 无障碍服务（推荐，自动读配对码）"));
+            LinearLayout accCard = theme.card(host, 14);
+            accCard.addView(buildPrepRow(
+                CarBridgeIcons.Kind.BOLT, "CarBridge 触控与自动读码服务",
+                accOn
+                    ? "已开启：无线调试时自动识别配对码，并支持车机旋钮与触控"
+                    : "推荐先开启：下一步配对可自动读 6 位码（也可跳过，激活后自动补开）",
+                accOn, "已开启", "去开启",
+                this::openAccessibilitySettings));
+            if (!accOn) {
+                Button accBtn = daemonReady
+                    ? theme.tonalButton(host, "前往开启无障碍（CarBridge 触控服务）")
+                    : theme.primaryButton(host, "前往开启无障碍（CarBridge 触控服务）");
+                accBtn.setOnClickListener(v -> openAccessibilitySettings());
+                LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 46));
+                abLp.topMargin = UiTheme.dp(host, 8);
+                accCard.addView(accBtn, abLp);
+
+                Button restrictedBtn = theme.tonalButton(host, "开关是灰色的？去应用详情允许受限设置");
+                restrictedBtn.setOnClickListener(v -> {
+                    Toast.makeText(host,
+                        "请点右上角 ⋮ →「允许受限设置」，验证后返回即可开启无障碍",
+                        Toast.LENGTH_LONG).show();
+                    openAppDetailsSettings();
+                });
+                LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 42));
+                rbLp.topMargin = UiTheme.dp(host, 8);
+                accCard.addView(restrictedBtn, rbLp);
+            }
+            envPageBody.addView(accCard);
+
+            // Step 3: Wireless Debugging pairing (only once)
+            envPageBody.addView(theme.sectionTitle(host, "第 3 步 · 开启独立车机屏（连一次 Wi-Fi 配对）"));
             LinearLayout step1Card = theme.card(host, 14);
 
             String engineSub;
             if (daemonReady) {
                 engineSub = "已成功开启，连接车机时可独立显示并允许手机锁屏";
             } else if (daemonOutdated) {
-                engineSub = "检测到后台服务有新版，点下方按钮即可自动更新";
+                engineSub = "检测到后台服务有新版（v" + CarDisplayProtocol.PROTOCOL_VERSION + "），点下方按钮升级以修复授权问题";
             } else {
                 boolean wifiOn = WifiEndpointManager.inspectWifi(host).isConnected;
                 engineSub = wifiOn
-                    ? "已连上 Wi-Fi，按向导输入一次 6 位配对码就能开启"
+                    ? "已连上 Wi-Fi，按向导完成一次 6 位码配对即可开启"
                     : "请先连上任意 Wi-Fi（家里或热点都可以），再开始开启";
             }
             step1Card.addView(theme.createM3ListRow(
@@ -796,7 +906,7 @@ public final class DashboardTabView extends ScrollView {
                 daemonReady ? theme.success : theme.warn,
                 "独立车机屏服务",
                 engineSub,
-                daemonReady ? "已就绪" : (daemonOutdated ? "待更新" : "未开启"),
+                daemonReady ? "已就绪" : (daemonOutdated ? "待升级" : "未开启"),
                 true,
                 () -> fixDisplayEngine(true, daemonOn)).root);
 
@@ -812,7 +922,7 @@ public final class DashboardTabView extends ScrollView {
                 step1Card.addView(usbTip, utLp);
 
                 Button step1Btn = theme.primaryButton(host,
-                    daemonOutdated ? "一键更新独立车机屏服务" : "开始配对开启（约 1 分钟）");
+                    daemonOutdated ? "一键升级独立车机屏服务" : "开始配对开启（约 20 秒）");
                 step1Btn.setOnClickListener(v -> fixDisplayEngine(true, daemonOn));
                 LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(host, 48));
                 bLp.topMargin = UiTheme.dp(host, 10);
@@ -833,10 +943,11 @@ public final class DashboardTabView extends ScrollView {
             }
             envPageBody.addView(step1Card);
 
-            envPageBody.addView(theme.sectionTitle(host, "第 2 步 · 常用权限（一键完成）"));
-            boolean allItemsOk = btMacReady && basePermReady && batteryFree && mediaOn && accOn;
+            // Step 4: Auto-granted remaining permissions (auto-runs on pairing/activation)
+            envPageBody.addView(theme.sectionTitle(host, "第 4 步 · 其余权限自动补齐（激活后自动完成）"));
+            boolean allItemsOk = hasSecure && btMacReady && basePermReady && batteryFree && mediaOn && accOn;
             Button oneClickBtn = theme.primaryButton(host,
-                allItemsOk ? "✓ 所有权限已就绪（点此复查）" : "一键自动开启全部权限");
+                allItemsOk ? "✓ 全部权限已就绪（点此复查）" : "一键自动开启/补全全部权限");
             oneClickBtn.setAlpha(daemonReady ? 1f : 0.55f);
             oneClickBtn.setOnClickListener(v ->
                 ProjectionModeHelper.runOneClickSilentGrant(host, theme, this::refresh));
@@ -846,28 +957,28 @@ public final class DashboardTabView extends ScrollView {
 
             LinearLayout listCard = theme.m3ListCard(host);
             listCard.addView(buildPrepRow(
-                CarBridgeIcons.Kind.BELL, "蓝牙与通知权限",
-                "用来发现车机并在状态栏显示连接状态",
-                basePermReady, "已开启", "去开启",
-                () -> requestBasePermissions(btPerm, notifOn)));
+                CarBridgeIcons.Kind.WRENCH, "开机自动恢复服务 (WRITE_SECURE)",
+                "授权后重启手机可自动恢复无线调试与虚拟屏服务",
+                hasSecure, "已持有", daemonReady ? "点上方一键开启" : "激活后自动授予",
+                () -> {
+                    if (daemonReady) {
+                        ProjectionModeHelper.runOneClickSilentGrant(host, theme, this::refresh);
+                    } else {
+                        fixDisplayEngine(true, daemonOn);
+                    }
+                }));
             listCard.addView(theme.divider(host));
             listCard.addView(buildPrepRow(
                 CarBridgeIcons.Kind.SHIELD, "允许后台运行",
                 "锁屏后不断连，防止系统自动关闭 CarBridge",
-                batteryFree, "已开启", daemonReady ? "去开启" : "待第1步",
+                batteryFree, "已开启", daemonReady ? "去开启" : "待第3步",
                 this::openBatteryOptimizationSettings));
             listCard.addView(theme.divider(host));
             listCard.addView(buildPrepRow(
                 CarBridgeIcons.Kind.MUSIC_NOTE, "同步音乐封面与切歌",
-                "在车机右侧卡片显示正在播放的歌曲和控制按钮",
-                mediaOn, "已开启", daemonReady ? "去开启" : "待第1步",
+                "在车机右侧卡片显示正在播放的歌曲、歌词和控制按钮",
+                mediaOn, "已开启", daemonReady ? "去开启" : "待第3步",
                 this::openMediaAccessSettings));
-            listCard.addView(theme.divider(host));
-            listCard.addView(buildPrepRow(
-                CarBridgeIcons.Kind.BOLT, "旋钮与车机反控辅助",
-                "支持车机旋钮选中应用按钮及触控操作",
-                accOn, "已开启", daemonReady ? "去开启" : "待第1步",
-                this::openAccessibilitySettings));
             listCard.addView(theme.divider(host));
             String macSub = btMacReady
                 ? ((btMacAuto ? "已自动识别：" : "已填写：") + savedBtMac)
@@ -875,7 +986,7 @@ public final class DashboardTabView extends ScrollView {
             listCard.addView(buildPrepRow(
                 CarBridgeIcons.Kind.BLUETOOTH, "手机蓝牙识别码",
                 macSub,
-                btMacReady, "已就绪", daemonReady ? "去读取" : "待第1步",
+                btMacReady, "已就绪", daemonReady ? "去读取" : "待第3步",
                 this::showBtMacSheet));
             envPageBody.addView(listCard);
         } else {
@@ -1246,6 +1357,28 @@ public final class DashboardTabView extends ScrollView {
         } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    private void addRemoteQuickBtn(LinearLayout row, String label, boolean isLast, Runnable action) {
+        TextView btn = theme.label(host, label, 13, theme.onSecondaryContainer, 600);
+        btn.setGravity(Gravity.CENTER);
+        btn.setSingleLine(true);
+        btn.setBackground(theme.rippleBg(host, theme.card, Color.TRANSPARENT, 0, 12));
+        btn.setOnClickListener(v -> {
+            if (action == null) return;
+            Thread t = new Thread(() -> {
+                try {
+                    action.run();
+                } catch (Throwable ignored) {}
+            }, "CarBridge-RemoteQuick");
+            t.setDaemon(true);
+            t.start();
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
+        if (!isLast) {
+            lp.rightMargin = UiTheme.dp(host, 8);
+        }
+        row.addView(btn, lp);
     }
 
     private boolean isBatteryOptimizationIgnored() {

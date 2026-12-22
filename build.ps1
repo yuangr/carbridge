@@ -42,8 +42,8 @@ if($taskVersionCode -notmatch '^[1-9][0-9]*$'){throw 'Unexpected versionCode'}
 $taskVersionCodeInt=[int]$taskVersionCode
 $taskGenerated=Join-Path $taskBuild 'Version.java'
 "package dev.carbridge.probe; public final class Version { public static final String NAME = `"$taskVersion`"; private Version(){} }" | Set-Content -Encoding ascii $taskGenerated
-$taskDomain=@(Get-ChildItem -LiteralPath "$taskProject\src\dev\carbridge\probe\domain" -Filter '*.java' | ForEach-Object FullName)
-$taskTestSources=@($taskDomain)+@(Get-ChildItem -LiteralPath "$taskProject\tests" -Filter '*.java' | ForEach-Object FullName)
+$taskDomain=@(Get-ChildItem -LiteralPath "$taskProject\src\dev\carbridge\probe\domain" -Recurse -Filter '*.java' | ForEach-Object FullName)
+$taskTestSources=@($taskDomain)+@(Get-ChildItem -LiteralPath "$taskProject\tests" -Recurse -Filter '*.java' | ForEach-Object FullName)
 Run-Native $taskJavac (@('-encoding','UTF-8','--release','11','-d',"$taskBuild\tests")+$taskTestSources)
 Run-Native $taskJava @('-cp',"$taskBuild\tests",'ProbeTests')
 if($TestOnly){Write-Output 'Domain tests complete; existing APK and signing outputs untouched.';return}

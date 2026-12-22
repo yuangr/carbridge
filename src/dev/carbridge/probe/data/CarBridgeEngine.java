@@ -118,6 +118,8 @@ public final class CarBridgeEngine {
     private volatile BluetoothDevice sdpDevice;
     private volatile String selectedDeviceAddress;
     private volatile long lastManualDisconnectElapsedMs = 0L;
+    private volatile long lastAutoConnectTriggerElapsedMs = 0L;
+    private volatile boolean autoResumeDispatchedForSession = false;
     private volatile long streamingStartedElapsedMs = 0L;
 
     private volatile OnboardingEvaluator.ConnectionPhase phase = OnboardingEvaluator.ConnectionPhase.IDLE;
@@ -220,6 +222,9 @@ public final class CarBridgeEngine {
                 if (!classicAllowed) {
                     return;
                 }
+                if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
+                    onClassicBluetoothAclConnected(source, transport, deviceType);
+                }
             }
         }
     };
@@ -228,6 +233,7 @@ public final class CarBridgeEngine {
         this.appContext = ctx.getApplicationContext();
         CarDisplayController.init(this.appContext);
         AppPreferences.syncRuntimeOptions(this.appContext);
+        CarPlayAccessibilityService.tryEnsureEnabledViaSecureSettings(this.appContext);
         this.reports = new ReportStore(this.appContext);
         BluetoothManager mgr = this.appContext.getSystemService(BluetoothManager.class);
         this.adapter = mgr == null ? null : mgr.getAdapter();
@@ -497,10 +503,7 @@ public final class CarBridgeEngine {
         try {
             name = hasBluetoothPermissions() ? device.getName() : null;
         } catch (SecurityException ignored) {}
-        if (name == null && VerifiedChannel.matches(device.getAddress())) {
-            name = "BMW (" + VerifiedChannel.PEER_SUFFIX + ")";
-        }
-        return (name == null || name.isEmpty() ? "未命名车机" : name) + " · " + formatDeviceSuffix(device);
+        return (name == null || name.isEmpty() ? "车载设备" : name) + " · " + formatDeviceSuffix(device);
     }
 
     public static String formatDeviceSuffix(BluetoothDevice device) {
@@ -558,6 +561,7 @@ public final class CarBridgeEngine {
     public void startPrimaryConnect(Activity host) {
         if (busy) return;
         lastManualDisconnectElapsedMs = 0L;
+        autoResumeDispatchedForSession = false;
         AppPreferences.syncRuntimeOptions(appContext);
         if (AppPreferences.isDeveloperModeEnabled(appContext)
                 && !AppPreferences.loadDebugRtspHost(appContext).isEmpty()) {
@@ -571,6 +575,58 @@ public final class CarBridgeEngine {
         } else {
             probeWifiRtsp(host);
         }
+    }
+
+    /** Starts a primary CarPlay connection without an Activity (Bluetooth ACL or Tasker intent). */
+    public void startPrimaryConnectHeadless(String triggerSource) {
+        Runnable launch = () -> {
+            if (busy) return;
+            event("AUTO_CONNECT_HEADLESS_START", "source=" + (triggerSource != null ? triggerSource : "unknown"));
+            boolean vdEnabled = CarDisplayController.isVirtualDisplayModeEnabled();
+            boolean daemonOn = CarDisplayController.isDaemonConnected();
+            boolean daemonOutdated = CarDisplayController.isDaemonProtocolOutdated();
+            if (vdEnabled && (!daemonOn || daemonOutdated) && BuiltinAdbEngine.isPaired(appContext)) {
+                BuiltinAdbEngine.maybeAutoActivateInBackground(appContext, daemonOutdated);
+            }
+            startPrimaryConnect(null);
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            launch.run();
+        } else {
+            main.post(launch);
+        }
+    }
+
+    /** Evaluates whether an incoming Classic Bluetooth ACL_CONNECTED event should trigger auto-connect. */
+    public void onClassicBluetoothAclConnected(BluetoothDevice source, int transport, int deviceType) {
+        if (source == null) return;
+        boolean classicAllowed = DaemonRecoveryPolicy.isClassicBluetoothAcl(transport, deviceType);
+        BluetoothDevice selected = getSelectedDevice();
+        boolean matchedSelected = selected != null
+            && selected.getAddress() != null
+            && selected.getAddress().equalsIgnoreCase(source.getAddress());
+        long nowMs = SystemClock.elapsedRealtime();
+        if (!DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                AppPreferences.loadAutoConnectOnBt(appContext),
+                classicAllowed,
+                matchedSelected,
+                busy,
+                lastManualDisconnectElapsedMs,
+                lastAutoConnectTriggerElapsedMs,
+                nowMs)) {
+            android.util.Log.i("CarBridgeAuto",
+                "ACL skipped: enabled=" + AppPreferences.loadAutoConnectOnBt(appContext)
+                    + " classic=" + classicAllowed
+                    + " matched=" + matchedSelected
+                    + " busy=" + busy
+                    + " cooldown=" + isAutoConnectCoolingDown()
+                    + " transport=" + transport
+                    + " deviceType=" + deviceType);
+            return;
+        }
+        lastAutoConnectTriggerElapsedMs = nowMs;
+        event("AUTO_CONNECT_BT_TRIGGERED", "peer=" + formatDeviceSuffix(source));
+        startPrimaryConnectHeadless("BT_ACL");
     }
 
     public boolean ensureShizukuOrSpawn(Activity host) {
@@ -1615,8 +1671,8 @@ public final class CarBridgeEngine {
             event(stage, detail);
             if ("CARPLAY_MODE_HINT".equals(stage)) {
                 phase = OnboardingEvaluator.ConnectionPhase.WAITING_CAR_CONFIRM;
-                setStatus("⚠ 请在宝马【移动设备】将该手机切换为 Apple CarPlay（当前仍在 BMW iDrive 模式）", StatusTone.WARN);
-                showToast("请在宝马移动设备中切换为 Apple CarPlay");
+                setStatus("⚠ 请在车机【移动设备】将该手机切换为 Apple CarPlay（当前仍在原生车机模式）", StatusTone.WARN);
+                showToast("请在车机移动设备中切换为 Apple CarPlay");
             } else if ("WIFI_LOCAL_ONLY_REQUESTED".equals(stage)) {
                 phase = OnboardingEvaluator.ConnectionPhase.CONNECTING_WIFI;
                 setStatus("请在系统弹窗点击【连接】，建立无互联网专用通道（保持 5G/4G 上网）", StatusTone.INFO);
@@ -1649,6 +1705,20 @@ public final class CarBridgeEngine {
                 CarPlaySessionService.updateStatus(
                     appContext, "车机独立虚拟屏推流中 · 支持熄屏保持",
                     CarDisplayController.isVirtualDisplayActive());
+                if (!autoResumeDispatchedForSession && AppPreferences.loadAutoResumeMusic(appContext)) {
+                    autoResumeDispatchedForSession = true;
+                    final int resumeTicket = ticket;
+                    main.postDelayed(() -> {
+                        if (resumeTicket != generation || !busy
+                                || phase != OnboardingEvaluator.ConnectionPhase.STREAMING) {
+                            return;
+                        }
+                        new Thread(() -> {
+                            String route = CarMediaSessionTracker.autoResumePlayback(appContext);
+                            event("AUTO_RESUME_MUSIC_DISPATCHED", "route=" + route);
+                        }, "CarBridge-AutoResumeMusic").start();
+                    }, DaemonRecoveryPolicy.AUTO_RESUME_MUSIC_DELAY_MS);
+                }
             }
         });
     }
@@ -1738,6 +1808,7 @@ public final class CarBridgeEngine {
         }
         synchronized (btStateLock) {
             generation++;
+            autoResumeDispatchedForSession = false;
             newVehiclePairingMode = false;
             currentMode = null;
             if (canceled != null) canceled.set(true);

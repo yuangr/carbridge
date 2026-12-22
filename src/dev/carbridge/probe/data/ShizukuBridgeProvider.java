@@ -68,8 +68,7 @@ public final class ShizukuBridgeProvider extends ContentProvider {
                 throw new SecurityException("Invalid daemon registration token");
             }
             IBinder daemonBinder = extras.getBinder(CarDisplayProtocol.EXTRA_DAEMON_BINDER);
-            if (daemonBinder != null) {
-                CarDisplayController.onDaemonBinderReceived(daemonBinder);
+            if (daemonBinder != null && CarDisplayController.onDaemonBinderReceived(daemonBinder)) {
                 reply.putBinder(CarDisplayProtocol.EXTRA_APP_TOKEN, APP_TOKEN);
             }
             return reply;

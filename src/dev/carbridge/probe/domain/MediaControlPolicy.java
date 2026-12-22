@@ -72,6 +72,33 @@ public final class MediaControlPolicy {
     }
 
     /**
+     * Returns {@code true} for system telephony/UI packages that may briefly register a media
+     * session during calls or transitions but must never be picked for music auto-resume.
+     */
+    public static boolean isNonMusicSystemPackage(String packageName) {
+        if (packageName == null) {
+            return false;
+        }
+        String pkg = packageName.trim().toLowerCase(Locale.ROOT);
+        if (pkg.isEmpty()) {
+            return false;
+        }
+        switch (pkg) {
+            case "com.android.server.telecom":
+            case "com.android.phone":
+            case "com.android.dialer":
+            case "com.android.incallui":
+            case "com.samsung.android.incallui":
+            case "com.samsung.android.dialer":
+            case "com.android.systemui":
+            case "android":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
      * Resolves the best {@code Notification.Action} index inside a {@code MediaStyle} notification
      * for {@code command}, or {@code -1} if no safe action matches.
      *

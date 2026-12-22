@@ -26,6 +26,7 @@ public final class StreamSetupProbe {
     private static volatile java.util.function.Consumer<Iap2MediaHidHelper.ConsumerAction> consumerKeyListener;
     private static volatile java.util.function.Consumer<Integer> voiceAssistListener;
     private static volatile java.util.function.Supplier<Iap2MediaHidHelper.NowPlayingInfo> nowPlayingSupplier;
+    private static volatile java.util.function.Supplier<String> vfrTierSupplier;
     private static volatile java.util.function.Supplier<Iap2RouteGuidanceHelper.RouteGuidanceSnapshot> routeGuidanceSupplier;
     private static volatile VideoFrameSource.Factory altVideoSourceFactory;
     private static volatile AudioFrameSource.Factory navAudioSourceFactory;
@@ -36,6 +37,7 @@ public final class StreamSetupProbe {
     private static volatile CarMicCaptureHandler carMicCaptureHandler;
     private static volatile RtspRunState activeMicSessionState;
     private static volatile ProbeSession.Log activeMicSessionLog;
+    private static volatile boolean lastKnownPrimaryIsMapApp = false;
 
     /** Receives {@code type=111} safe-area geometry and {@code showUI} display flags without Android imports. */
     public interface ClusterSafeAreaListener {
@@ -113,18 +115,64 @@ public final class StreamSetupProbe {
                 ProbeSession.Log log);
     }
 
+    /** Listener notified when the head unit's negotiated {@code type=100 telephony} spec changes. */
+    public interface TelephonySpecListener {
+        void onTelephonySpecChanged(CarPlayTelephonyProtocol.TelephonyStreamSpec spec);
+    }
+
+    /** Callback used to check/resume active media playback across in-session telephony handoffs. */
+    public interface TelephonyMediaResumeHandler {
+        boolean wasMediaPlayingRecently();
+        void scheduleResumeAfterTelephony(ProbeSession.Log log);
+    }
+
     private static volatile CarTelephonyHandler carTelephonyHandler;
+    private static volatile TelephonySpecListener telephonySpecListener;
+    private static volatile TelephonyMediaResumeHandler telephonyMediaResumeHandler;
 
     /** Registers the Android-layer duplex telephony bridge handler. */
     public static void setCarTelephonyHandler(CarTelephonyHandler handler) {
         carTelephonyHandler = handler;
     }
 
+    /** Registers the Android-layer post-telephony media playback resume handler. */
+    public static void setTelephonyMediaResumeHandler(TelephonyMediaResumeHandler handler) {
+        telephonyMediaResumeHandler = handler;
+    }
+
+    /** Registers a listener notified when the active session's telephony stream spec changes. */
+    public static void setTelephonySpecListener(TelephonySpecListener listener) {
+        telephonySpecListener = listener;
+    }
+
+    /** Returns whether the active session has a usable negotiated {@code type=100 telephony} spec. */
+    public static boolean hasTelephonyStreamSpec() {
+        RtspRunState st = activeMicSessionState;
+        return st != null
+            && st.telephonyStreamSpec != null
+            && st.pairVerifySucceeded
+            && st.hapSharedKey != null
+            && st.hapSharedKey.length >= 32
+            && !st.controlClosed.get();
+    }
+
+    /** Returns whether a {@code type=100 telephony} stream is currently active. */
+    public static boolean isTelephonyActive() {
+        RtspRunState st = activeMicSessionState;
+        return st != null && st.telephonyActive.get();
+    }
+
+    /** Returns the active session's negotiated {@code type=100 telephony} spec, or {@code null}. */
+    public static CarPlayTelephonyProtocol.TelephonyStreamSpec getActiveTelephonyStreamSpec() {
+        RtspRunState st = activeMicSessionState;
+        return st != null ? st.telephonyStreamSpec : null;
+    }
+
     /** Returns a compact non-PII reason explaining why telephony call start cannot queue right now. */
     public static String describeTelephonyStartBlockReason() {
         RtspRunState st = activeMicSessionState;
         if (st == null) return "no_active_session";
-        if (!RtspRunState.telephonyCallBridgeEnabled) return "pref_disabled";
+        if (!RtspRunState.telephonyCallBridgeEnabled && !RtspRunState.voipCallBridgeEnabled) return "pref_disabled";
         if (st.telephonyStreamSpec == null) return "no_telephony_spec";
         if (!st.pairVerifySucceeded) return "pair_verify_incomplete";
         if (st.hapSharedKey == null || st.hapSharedKey.length < 32) return "no_hap_key";
@@ -137,7 +185,7 @@ public final class StreamSetupProbe {
     public static boolean requestTelephonyCallStart() {
         RtspRunState st = activeMicSessionState;
         ProbeSession.Log log = activeMicSessionLog;
-        if (st == null || !RtspRunState.telephonyCallBridgeEnabled
+        if (st == null || (!RtspRunState.telephonyCallBridgeEnabled && !RtspRunState.voipCallBridgeEnabled)
                 || st.telephonyStreamSpec == null
                 || !st.pairVerifySucceeded
                 || st.hapSharedKey == null || st.hapSharedKey.length < 32
@@ -225,6 +273,140 @@ public final class StreamSetupProbe {
         }
     }
 
+    /** Tracks whether a navigation map app is currently foregrounded on the CarPlay primary display. */
+    public static void notifyPrimaryMapForeground(boolean isMap) {
+        lastKnownPrimaryIsMapApp = isMap;
+        RtspRunState st = activeMicSessionState;
+        if (st == null) return;
+        st.primaryIsMapApp.set(isMap);
+        if (isMap && st.uiContextFeatureNegotiated) {
+            st.pendingMapsUiContext.set(true);
+        }
+        if (isMap
+                && st.altScreenClosedByPeer.get()
+                && !st.altScreenActive.get()
+                && !st.altScreenStopRequested.get()
+                && st.altScreenReconnectNotBeforeMs.get() > 0L) {
+            st.altScreenReconnectNotBeforeMs.set(System.currentTimeMillis());
+        }
+    }
+
+    /**
+     * Returns true only when an alt-screen cluster reopen can safely skip {@code suggestUI}:
+     * both {@code suggestUI} and {@code showUI} were already completed for the current cluster
+     * lifecycle on BMW IC. After a peer-initiated socket close ({@code closedByPeer}), both flags
+     * are cleared so {@code suggestUI} is re-sent before reopening {@code type=111}.
+     */
+    public static boolean shouldSkipSuggestUiOnReopen(
+            boolean isReopen,
+            boolean suggestUiSent,
+            boolean showUiReceived,
+            String altDisplayUuid) {
+        return isReopen
+            && suggestUiSent
+            && showUiReceived
+            && InfoDescriptorParser.BMW_IC_UUID.equalsIgnoreCase(altDisplayUuid);
+    }
+
+    /**
+     * Returns true when a peer-closed cluster stream is allowed to auto-reopen: only when the
+     * primary screen is currently showing a map app, turn-by-turn navigation is active, or the
+     * head unit has explicitly sent {@code showUI} for the cluster.
+     */
+    public static boolean shouldAutoReopenPeerClosedAltScreen(
+            boolean primaryIsMapApp,
+            boolean turnByTurnActive,
+            boolean showUiReceived) {
+        return primaryIsMapApp || turnByTurnActive || showUiReceived;
+    }
+
+    /**
+     * Returns true when a cluster {@code forceKeyFrame} request should emit {@code VideoConfig (opcode=1)}
+     * before the IDR frame: when no config has been sent yet, when {@code avcC} changed, or on the
+     * first post-{@code showUI} refresh of a pre-warmed stream. Avoids sending duplicate identical
+     * {@code VideoConfig} packets on freshly reopened streams right after initial {@code avcC + seq=0 IDR}.
+     */
+    public static boolean shouldSendAltScreenConfigOnKeyFrame(
+            boolean configAlreadySent,
+            boolean avccChanged,
+            boolean idrSentAfterShowUi,
+            boolean showUiNow) {
+        if (!configAlreadySent || avccChanged) {
+            return true;
+        }
+        return !idrSentAfterShowUi && showUiNow;
+    }
+
+    /**
+     * Returns true when {@code altPump} should leave the secondary {@code type=111} TCP socket and
+     * encoder open so {@code handleAltScreenTeardownRequest} closes them strictly after receiving
+     * the head unit's stream-scoped {@code TEARDOWN} ACK.
+     */
+    public static boolean shouldHandoffAltSocketToTeardown(
+            boolean teardownPending,
+            boolean controlClosed,
+            boolean pumpStop) {
+        return teardownPending && !controlClosed && !pumpStop;
+    }
+
+    /**
+     * Returns true when a {@code changeUIContext("maps:")} recovery command should be sent to
+     * declare or restore foreground map ownership on the current main video connection
+     * (matching HyperCar {@code report_foreground_map}).
+     */
+    public static boolean shouldRestoreMapsUiContext(
+            boolean uiContextFeatureNegotiated,
+            String lastSentUiContextUrl) {
+        return shouldRestoreMapsUiContext(uiContextFeatureNegotiated, lastSentUiContextUrl, -1L, -1L);
+    }
+
+    /**
+     * Overload scoped to {@code (lastSentUiContextMainConnId, currentMainConnId)} so a main-stream
+     * reconnect or fresh foreground map entry re-reports {@code maps:} once without spamming.
+     */
+    public static boolean shouldRestoreMapsUiContext(
+            boolean uiContextFeatureNegotiated,
+            String lastSentUiContextUrl,
+            long lastSentUiContextMainConnId,
+            long currentMainConnId) {
+        if (!uiContextFeatureNegotiated) {
+            return false;
+        }
+        String trimmed = lastSentUiContextUrl != null ? lastSentUiContextUrl.trim() : "";
+        if (trimmed.isEmpty()) {
+            return currentMainConnId > 0L;
+        }
+        if (!"maps:".equalsIgnoreCase(trimmed)) {
+            return true;
+        }
+        return currentMainConnId > 0L && lastSentUiContextMainConnId != currentMainConnId;
+    }
+
+    /**
+     * Returns true when a {@code requestUI(url)} response should transmit {@code changeUIContext(url)}.
+     * Suppresses immediate duplicate commands (for example {@code maps:} right after alt-screen
+     * reopen already restored {@code maps:} on the same main stream connection).
+     */
+    public static boolean shouldSendRequestedUiContext(
+            String targetUrl,
+            String lastSentUiContextUrl,
+            long lastSentUiContextMainConnId,
+            long currentMainConnId) {
+        if (targetUrl == null) {
+            return false;
+        }
+        String trimmed = targetUrl.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        if (lastSentUiContextUrl != null
+                && trimmed.equalsIgnoreCase(lastSentUiContextUrl.trim())
+                && lastSentUiContextMainConnId == currentMainConnId) {
+            return false;
+        }
+        return true;
+    }
+
     /** Registers an optional secondary video encoder factory for experimental {@code type=111 altScreen}. */
     public static void setAltVideoSourceFactory(VideoFrameSource.Factory factory) {
         altVideoSourceFactory = factory;
@@ -279,6 +461,23 @@ public final class StreamSetupProbe {
     /** Registers a supplier providing lightweight Android Now Playing metadata for iAP2 {@code 0x5001}. */
     public static void setNowPlayingSupplier(java.util.function.Supplier<Iap2MediaHidHelper.NowPlayingInfo> supplier) {
         nowPlayingSupplier = supplier;
+    }
+
+    /** Registers a supplier reporting the active compositor VFR tier label (e.g. {@code CRUISE/30fps}). */
+    public static void setVfrTierSupplier(java.util.function.Supplier<String> supplier) {
+        vfrTierSupplier = supplier;
+    }
+
+    /** Queries the active compositor VFR tier label, or returns {@code unknown} when unset. */
+    public static String queryVfrTierLabel() {
+        java.util.function.Supplier<String> supplier = vfrTierSupplier;
+        if (supplier == null) return "unknown";
+        try {
+            String label = supplier.get();
+            return (label != null && !label.isEmpty()) ? label : "unknown";
+        } catch (Throwable ignored) {
+            return "unknown";
+        }
     }
 
     /** Queries the registered Now Playing metadata supplier, or returns {@code null} when unset. */
@@ -401,10 +600,18 @@ public final class StreamSetupProbe {
         // Step 5: 按照宝马原厂时序，会话级 SETUP 成功后立即发起 GET /info 索取屏幕与HID描述符
         try {
             int infoCSeq = cseq++;
-            byte[] infoReq = RtspMessage.getInfo(infoCSeq, st.userAgent);
+            boolean advertiseAltUrls = st.hapControlActive && st.altScreenFeatureNegotiated && RtspRunState.clusterMapAltScreenEnabled;
+            // Match HyperCar BMW ID8.5 / MGU22 authenticated session: advertise uiContextURLs
+            // (maps:, mobilephone:, nowplaying:) when uiContext is negotiated so BMW's
+            // AlternateDisplays::onUiContextOwnersUpdate tracks maps: ownership across switches.
+            boolean advertiseUiCtxUrls = st.hapControlActive && st.uiContextFeatureNegotiated;
+            byte[] infoBody = RtspMessage.buildPostSetupInfoQualifierPlist(advertiseAltUrls, advertiseUiCtxUrls);
+            byte[] infoReq = RtspMessage.getInfo(infoCSeq, infoBody, st.userAgent);
             out.write(infoReq);
             out.flush();
-            log.event("RTSP_GET_INFO_POST_SETUP_SENT", "cseq=" + infoCSeq + " target=/info (SETUP后拉取屏幕与触控能力)");
+            log.event("RTSP_GET_INFO_POST_SETUP_SENT", "cseq=" + infoCSeq
+                + " target=/info (SETUP后拉取屏幕与触控能力, altScreenURLs=" + advertiseAltUrls
+                + ", uiContextURLs=" + advertiseUiCtxUrls + ")");
             RtspMessage.Response infoRsp = RtspMessage.readResponse(ctrlIn);
             log.event("RTSP_GET_INFO_POST_SETUP_RESPONSE", "status=" + infoRsp.statusCode + " " + infoRsp.statusMessage
                 + " cseq=" + infoRsp.getCSeq() + " len=" + infoRsp.getContentLength());
@@ -421,9 +628,14 @@ public final class StreamSetupProbe {
                 if (st.telephonyStreamSpec != null) {
                     log.event("RTSP_TELEPHONY_CAPABILITY", st.telephonyStreamSpec.summary());
                 }
+                TelephonySpecListener specListener = telephonySpecListener;
+                if (specListener != null) {
+                    try { specListener.onTelephonySpecChanged(st.telephonyStreamSpec); } catch (Throwable ignored) {}
+                }
                 st.headunitModel = dispInfo.headunitModel;
                 st.headunitManufacturer = dispInfo.headunitManufacturer;
                 st.headunitSourceVersion = dispInfo.sourceVersion;
+                st.keepAliveSendStatsAsBody = dispInfo.keepAliveSendStatsAsBody;
                 if (dispInfo.altDisplay != null && dispInfo.altDisplay.uuid != null) {
                     st.altDisplayUuid = dispInfo.altDisplay.uuid;
                     st.altDisplayWidth = dispInfo.altDisplay.widthPixels;
@@ -752,6 +964,7 @@ public final class StreamSetupProbe {
         final java.util.concurrent.atomic.AtomicBoolean grantScanStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean pumpStop = new java.util.concurrent.atomic.AtomicBoolean(false);
         Thread videoPumpThread = startVideoPumpThread(st, targetHost, pumpStop, canceled, log);
+        st.primaryIsMapApp.set(lastKnownPrimaryIsMapApp);
         activeMicSessionState = st;
         activeMicSessionLog = log;
         try {
@@ -815,18 +1028,6 @@ public final class StreamSetupProbe {
                     if (st.controlClosed.get()) {
                         break;
                     }
-                    if (st.altScreenTeardownPending.compareAndSet(true, false)) {
-                        cseq = handleAltScreenTeardownRequest(
-                            ctrlIn, out, st, targetHost, sessionUuid, log, cseq);
-                        if (st.controlClosed.get()) {
-                            break;
-                        }
-                    }
-                    cseq = attemptSetupAltScreenClusterMap(
-                        ctrlIn, out, st, targetHost, sessionUuid, pumpStop, canceled, log, cseq);
-                    if (st.controlClosed.get()) {
-                        break;
-                    }
                     if (st.micCaptureRequested.compareAndSet(true, false)) {
                         cseq = handleCarMicSetupRequest(
                             ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
@@ -834,6 +1035,15 @@ public final class StreamSetupProbe {
                             break;
                         }
                     }
+                    int duckReq = st.navDuckRequest.getAndSet(0);
+                    if (duckReq != 0) {
+                        cseq = handleNavDuckAudioCommand(ctrlIn, out, st, sessionUuid, duckReq > 0, log, cseq);
+                        if (st.controlClosed.get()) {
+                            break;
+                        }
+                    }
+                }
+                if (!st.controlClosed.get()) {
                     if (st.micTeardownPending.compareAndSet(true, false)) {
                         cseq = handleCarMicTeardownRequest(ctrlIn, out, st, sessionUuid, log, cseq);
                         if (st.controlClosed.get()) {
@@ -854,12 +1064,59 @@ public final class StreamSetupProbe {
                             break;
                         }
                     }
-                    int duckReq = st.navDuckRequest.getAndSet(0);
-                    if (duckReq != 0) {
-                        cseq = handleNavDuckAudioCommand(ctrlIn, out, st, sessionUuid, duckReq > 0, log, cseq);
+                }
+                if (!st.controlClosed.get()) {
+                    if (st.pendingMapsUiContext.compareAndSet(true, false) && st.videoPortConfirmed.get()) {
+                        cseq = sendRestoreMapsUiContextIfNeeded(
+                            ctrlIn, out, st, sessionUuid, log, cseq, "primary_map_foreground");
                         if (st.controlClosed.get()) {
                             break;
                         }
+                    } else if (st.uiContextFeatureNegotiated
+                            && st.videoPortConfirmed.get()
+                            && !st.screenBorrowed.get()
+                            && (st.primaryIsMapApp.get() || st.turnByTurnActive.get())
+                            && shouldRestoreMapsUiContext(
+                                st.uiContextFeatureNegotiated,
+                                st.lastSentUiContextUrl,
+                                st.lastSentUiContextMainConnId,
+                                st.videoStreamConnectionId)) {
+                        cseq = sendRestoreMapsUiContextIfNeeded(
+                            ctrlIn, out, st, sessionUuid, log, cseq, "active_map_sync");
+                        if (st.controlClosed.get()) {
+                            break;
+                        }
+                    }
+                    if (st.altScreenTeardownPending.compareAndSet(true, false)) {
+                        cseq = handleAltScreenTeardownRequest(
+                            ctrlIn, out, st, targetHost, sessionUuid, log, cseq);
+                        if (st.controlClosed.get()) {
+                            break;
+                        }
+                    }
+                    if (st.altScreenClosedByPeer.get()
+                            && !st.altScreenActive.get()
+                            && !st.altScreenStopRequested.get()
+                            && st.videoPortConfirmed.get()
+                            && !st.screenBorrowed.get()
+                            && shouldAutoReopenPeerClosedAltScreen(
+                                st.primaryIsMapApp.get(),
+                                st.turnByTurnActive.get(),
+                                st.altScreenShowUiReceived.get())) {
+                        long notBeforeMs = st.altScreenReconnectNotBeforeMs.get();
+                        if (notBeforeMs > 0L && System.currentTimeMillis() >= notBeforeMs
+                                && st.altScreenClosedByPeer.compareAndSet(true, false)) {
+                            st.altScreenReconnectNotBeforeMs.set(0L);
+                            int attemptNo = st.altScreenReconnectAttempts.incrementAndGet();
+                            st.altScreenReopenRequested.set(true);
+                            log.event("RTSP_ALT_SCREEN_BACKOFF_REOPEN_QUEUED",
+                                "仪表盘副屏异常断连退避到期，自动排队恢复 (attempt=" + attemptNo + ")");
+                        }
+                    }
+                    cseq = attemptSetupAltScreenClusterMap(
+                        ctrlIn, out, st, targetHost, sessionUuid, pumpStop, canceled, log, cseq);
+                    if (st.controlClosed.get()) {
+                        break;
                     }
                 }
                 long curHardKeyReports = st.hidDecoder.getHardKeyReports();
@@ -892,12 +1149,24 @@ public final class StreamSetupProbe {
                     nextNowPlayingPollMs = now + (npBridge.hasPendingFileTransfer() ? 60L : 1000L);
                 }
 
-                // 当车机已订阅 iAP2 RouteGuidance (0x5200) 时，推送高德车机版实时导航数据 (0x5202/0x5201) 至宝马仪表盘/HUD
-                if (npBridge != null && npBridge.isRouteGuidanceSubscribed()
-                        && (npBridge.isRouteGuidanceInitialPending() || now >= nextRouteGuidancePollMs)) {
+                // 轮询高德导航状态以维护 turnByTurn 状态位与 iAP2 RouteGuidance (0x5200)；
+                // 不在会话中发送缺失 resources 的部分 modesChanged，避免 BMW MGU-48 误判主音频已释放导致静音与音量键失效。
+                boolean rgInitialDue = npBridge != null && npBridge.isRouteGuidanceSubscribed()
+                    && npBridge.isRouteGuidanceInitialPending();
+                if (rgInitialDue || now >= nextRouteGuidancePollMs) {
                     nextRouteGuidancePollMs = now + 500L;
                     Iap2RouteGuidanceHelper.RouteGuidanceSnapshot rgSnap = queryRouteGuidanceForIap2();
-                    if (npBridge.pushRouteGuidanceUpdate(rgSnap, log)) {
+                    boolean navActiveNow = (rgSnap != null && rgSnap.isActiveRoute());
+                    st.turnByTurnActive.set(navActiveNow);
+                    if (st.grantStreamSetupDone.get() && !st.telephonyActive.get()
+                            && !st.controlClosed.get() && navActiveNow != st.lastSentTurnByTurnMode) {
+                        cseq = sendModesChangedForTurnByTurn(ctrlIn, out, st, sessionUuid, navActiveNow, log, cseq);
+                        if (st.controlClosed.get() || canceled.getAsBoolean()) {
+                            break;
+                        }
+                    }
+                    if (npBridge != null && npBridge.isRouteGuidanceSubscribed()
+                            && npBridge.pushRouteGuidanceUpdate(rgSnap, log)) {
                         cseq = drainPendingIap2Messages(ctrlIn, out, st, sessionUuid, log, cseq);
                         if (st.controlClosed.get() || canceled.getAsBoolean()) {
                             break;
@@ -939,6 +1208,20 @@ public final class StreamSetupProbe {
                             if (fbRsp.statusCode == 200) {
                                 handledByFeedback = true;
                                 st.feedbackKeepAliveCount++;
+                                String fbSummary = InfoDescriptorParser.summarizeFeedbackBody(
+                                    fbRsp.body, st.videoStreamConnectionId, st.altVideoStreamConnectionId);
+                                boolean fbChanged = !fbSummary.equals(st.lastFeedbackStatsSummary);
+                                if (fbChanged || (now - st.lastFeedbackStatsLogMs) >= 10_000L) {
+                                    st.lastFeedbackStatsSummary = fbSummary;
+                                    st.lastFeedbackStatsLogMs = now;
+                                    log.event("RTSP_FEEDBACK_STATS",
+                                        "cseq=" + fbRsp.getCSeq()
+                                            + " body_len=" + (fbRsp.body != null ? fbRsp.body.length : 0)
+                                            + " mainConnId=" + st.videoStreamConnectionId
+                                            + " altConnId=" + st.altVideoStreamConnectionId
+                                            + " altActive=" + st.altScreenActive.get()
+                                            + " " + fbSummary);
+                                }
                                 if (st.feedbackKeepAliveCount == 1 || st.feedbackKeepAliveCount % 10 == 0) {
                                     String fbKeys = "empty";
                                     if (fbRsp.body != null && fbRsp.body.length >= 8 && fbRsp.body[0] == 'b' && fbRsp.body[1] == 'p') {
@@ -1007,11 +1290,27 @@ public final class StreamSetupProbe {
             st.telephonyActive.set(false);
             st.telephonySetupRequested.set(false);
             st.telephonyTeardownPending.set(false);
+            TelephonySpecListener endSpecListener = telephonySpecListener;
+            if (endSpecListener != null) {
+                try { endSpecListener.onTelephonySpecChanged(null); } catch (Throwable ignored) {}
+            }
             pumpStop.set(true);
             videoPumpThread.interrupt();
             try {
                 videoPumpThread.join(500);
             } catch (InterruptedException ignored) {}
+            st.altScreenStopRequested.set(true);
+            st.altScreenActive.set(false);
+            st.activeAltVideoCipher.set(null);
+            java.net.Socket leftoverAltSock = st.activeAltVideoTcp.getAndSet(null);
+            if (leftoverAltSock != null) {
+                try { leftoverAltSock.close(); } catch (Exception ignored) {}
+            }
+            VideoFrameSource leftoverAltSrc = st.altVideoSource;
+            st.altVideoSource = null;
+            if (leftoverAltSrc != null) {
+                try { leftoverAltSrc.release(); } catch (Exception ignored) {}
+            }
             if (st.hidDecoder.getTotalReports() > 0) {
                 log.event("RTSP_HID_SUMMARY", st.hidDecoder.summaryStats());
             }
@@ -1104,9 +1403,13 @@ public final class StreamSetupProbe {
                                                     ProbeSession.Log log, int cseq) {
         boolean modesChangedOk = false;
         try {
+            Iap2RouteGuidanceHelper.RouteGuidanceSnapshot rgSnap = queryRouteGuidanceForIap2();
+            st.turnByTurnActive.set(rgSnap != null && rgSnap.isActiveRoute());
             int cmdCSeq = cseq++;
             boolean takeAudio = carPlayWifiAudioEnabled && st.supportsMainHighAudioAac48k && st.audioSourceFactory != null;
-            byte[] modesPlist = RtspMessage.buildModesChangedPlist(true, takeAudio);
+            boolean turnByTurnNow = st.turnByTurnActive.get();
+            byte[] modesPlist = RtspMessage.buildModesChangedPlist(
+                true, takeAudio, st.telephonyActive.get(), turnByTurnNow);
             byte[] modesCmd = RtspMessage.postCommand(cmdCSeq, sessionUuid, modesPlist, st.userAgent);
             out.write(modesCmd);
             out.flush();
@@ -1117,6 +1420,9 @@ public final class StreamSetupProbe {
                 + " len=" + modesCmd.length);
             RtspMessage.Response cmdRsp = RtspMessage.readResponse(in);
             modesChangedOk = (cmdRsp != null && cmdRsp.statusCode == 200);
+            if (modesChangedOk) {
+                st.lastSentTurnByTurnMode = turnByTurnNow;
+            }
             log.event("RTSP_MODES_CHANGED_RESPONSE", "status=" + cmdRsp.statusCode + " " + cmdRsp.statusMessage + " cseq=" + cmdRsp.getCSeq());
         } catch (Exception cmdEx) {
             if (RtspMessage.isConnectionClosed(cmdEx)) {
@@ -1177,24 +1483,35 @@ public final class StreamSetupProbe {
         // 若车机在 requestUI 中指定了请求的 UI 路径，显式发送 changeUIContext 回应切换
         String targetUrl = st.requestedUiUrl.getAndSet(null);
         if (targetUrl != null && !targetUrl.trim().isEmpty() && !st.controlClosed.get()) {
-            try {
-                int uiCSeq = cseq++;
-                byte[] uiPlist = AirplayPlistBuilders.buildChangeUIContextPlist(targetUrl);
-                byte[] uiCmd = RtspMessage.postCommand(uiCSeq, sessionUuid, uiPlist, st.userAgent);
-                out.write(uiCmd);
-                out.flush();
-                log.event("RTSP_CHANGE_UI_CONTEXT_SENT", "cseq=" + uiCSeq + " (响应车机 requestUI 的非空 URL，长度=" + targetUrl.length() + ") len=" + uiCmd.length);
-                RtspMessage.Response uiRsp = RtspMessage.readResponse(in);
-                if (uiRsp != null) {
-                    log.event("RTSP_CHANGE_UI_CONTEXT_RESPONSE", "status=" + uiRsp.statusCode + " " + uiRsp.statusMessage + " cseq=" + uiRsp.getCSeq());
+            String trimmedUrl = targetUrl.trim();
+            long curMainConnId = st.videoStreamConnectionId;
+            if (!shouldSendRequestedUiContext(
+                    trimmedUrl, st.lastSentUiContextUrl, st.lastSentUiContextMainConnId, curMainConnId)) {
+                log.event("RTSP_CHANGE_UI_CONTEXT_SKIPPED",
+                    "reason=already_active_same_conn url_len=" + trimmedUrl.length() + " connId=" + curMainConnId);
+            } else {
+                try {
+                    int uiCSeq = cseq++;
+                    byte[] uiPlist = AirplayPlistBuilders.buildChangeUIContextPlist(trimmedUrl);
+                    byte[] uiCmd = RtspMessage.postCommand(uiCSeq, sessionUuid, uiPlist, st.userAgent);
+                    out.write(uiCmd);
+                    out.flush();
+                    log.event("RTSP_CHANGE_UI_CONTEXT_SENT", "cseq=" + uiCSeq
+                        + " (响应车机 requestUI 的非空 URL，长度=" + trimmedUrl.length() + ") len=" + uiCmd.length);
+                    RtspMessage.Response uiRsp = RtspMessage.readResponse(in);
+                    st.lastSentUiContextUrl = trimmedUrl;
+                    st.lastSentUiContextMainConnId = curMainConnId;
+                    if (uiRsp != null) {
+                        log.event("RTSP_CHANGE_UI_CONTEXT_RESPONSE", "status=" + uiRsp.statusCode + " " + uiRsp.statusMessage + " cseq=" + uiRsp.getCSeq());
+                    }
+                } catch (Exception ex) {
+                    if (RtspMessage.isConnectionClosed(ex)) {
+                        st.controlClosed.set(true);
+                        log.event("RTSP_CONTROL_CHANNEL_CLOSED", "车机已关闭 RTSP 控制连接（响应 requestUI changeUIContext 时读取返回流结束）");
+                        return cseq;
+                    }
+                    log.event("RTSP_CHANGE_UI_CONTEXT_WARN", "exception=" + ex.getClass().getSimpleName());
                 }
-            } catch (Exception ex) {
-                if (RtspMessage.isConnectionClosed(ex)) {
-                    st.controlClosed.set(true);
-                    log.event("RTSP_CONTROL_CHANNEL_CLOSED", "车机已关闭 RTSP 控制连接（响应 requestUI changeUIContext 时读取返回流结束）");
-                    return cseq;
-                }
-                log.event("RTSP_CHANGE_UI_CONTEXT_WARN", "exception=" + ex.getClass().getSimpleName());
             }
         }
 
@@ -1204,6 +1521,13 @@ public final class StreamSetupProbe {
             try {
                 java.net.InetAddress tAddr = java.net.InetAddress.getByName(targetHost);
                 java.net.Socket tcpSock = st.activeVideoTcp.get();
+                boolean openingFreshTcp = confirmedPort
+                    && (tcpSock == null || !tcpSock.isConnected() || tcpSock.isClosed());
+                if (openingFreshTcp && st.videoSource != null) {
+                    // Flush stale pre-connect encoded buffers and request a fresh live IDR + GL
+                    // repaint BEFORE publishing activeVideoTcp so seq=0 is current.
+                    try { st.videoSource.prepareKeyFrameRefresh(); } catch (Throwable ignored) {}
+                }
                 if (confirmedPort) {
                     tcpSock = connectVideoTcp(st, targetHost, activeVideoPort.get(), log);
                 } else if (st.fallbackUdpStreamActive.compareAndSet(false, true)) {
@@ -1390,7 +1714,20 @@ public final class StreamSetupProbe {
             BooleanSupplier canceled,
             ProbeSession.Log log,
             int cseq) {
-        if (st == null || st.controlClosed.get() || !st.videoPortConfirmed.get()
+        return attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, false);
+    }
+
+    private static int attemptSetupMainHighAudio(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            BooleanSupplier canceled,
+            ProbeSession.Log log,
+            int cseq,
+            boolean allowWithoutVideo) {
+        if (st == null || st.controlClosed.get() || (!allowWithoutVideo && !st.videoPortConfirmed.get())
                 || !carPlayWifiAudioEnabled || !st.supportsMainHighAudioAac48k || st.audioSourceFactory == null) {
             return cseq;
         }
@@ -1768,8 +2105,10 @@ public final class StreamSetupProbe {
         }
         AudioFrameSource oldSrc = st.audioSource;
         st.audioSource = null;
+        TelephonyMediaResumeHandler resumeHandler = telephonyMediaResumeHandler;
+        st.resumeMediaPlaybackAfterTelephony = (resumeHandler != null && resumeHandler.wasMediaPlayingRecently());
         if (oldSrc != null) {
-            try { oldSrc.release(); } catch (Exception ignored) {}
+            try { oldSrc.releaseForTelephonyHandoff(); } catch (Exception ignored) {}
         }
         if (st.controlClosed.get()) {
             return cseq;
@@ -1795,6 +2134,50 @@ public final class StreamSetupProbe {
         return cseq;
     }
 
+    private static int sendModesChangedForTurnByTurn(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            boolean turnByTurnActive,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || st.controlClosed.get() || !st.grantStreamSetupDone.get() || st.telephonyActive.get()) {
+            return cseq;
+        }
+        try {
+            int cmdCSeq = cseq++;
+            st.lastCSeq = cmdCSeq;
+            boolean takeScreen = st.videoPortConfirmed.get() && !st.screenBorrowed.get();
+            boolean takeAudio = st.carPlayWifiAudioActive;
+            // Always send FULL modesChanged including resources so BMW MGU libNmeCarPlay.so does
+            // not zero omitted screen/audio ownership fields.
+            byte[] body = RtspMessage.buildModesChangedPlist(takeScreen, takeAudio, false, turnByTurnActive);
+            byte[] req = RtspMessage.postCommand(cmdCSeq, sessionUuid, body, st.userAgent);
+            out.write(req);
+            out.flush();
+            RtspMessage.Response rsp = RtspMessage.readResponse(in);
+            int status = rsp != null ? rsp.statusCode : -1;
+            if (status == 200) {
+                st.lastSentTurnByTurnMode = turnByTurnActive;
+            }
+            log.event("RTSP_TURN_BY_TURN_MODES_CHANGED",
+                "turnByTurn=" + turnByTurnActive
+                    + " takeScreen=" + takeScreen
+                    + " takeAudio=" + takeAudio
+                    + " cseq=" + cmdCSeq
+                    + " status=" + status);
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                return cseq;
+            }
+            log.event("RTSP_TURN_BY_TURN_MODES_CHANGED_WARN",
+                "turnByTurn=" + turnByTurnActive + " exception=" + ex.getClass().getSimpleName());
+        }
+        return cseq;
+    }
+
     private static int sendModesChangedForTelephony(
             InputStream in,
             OutputStream out,
@@ -1807,11 +2190,15 @@ public final class StreamSetupProbe {
         try {
             int cmdCSeq = cseq++;
             st.lastCSeq = cmdCSeq;
-            byte[] body = RtspMessage.buildModesChangedPlist(true, true, phoneCallActive);
+            boolean turnByTurnNow = st.turnByTurnActive.get();
+            byte[] body = RtspMessage.buildModesChangedPlist(true, true, phoneCallActive, turnByTurnNow);
             byte[] req = RtspMessage.postCommand(cmdCSeq, sessionUuid, body, st.userAgent);
             out.write(req);
             out.flush();
             RtspMessage.Response rsp = RtspMessage.readResponse(in);
+            if (rsp != null && rsp.statusCode == 200) {
+                st.lastSentTurnByTurnMode = turnByTurnNow;
+            }
             log.event("RTSP_TELEPHONY_MODES_CHANGED",
                 "phoneCall=" + (phoneCallActive ? "controller" : "idle")
                     + " cseq=" + cmdCSeq
@@ -1841,8 +2228,17 @@ public final class StreamSetupProbe {
         }
         st.resumeMainAudioAfterTelephony = false;
         st.audioSetupAttempted.set(false);
-        log.event("RTSP_AUDIO_RESTORE_AFTER_TELEPHONY", "reestablishing type=102 MainHighAudio");
-        return attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+        log.event("RTSP_AUDIO_RESTORE_AFTER_TELEPHONY",
+            "reestablishing type=102 MainHighAudio videoConfirmed=" + st.videoPortConfirmed.get());
+        cseq = attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, true);
+        if (st.carPlayWifiAudioActive && st.resumeMediaPlaybackAfterTelephony) {
+            st.resumeMediaPlaybackAfterTelephony = false;
+            TelephonyMediaResumeHandler resumeHandler = telephonyMediaResumeHandler;
+            if (resumeHandler != null) {
+                resumeHandler.scheduleResumeAfterTelephony(log);
+            }
+        }
+        return cseq;
     }
 
     private static int handleTelephonySetupRequest(
@@ -1859,6 +2255,33 @@ public final class StreamSetupProbe {
         if (st == null || spec == null || handler == null || st.controlClosed.get()
                 || !st.pairVerifySucceeded || st.hapSharedKey == null || st.hapSharedKey.length < 32) {
             return cseq;
+        }
+        // If a prior type=100 stream (e.g. VoIP preempted by PSTN) is still active, tear it down
+        // first so the head unit does not retain a stale telephony stream.
+        if (st.activeTelephonyConnId > 0L) {
+            long prevConnId = st.activeTelephonyConnId;
+            st.activeTelephonyConnId = 0L;
+            st.telephonyActive.set(false);
+            try {
+                int tdCSeq = cseq++;
+                st.lastCSeq = tdCSeq;
+                byte[] tdBody = CarPlayTelephonyProtocol.buildTelephonyTeardownPlist(prevConnId);
+                byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
+                out.write(tdReq);
+                out.flush();
+                RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
+                log.event("RTSP_TELEPHONY_PREEMPT_TEARDOWN",
+                    "type=100 prevConnId=" + prevConnId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
+            } catch (Exception ex) {
+                if (RtspMessage.isConnectionClosed(ex)) {
+                    st.controlClosed.set(true);
+                    return cseq;
+                }
+                log.event("RTSP_TELEPHONY_PREEMPT_TEARDOWN_WARN", "exception=" + ex.getClass().getSimpleName());
+            }
+            if (st.controlClosed.get()) {
+                return cseq;
+            }
         }
         // BMW MGU shares UDP dataPort 6000 across MainHighAudio (type=102) and telephony (type=100).
         // Pause & tear down type=102 first to prevent dual-key packet collisions on port 6000,
@@ -2101,6 +2524,48 @@ public final class StreamSetupProbe {
         } catch (Throwable ignored) {}
     }
 
+    private static int sendRestoreMapsUiContextIfNeeded(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            ProbeSession.Log log,
+            int cseq,
+            String reason) {
+        long curMainConnId = st != null ? st.videoStreamConnectionId : -1L;
+        if (st == null || st.controlClosed.get()
+                || !shouldRestoreMapsUiContext(
+                    st.uiContextFeatureNegotiated, st.lastSentUiContextUrl,
+                    st.lastSentUiContextMainConnId, curMainConnId)) {
+            return cseq;
+        }
+        try {
+            int uiCSeq = cseq++;
+            st.lastCSeq = uiCSeq;
+            byte[] uiPlist = AirplayPlistBuilders.buildChangeUIContextPlist("maps:");
+            byte[] uiCmd = RtspMessage.postCommand(uiCSeq, sessionUuid, uiPlist, st.userAgent);
+            out.write(uiCmd);
+            out.flush();
+            log.event("RTSP_CHANGE_UI_CONTEXT_SENT", "cseq=" + uiCSeq
+                + " (恢复 maps 上下文 reason=" + reason + " mainConnId=" + curMainConnId + "，URL，长度=5) len=" + uiCmd.length);
+            RtspMessage.Response uiRsp = RtspMessage.readResponse(in);
+            st.lastSentUiContextUrl = "maps:";
+            st.lastSentUiContextMainConnId = curMainConnId;
+            if (uiRsp != null) {
+                log.event("RTSP_CHANGE_UI_CONTEXT_RESPONSE",
+                    "status=" + uiRsp.statusCode + " " + uiRsp.statusMessage + " cseq=" + uiRsp.getCSeq());
+            }
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                log.event("RTSP_CONTROL_CHANNEL_CLOSED", "车机已关闭 RTSP 控制连接（恢复 maps changeUIContext 时读取返回流结束）");
+            } else {
+                log.event("RTSP_CHANGE_UI_CONTEXT_WARN", "exception=" + ex.getClass().getSimpleName());
+            }
+        }
+        return cseq;
+    }
+
     private static int handleAltScreenTeardownRequest(
             InputStream in,
             OutputStream out,
@@ -2112,17 +2577,23 @@ public final class StreamSetupProbe {
         if (st == null || st.controlClosed.get()) {
             return cseq;
         }
+        st.altScreenPaused.set(false);
         st.altScreenStopRequested.set(true);
         st.altScreenActive.set(false);
         st.activeAltVideoCipher.set(null);
-        java.net.Socket oldSock = st.activeAltVideoTcp.getAndSet(null);
-        if (oldSock != null) {
-            try { oldSock.close(); } catch (Exception ignored) {}
-        }
-        VideoFrameSource oldSrc = st.altVideoSource;
+        final java.net.Socket oldSock = st.activeAltVideoTcp.getAndSet(null);
+        final VideoFrameSource oldSrc = st.altVideoSource;
         st.altVideoSource = null;
-        if (oldSrc != null) {
-            try { oldSrc.release(); } catch (Exception ignored) {}
+        java.util.concurrent.CountDownLatch exitLatch = st.activeAltPumpExitLatch.getAndSet(null);
+        if (exitLatch != null) {
+            try {
+                exitLatch.await(250L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (!st.altScreenReopenRequested.get()) {
+            st.altScreenShowUiReceived.set(false);
         }
         // Keep altScreenSetupAttempted=true so cluster stays quiet after stopUI until
         // BMW sends a fresh showUI (which sets altScreenReopenRequested=true).
@@ -2137,9 +2608,20 @@ public final class StreamSetupProbe {
             log.event("RTSP_ALT_SCREEN_TEARDOWN_SENT",
                 "cseq=" + tdCSeq + " type=111 uuid=" + st.altDisplayUuid);
             RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
+            int tdBodyLen = (tdRsp != null && tdRsp.body != null) ? tdRsp.body.length : 0;
+            String tdKeys = "none";
+            if (tdRsp != null && tdRsp.body != null && tdRsp.body.length >= 8
+                    && tdRsp.body[0] == 'b' && tdRsp.body[1] == 'p') {
+                Map<String, Object> tdDict = BinaryPlistReader.parseRootDict(tdRsp.body);
+                if (tdDict != null && !tdDict.isEmpty()) {
+                    tdKeys = tdDict.keySet().toString();
+                }
+            }
             log.event("RTSP_ALT_SCREEN_TEARDOWN_RESPONSE",
                 "status=" + (tdRsp != null ? tdRsp.statusCode + " " + tdRsp.statusMessage : "null")
-                    + " cseq=" + (tdRsp != null ? tdRsp.getCSeq() : -1));
+                    + " cseq=" + (tdRsp != null ? tdRsp.getCSeq() : -1)
+                    + " bodyLen=" + tdBodyLen
+                    + " keys=" + tdKeys);
         } catch (Exception ex) {
             if (RtspMessage.isConnectionClosed(ex)) {
                 st.controlClosed.set(true);
@@ -2147,8 +2629,43 @@ public final class StreamSetupProbe {
             } else {
                 log.event("RTSP_ALT_SCREEN_TEARDOWN_WARN", "exception=" + ex.getClass().getSimpleName());
             }
+        } finally {
+            // Close the alt-screen TCP socket and encoder only AFTER TEARDOWN completes so
+            // BMW MGU does not treat an early TCP FIN/EOF as a protocol drop before TEARDOWN ACK.
+            if (oldSock != null) {
+                try { oldSock.close(); } catch (Exception ignored) {}
+            }
+            if (oldSrc != null) {
+                try { oldSrc.release(); } catch (Exception ignored) {}
+            }
+            log.event("RTSP_ALT_SCREEN_SOCKET_CLOSED_POST_TEARDOWN",
+                "closedSock=" + (oldSock != null) + " closedSrc=" + (oldSrc != null));
         }
         return cseq;
+    }
+
+    /**
+     * Returns true when cluster altScreen (type=111) setup or reopen may run: either when the
+     * primary CarPlay video stream is active, or when the head unit explicitly requests the
+     * instrument cluster map via {@code showUI} / reopen while the center screen is taken/borrowed.
+     */
+    public static boolean shouldAttemptAltScreenSetup(
+            boolean videoPortConfirmed, boolean showUiReceived, boolean reopenRequested) {
+        return videoPortConfirmed || showUiReceived || reopenRequested;
+    }
+
+    /**
+     * Returns true when an inbound cluster {@code forceKeyFrame} request should trigger an immediate
+     * SPS/PPS + IDR refresh. Always bypasses the 150ms burst throttle for the first post-{@code showUI}
+     * IDR so a pre-{@code showUI} warmup IDR never causes BMW's post-{@code showUI} keyframe request
+     * to be dropped.
+     */
+    public static boolean shouldAllowAltScreenKeyFrame(
+            boolean idrSentAfterShowUi, boolean showUiReceived, long elapsedSinceLastIdrMs) {
+        if (!idrSentAfterShowUi && showUiReceived) {
+            return true;
+        }
+        return elapsedSinceLastIdrMs >= 150L;
     }
 
     private static int attemptSetupAltScreenClusterMap(
@@ -2161,35 +2678,101 @@ public final class StreamSetupProbe {
             final BooleanSupplier canceled,
             final ProbeSession.Log log,
             int cseq) {
-        if (st == null || st.controlClosed.get() || !st.videoPortConfirmed.get()
+        if (st == null || st.controlClosed.get()
+                || !shouldAttemptAltScreenSetup(
+                    st.videoPortConfirmed.get(),
+                    st.altScreenShowUiReceived.get(),
+                    st.altScreenReopenRequested.get())
                 || !RtspRunState.clusterMapAltScreenEnabled || !st.altScreenFeatureNegotiated
                 || st.altDisplayUuid == null || st.altDisplayUuid.trim().isEmpty()) {
             return cseq;
         }
-        if (st.altScreenReopenRequested.compareAndSet(true, false) && !st.altScreenActive.get()) {
+        boolean isReopen = st.altScreenReopenRequested.compareAndSet(true, false) && !st.altScreenActive.get();
+        if (isReopen) {
             st.altScreenSetupAttempted.set(false);
         }
         if (!st.altScreenSetupAttempted.compareAndSet(false, true)) {
             return cseq;
         }
+        VideoFrameSource preWarmedSrc = null;
         try {
-            int suiCSeq = cseq++;
-            st.lastCSeq = suiCSeq;
-            java.util.List<String> suggestUrls = InfoDescriptorParser.BMW_IC_UUID.equalsIgnoreCase(st.altDisplayUuid)
-                ? java.util.Arrays.asList("maps:/car/instrumentcluster", "maps:/car/instrumentcluster/map")
-                : java.util.Collections.singletonList("maps:/car/instrumentcluster/map");
-            byte[] suiBody = RtspMessage.buildSuggestUiUrlsCommandBinaryPlist(suggestUrls);
-            byte[] suiReq = RtspMessage.postCommand(suiCSeq, sessionUuid, suiBody, st.userAgent);
-            out.write(suiReq);
-            out.flush();
-            log.event("RTSP_SUGGEST_UI_SENT", "cseq=" + suiCSeq + " urls=" + suggestUrls);
-            RtspMessage.Response suiRsp = RtspMessage.readResponse(in);
-            log.event("RTSP_SUGGEST_UI_RESPONSE",
-                "status=" + (suiRsp != null ? suiRsp.statusCode : -1)
-                    + " cseq=" + (suiRsp != null ? suiRsp.getCSeq() : -1));
+            if (isReopen && shouldAutoReopenPeerClosedAltScreen(
+                    st.primaryIsMapApp.get(),
+                    st.turnByTurnActive.get(),
+                    st.altScreenShowUiReceived.get())) {
+                cseq = sendRestoreMapsUiContextIfNeeded(
+                    in, out, st, sessionUuid, log, cseq, "alt_screen_reopen");
+                if (st.controlClosed.get() || (canceled != null && canceled.getAsBoolean())) {
+                    return cseq;
+                }
+            }
+            boolean skipSuggestOnReopen = shouldSkipSuggestUiOnReopen(
+                isReopen,
+                st.altScreenSuggestUiSent.get(),
+                st.altScreenShowUiReceived.get(),
+                st.altDisplayUuid);
+            if (skipSuggestOnReopen) {
+                log.event("RTSP_SUGGEST_UI_SKIPPED", "reason=reopen_after_show_ui");
+            } else {
+                int suiCSeq = cseq++;
+                st.lastCSeq = suiCSeq;
+                java.util.List<String> suggestUrls = InfoDescriptorParser.BMW_IC_UUID.equalsIgnoreCase(st.altDisplayUuid)
+                    ? java.util.Arrays.asList("maps:/car/instrumentcluster", "maps:/car/instrumentcluster/map")
+                    : java.util.Collections.singletonList("maps:/car/instrumentcluster/map");
+                byte[] suiBody = RtspMessage.buildSuggestUiUrlsCommandBinaryPlist(suggestUrls);
+                byte[] suiReq = RtspMessage.postCommand(suiCSeq, sessionUuid, suiBody, st.userAgent);
+                out.write(suiReq);
+                out.flush();
+                log.event("RTSP_SUGGEST_UI_SENT", "cseq=" + suiCSeq + " urls=" + suggestUrls);
+                RtspMessage.Response suiRsp = RtspMessage.readResponse(in);
+                int suiStatus = suiRsp != null ? suiRsp.statusCode : -1;
+                if (suiStatus == 200) {
+                    st.altScreenSuggestUiSent.set(true);
+                }
+                log.event("RTSP_SUGGEST_UI_RESPONSE",
+                    "status=" + suiStatus
+                        + " cseq=" + (suiRsp != null ? suiRsp.getCSeq() : -1));
+            }
 
             if (st.controlClosed.get() || (canceled != null && canceled.getAsBoolean())) {
                 return cseq;
+            }
+
+            int preAltW = st.altDisplayWidth > 0 ? st.altDisplayWidth : 800;
+            int preAltH = st.altDisplayHeight > 0 ? st.altDisplayHeight : 480;
+            ClusterSafeAreaListener preCsListener = clusterSafeAreaListener;
+            if (preCsListener != null) {
+                ClusterMapLayout.ShowUiOptions opts = st.altShowUiOptions != null
+                    ? st.altShowUiOptions : ClusterMapLayout.ShowUiOptions.DEFAULT;
+                try {
+                    preCsListener.onClusterConfig(
+                        st.altSafeAreaX, st.altSafeAreaY,
+                        st.altSafeAreaWidth, st.altSafeAreaHeight,
+                        opts.showEta);
+                } catch (Throwable ignored) {}
+            }
+            // Match HyperCar cluster_screen.rs: warm up the cluster encoder and sample its first
+            // real IDR BEFORE issuing SETUP type=111 so TCP connects and writes avcC + IDR
+            // immediately after BMW's 200 OK without waiting for encoder startup.
+            long warmStartMs = System.currentTimeMillis();
+            if (st.altVideoSourceFactory != null) {
+                try {
+                    VideoFrameSource candidate = st.altVideoSourceFactory.create(preAltW, preAltH, false);
+                    if (candidate != null && !"mediacodec:none".equals(candidate.describe())) {
+                        preWarmedSrc = candidate;
+                        try {
+                            // codecConfig() waits for SPS/PPS output format and leaves the first
+                            // IDR buffered in pendingFirstAccessUnit without consuming it.
+                            byte[] warmAvcc = candidate.codecConfig();
+                            log.event("RTSP_ALT_SCREEN_PREWARM",
+                                "reopen=" + isReopen
+                                    + " avccLen=" + (warmAvcc != null ? warmAvcc.length : 0)
+                                    + " elapsedMs=" + (System.currentTimeMillis() - warmStartMs));
+                        } catch (Throwable ignored) {}
+                    } else if (candidate != null) {
+                        candidate.release();
+                    }
+                } catch (Throwable ignored) {}
             }
 
             long altConnId = st.advanceVideoStreamConnectionId() + 200L;
@@ -2203,7 +2786,7 @@ public final class StreamSetupProbe {
             out.flush();
             log.event("RTSP_ALT_SCREEN_SETUP_SENT",
                 "cseq=" + setupCSeq + " type=111 connId=" + altConnId
-                    + " uuid=" + st.altDisplayUuid + " len=" + body.length);
+                    + " uuid=" + st.altDisplayUuid + " len=" + body.length + " reopen=" + isReopen);
             RtspMessage.Response rsp = RtspMessage.readResponse(in);
             int status = rsp != null ? rsp.statusCode : -1;
             int rspLen = (rsp != null && rsp.body != null) ? rsp.body.length : 0;
@@ -2259,53 +2842,50 @@ public final class StreamSetupProbe {
                     int altH = st.altDisplayHeight > 0 ? st.altDisplayHeight : 480;
                     int altFps = Math.max(15, Math.min(30, st.altDisplayFps > 0 ? st.altDisplayFps : 30));
 
-                    java.net.Socket altSock = new java.net.Socket();
-                    java.net.InetAddress bindAddr = RtspRunState.parseNonLoopbackIpv4(st.localIp);
-                    if (bindAddr != null) {
-                        try {
-                            altSock.bind(new java.net.InetSocketAddress(bindAddr, 0));
-                        } catch (Exception bindErr) {
-                            try { altSock.close(); } catch (Exception ignored) {}
-                            altSock = new java.net.Socket();
-                        }
-                    }
-                    altSock.setTcpNoDelay(true);
-                    altSock.setSendBufferSize(256 * 1024);
-                    try { altSock.setTrafficClass(QOS_DSCP_CS4); } catch (Exception ignored) {}
-                    altSock.connect(new java.net.InetSocketAddress(targetHost, port), 1500);
+                    VideoFrameSource altSrc = preWarmedSrc;
+                    preWarmedSrc = null;
 
+                    java.net.Socket altSock = null;
                     VideoStreamCipher altCipher = null;
-                    if (st.pairVerifySucceeded && st.hapSharedKey != null && st.hapSharedKey.length >= 32) {
-                        altCipher = VideoStreamCipher.forPairVerify(altSock, st.hapSharedKey, effConnId);
-                        altCipher.setDefaultLog(log);
-                    }
-                    ClusterSafeAreaListener csListener = clusterSafeAreaListener;
-                    if (csListener != null) {
-                        ClusterMapLayout.ShowUiOptions opts = st.altShowUiOptions != null
-                            ? st.altShowUiOptions : ClusterMapLayout.ShowUiOptions.DEFAULT;
-                        try {
-                            csListener.onClusterConfig(
-                                st.altSafeAreaX, st.altSafeAreaY,
-                                st.altSafeAreaWidth, st.altSafeAreaHeight,
-                                opts.showEta);
-                        } catch (Throwable ignored) {}
-                    }
-                    VideoFrameSource altSrc = null;
-                    if (st.altVideoSourceFactory != null) {
-                        try {
-                            VideoFrameSource candidate = st.altVideoSourceFactory.create(altW, altH, false);
-                            if (candidate != null && !"mediacodec:none".equals(candidate.describe())) {
-                                altSrc = candidate;
-                            } else if (candidate != null) {
-                                candidate.release();
+                    try {
+                        altSock = new java.net.Socket();
+                        java.net.InetAddress bindAddr = RtspRunState.parseNonLoopbackIpv4(st.localIp);
+                        if (bindAddr != null) {
+                            try {
+                                altSock.bind(new java.net.InetSocketAddress(bindAddr, 0));
+                            } catch (Exception bindErr) {
+                                try { altSock.close(); } catch (Exception ignored) {}
+                                altSock = new java.net.Socket();
                             }
-                        } catch (Throwable ignored) {}
+                        }
+                        altSock.setTcpNoDelay(true);
+                        altSock.setSendBufferSize(256 * 1024);
+                        try { altSock.setTrafficClass(QOS_DSCP_CS4); } catch (Exception ignored) {}
+                        altSock.connect(new java.net.InetSocketAddress(targetHost, port), 1500);
+
+                        if (st.pairVerifySucceeded && st.hapSharedKey != null && st.hapSharedKey.length >= 32) {
+                            altCipher = VideoStreamCipher.forPairVerify(altSock, st.hapSharedKey, effConnId);
+                            altCipher.setDefaultLog(log);
+                        }
+                    } catch (Exception connEx) {
+                        if (altSock != null) {
+                            try { altSock.close(); } catch (Exception ignored) {}
+                        }
+                        if (altSrc != null) {
+                            try { altSrc.release(); } catch (Exception ignored) {}
+                        }
+                        throw connEx;
                     }
+                    final java.util.concurrent.CountDownLatch pumpExitLatch =
+                        new java.util.concurrent.CountDownLatch(1);
                     st.activeAltVideoPort.set(port);
                     st.activeAltVideoCipher.set(altCipher);
                     st.activeAltVideoTcp.set(altSock);
                     st.altVideoSource = altSrc;
+                    st.activeAltPumpExitLatch.set(pumpExitLatch);
                     st.altScreenStopRequested.set(false);
+                    st.altScreenPaused.set(false);
+                    st.altScreenIdrResetRequested.set(false);
                     st.altScreenActive.set(true);
 
                     final java.net.Socket fSock = altSock;
@@ -2313,8 +2893,14 @@ public final class StreamSetupProbe {
                     final VideoFrameSource fSrc = altSrc;
                     final VideoStreamSelector altSelector = new VideoStreamSelector(fSrc, altW, altH, log);
                     final java.net.InetAddress tAddr = java.net.InetAddress.getByName(targetHost);
+                    String altBodySummary = altDict != null ? InfoDescriptorParser.summarizeStreamSetupBody(altDict) : "";
                     log.event("RTSP_ALT_SCREEN_STARTED", "port=" + port + " size=" + altW + "x" + altH
-                        + " fps=" + altFps + " source=" + altSelector.describe());
+                        + " fps=" + altFps + " reqConnId=" + altConnId
+                        + " respConnId=" + (respConnId != null ? respConnId : -1L)
+                        + " effConnId=" + effConnId
+                        + (altDict != null ? (" keys=" + altDict.keySet()) : "")
+                        + (!altBodySummary.isEmpty() ? (" " + altBodySummary) : "")
+                        + " source=" + altSelector.describe());
 
                     Thread altPump = new Thread(() -> {
                         try {
@@ -2338,62 +2924,225 @@ public final class StreamSetupProbe {
                                         opts.showEta);
                                 } catch (Throwable ignored) {}
                             }
-                            H264VideoStreamer.injectCodecConfigFromSource(
+                            boolean hadShowUiAtInitial = st.altScreenShowUiReceived.get();
+                            boolean initialCfgOk = H264VideoStreamer.injectCodecConfigFromSource(
                                 null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
-                            H264VideoStreamer.injectKeyFrameFromSource(
-                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                            byte[] initAvcc = altSelector.codecConfig();
+                            byte[] lastSentAltAvcc = (initAvcc != null && initAvcc.length > 0) ? initAvcc.clone() : null;
+                            if (initAvcc != null && initAvcc.length > 0) {
+                                log.event("RTSP_ALT_SCREEN_AVCC_HEX",
+                                    "connId=" + effConnId + " len=" + initAvcc.length
+                                        + " hex=" + H264VideoStreamer.hexBytes(initAvcc, 64));
+                            }
+                            // Match hypercar type=111 wire format by default: strip inline SPS/PPS (NAL 7/8)
+                            // from encrypted VideoFrame packets (diagnostic A/B toggle via altScreenStripSpsPps).
+                            final boolean stripSpsPps = RtspRunState.altScreenStripSpsPps;
+                            final boolean useStatsKa = st.keepAliveSendStatsAsBody;
+                            final int kaOpLog = useStatsKa ? 5 : 2;
+                            int initialIdrSent = H264VideoStreamer.injectKeyFrameFromSource(
+                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps);
+                            boolean idrSentAfterShowUi = false;
+                            // When showUI arrived before initial SETUP (reopen after Media->Map switch)
+                            // and we just delivered a fresh avcC + seq=0 IDR, consume the pre-SETUP
+                            // forceKeyFrame so we do not immediately replay a duplicate VideoConfig +
+                            // identical cached IDR 150ms later (which caused BMW MGU-48 cluster black screen).
+                            if (hadShowUiAtInitial && initialCfgOk && initialIdrSent > 0) {
+                                st.altScreenKeyFrameRequested.set(false);
+                                idrSentAfterShowUi = true;
+                                hadShowUiAtInitial = false;
+                            }
+                            long lastClusterIdrSentMs = System.currentTimeMillis();
+                            long nextKeepAliveMs = lastClusterIdrSentMs + 1000L;
+                            long nextAltStatsLogMs = lastClusterIdrSentMs + 30_000L;
+                            long altFramesSent = initialIdrSent > 0 ? 1L : 0L;
+                            long altKaSent = 0L;
+                            long altIdrRefreshes = 0L;
+                            int altIdlePolls = 0;
+                            boolean altFirstQueuedLogged = false;
                             long pollIntervalMs = Math.max(12L, Math.min(20L, 500L / altFps));
                             while (!st.altScreenStopRequested.get()
                                     && !pumpStop.get()
                                     && !st.controlClosed.get()
                                     && (canceled == null || !canceled.getAsBoolean())
                                     && !fSock.isClosed()) {
-                                if (st.altScreenKeyFrameRequested.compareAndSet(true, false)) {
-                                    if (fSrc != null) {
-                                        try { fSrc.requestKeyFrame(); } catch (Throwable ignored) {}
-                                    }
-                                    H264VideoStreamer.injectCodecConfigFromSource(
-                                        null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
-                                    int idrSent = 0;
-                                    for (int attempt = 0; attempt < 8 && idrSent <= 0; attempt++) {
-                                        if (attempt > 0) {
-                                            try { Thread.sleep(15L); } catch (InterruptedException ignored) { break; }
+                                long altFramesBeforeLoop = altFramesSent;
+                                long nowLoopMs = System.currentTimeMillis();
+                                if (st.altScreenIdrResetRequested.compareAndSet(true, false)) {
+                                    idrSentAfterShowUi = false;
+                                    hadShowUiAtInitial = false;
+                                }
+                                if (nowLoopMs >= nextKeepAliveMs) {
+                                    boolean canSendEncryptedKa = fCipher != null && fCipher.matchesSocket(fSock);
+                                    if (!canSendEncryptedKa || fCipher.hasSentCodecConfig()) {
+                                        if (useStatsKa) {
+                                            H264VideoStreamer.injectStatsHeartbeat(
+                                                null, fSock, tAddr, port, canSendEncryptedKa ? fCipher : null);
+                                        } else {
+                                            H264VideoStreamer.injectHeartbeat(
+                                                null, fSock, tAddr, port, canSendEncryptedKa ? fCipher : null);
                                         }
-                                        idrSent = H264VideoStreamer.injectQueuedFrameFromSource(
-                                            null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                        altKaSent++;
                                     }
-                                    if (idrSent <= 0) {
-                                        H264VideoStreamer.injectKeyFrameFromSource(
-                                            null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                    nextKeepAliveMs = nowLoopMs + 1000L;
+                                }
+                                if (st.altScreenPaused.get()) {
+                                    // Drain stale queued encoder frames silently while paused on stopUI
+                                    // so resuming on showUI starts cleanly with a fresh VideoConfig + IDR.
+                                    for (int drain = 0; drain < 4; drain++) {
+                                        java.util.List<byte[]> dropped = altSelector.pollQueuedNalUnits();
+                                        if (dropped == null || dropped.isEmpty()) {
+                                            break;
+                                        }
+                                    }
+                                    try { Thread.sleep(50L); } catch (InterruptedException ignored) { break; }
+                                    continue;
+                                }
+                                if (st.altScreenKeyFrameRequested.get()) {
+                                    long nowIdrMs = System.currentTimeMillis();
+                                    boolean showUiNow = st.altScreenShowUiReceived.get();
+                                    long elapsedSinceLast = nowIdrMs - lastClusterIdrSentMs;
+                                    boolean readyToSend = (elapsedSinceLast >= 150L)
+                                        || (!hadShowUiAtInitial && shouldAllowAltScreenKeyFrame(
+                                            idrSentAfterShowUi, showUiNow, elapsedSinceLast));
+                                    if (readyToSend && st.altScreenKeyFrameRequested.compareAndSet(true, false)) {
+                                        if (fSrc != null) {
+                                            // Keep firstKeyFrameDelivered=true so pollQueuedNalUnits() drains
+                                            // freshly encoded IDR frames immediately instead of returning empty.
+                                            try { fSrc.requestKeyFrame(); } catch (Throwable ignored) {}
+                                        }
+                                        byte[] curAvcc = altSelector.codecConfig();
+                                        boolean avccChanged = curAvcc != null && curAvcc.length > 0
+                                            && !java.util.Arrays.equals(lastSentAltAvcc, curAvcc);
+                                        boolean configAlreadySent = (fCipher != null && fCipher.matchesSocket(fSock))
+                                            ? fCipher.hasSentCodecConfig()
+                                            : initialCfgOk;
+                                        boolean sendCfg = shouldSendAltScreenConfigOnKeyFrame(
+                                            configAlreadySent, avccChanged, idrSentAfterShowUi, showUiNow);
+                                        boolean cfgRefreshed = false;
+                                        if (sendCfg) {
+                                            if (fCipher != null && fCipher.matchesSocket(fSock) && fCipher.hasSentCodecConfig()) {
+                                                cfgRefreshed = H264VideoStreamer.injectCodecConfigRefresh(
+                                                    fSock, port, altW, altH, altSelector, log, fCipher);
+                                            } else {
+                                                cfgRefreshed = H264VideoStreamer.injectCodecConfigFromSource(
+                                                    null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                            }
+                                            if (cfgRefreshed && curAvcc != null && curAvcc.length > 0) {
+                                                lastSentAltAvcc = curAvcc.clone();
+                                            }
+                                        }
+                                        int idrSent = 0;
+                                        for (int attempt = 0; attempt < 8 && idrSent <= 0; attempt++) {
+                                            if (attempt > 0) {
+                                                try { Thread.sleep(15L); } catch (InterruptedException ignored) { break; }
+                                            }
+                                            idrSent = H264VideoStreamer.injectQueuedFrameFromSource(
+                                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps);
+                                        }
+                                        if (idrSent <= 0) {
+                                            idrSent = H264VideoStreamer.injectKeyFrameFromSource(
+                                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps);
+                                        }
+                                        if (idrSent > 0) {
+                                            altFramesSent++;
+                                            altIdrRefreshes++;
+                                        }
+                                        lastClusterIdrSentMs = System.currentTimeMillis();
+                                        if (showUiNow) {
+                                            idrSentAfterShowUi = true;
+                                            hadShowUiAtInitial = false;
+                                        }
+                                        log.event("RTSP_ALT_SCREEN_IDR_REFRESHED",
+                                            "afterShowUi=" + showUiNow + " cfgRefreshed=" + cfgRefreshed + " idrSent=" + idrSent);
                                     }
                                 }
-                                // Drain up to 3 already-encoded cluster frames non-blockingly without
-                                // falling back to blocking keyFrameNalUnits() on quiet ticks (which
-                                // previously triggered VIDEO_SOURCE_FALLBACK_BLOCKED and stutter).
                                 for (int burst = 0; burst < 3; burst++) {
                                     int sent = H264VideoStreamer.injectQueuedFrameFromSource(
-                                        null, fSock, tAddr, port, altW, altH, altSelector, null, fCipher);
+                                        null, fSock, tAddr, port, altW, altH, altSelector,
+                                        altFirstQueuedLogged ? null : log, fCipher, stripSpsPps);
                                     if (sent <= 0) {
                                         break;
                                     }
+                                    altFramesSent++;
+                                    if (altFramesSent == 5) {
+                                        st.altScreenReconnectAttempts.set(0);
+                                    }
+                                    altFirstQueuedLogged = true;
                                 }
-                                try { Thread.sleep(pollIntervalMs); } catch (InterruptedException ignored) { break; }
+                                if (nowLoopMs >= nextAltStatsLogMs) {
+                                    nextAltStatsLogMs = nowLoopMs + 30_000L;
+                                    log.event("VIDEO_ALT_SCREEN_PUMPING",
+                                        "connId=" + effConnId + " port=" + port
+                                            + " kaOp=" + kaOpLog + " stripSpsPps=" + stripSpsPps
+                                            + " turnByTurn=" + st.turnByTurnActive.get()
+                                            + " initCfg=" + initialCfgOk + " initIdr=" + initialIdrSent
+                                            + " sentFrames=" + altFramesSent
+                                            + " kaSent=" + altKaSent
+                                            + " idrRefresh=" + altIdrRefreshes
+                                            + " sockClosed=" + fSock.isClosed()
+                                            + " cipherSeq=" + (fCipher != null ? fCipher.getFrameCounter() : -1L));
+                                }
+                                if (altFramesSent > altFramesBeforeLoop || st.altScreenKeyFrameRequested.get()) {
+                                    altIdlePolls = 0;
+                                } else {
+                                    altIdlePolls++;
+                                }
+                                long sleepMs = (altIdlePolls >= 10) ? 50L : pollIntervalMs;
+                                try { Thread.sleep(sleepMs); } catch (InterruptedException ignored) { break; }
                             }
+                            boolean exitHandoffToTeardown = shouldHandoffAltSocketToTeardown(
+                                st.altScreenTeardownPending.get() || st.altScreenStopRequested.get(),
+                                st.controlClosed.get(),
+                                pumpStop.get());
+                            log.event("VIDEO_ALT_SCREEN_PUMP_EXIT",
+                                "connId=" + effConnId + " port=" + port
+                                    + " kaOp=" + kaOpLog + " stripSpsPps=" + stripSpsPps
+                                    + " turnByTurn=" + st.turnByTurnActive.get()
+                                    + " stopReq=" + st.altScreenStopRequested.get()
+                                    + " handoffTeardown=" + exitHandoffToTeardown
+                                    + " sockClosed=" + fSock.isClosed()
+                                    + " ctrlClosed=" + st.controlClosed.get()
+                                    + " sentFrames=" + altFramesSent
+                                    + " kaSent=" + altKaSent
+                                    + " idrRefresh=" + altIdrRefreshes
+                                    + " cipherSeq=" + (fCipher != null ? fCipher.getFrameCounter() : -1L));
                         } catch (Throwable t) {
                             log.event("RTSP_ALT_SCREEN_PUMP_WARN", "class=" + t.getClass().getSimpleName());
                         } finally {
-                            boolean owned = st.activeAltVideoTcp.compareAndSet(fSock, null);
-                            if (owned) {
-                                st.altScreenActive.set(false);
-                                st.activeAltVideoCipher.set(null);
-                                if (st.altVideoSource == fSrc) {
-                                    st.altVideoSource = null;
+                            boolean handoffToTeardown = shouldHandoffAltSocketToTeardown(
+                                st.altScreenTeardownPending.get() || st.altScreenStopRequested.get(),
+                                st.controlClosed.get(),
+                                pumpStop.get());
+                            if (!handoffToTeardown) {
+                                boolean closedByPeer = fSock.isClosed()
+                                    && !st.altScreenStopRequested.get()
+                                    && !st.altScreenPaused.get()
+                                    && !st.controlClosed.get()
+                                    && !pumpStop.get();
+                                boolean owned = st.activeAltVideoTcp.compareAndSet(fSock, null);
+                                if (owned) {
+                                    if (closedByPeer) {
+                                        st.altScreenClosedByPeer.set(true);
+                                        st.altScreenSuggestUiSent.set(false);
+                                        st.altScreenShowUiReceived.set(false);
+                                        long delayMs = DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(
+                                            st.altScreenReconnectAttempts.get());
+                                        st.altScreenReconnectNotBeforeMs.set(
+                                            delayMs >= 0L ? (System.currentTimeMillis() + delayMs) : 0L);
+                                    }
+                                    st.altScreenActive.set(false);
+                                    st.activeAltVideoCipher.set(null);
+                                    if (st.altVideoSource == fSrc) {
+                                        st.altVideoSource = null;
+                                    }
+                                    try { fSock.close(); } catch (Exception ignored) {}
+                                    if (fSrc != null) {
+                                        try { fSrc.release(); } catch (Exception ignored) {}
+                                    }
                                 }
                             }
-                            try { fSock.close(); } catch (Exception ignored) {}
-                            if (fSrc != null) {
-                                try { fSrc.release(); } catch (Exception ignored) {}
-                            }
+                            st.activeAltPumpExitLatch.compareAndSet(pumpExitLatch, null);
+                            pumpExitLatch.countDown();
                         }
                     }, "CarPlay-AltScreen-Pump");
                     altPump.setDaemon(true);
@@ -2409,6 +3158,10 @@ public final class StreamSetupProbe {
                 return cseq;
             }
             log.event("RTSP_ALT_SCREEN_WARN", "exception=" + ex.getClass().getSimpleName());
+        } finally {
+            if (preWarmedSrc != null) {
+                try { preWarmedSrc.release(); } catch (Throwable ignored) {}
+            }
         }
         return cseq;
     }
@@ -2907,6 +3660,18 @@ public final class StreamSetupProbe {
                     st.videoTcpRefused.set(false);
                     log.event("RTSP_STREAM_DATA_PORT", "车机在 Stream SETUP 响应中确认分配视频端口: profile=" + profile + " dataPort=" + serverDataPort);
                     log.event("RTSP_VIDEO_PORT_CONFIRMED", "车机已确认视频接收端口 dataPort=" + serverDataPort + " profile=" + profile);
+                    if (!st.altScreenActive.get()
+                            && !st.altScreenStopRequested.get()
+                            && shouldAutoReopenPeerClosedAltScreen(
+                                st.primaryIsMapApp.get(),
+                                st.turnByTurnActive.get(),
+                                st.altScreenShowUiReceived.get())
+                            && st.altScreenClosedByPeer.compareAndSet(true, false)) {
+                        st.altScreenReconnectNotBeforeMs.set(0L);
+                        st.altScreenReopenRequested.set(true);
+                        log.event("RTSP_ALT_SCREEN_AUTO_REOPEN_QUEUED",
+                            "主屏视频通道已重建，自动排队恢复此前因切出 CarPlay 被车机关闭的仪表盘副屏地图 (type=111)");
+                    }
                     if (successDetail != null) {
                         log.event(phasePrefix + "_SUCCESS", successDetail);
                     }
@@ -3120,7 +3885,9 @@ public final class StreamSetupProbe {
                     nextHeartbeat = now + kaInterval;
                 }
                 int sentNals = 0;
-                if (st.streamSetupSuccess.get() || st.videoPortConfirmed.get() || st.fallbackUdpStreamActive.get()) {
+                boolean borrowedPause = st.screenBorrowed.get();
+                if (!borrowedPause
+                        && (st.streamSetupSuccess.get() || st.videoPortConfirmed.get() || st.fallbackUdpStreamActive.get())) {
                     try {
                         int pumpPort = st.activeVideoPort.get();
                         java.net.Socket tcpSock = st.activeVideoTcp.get();
@@ -3129,8 +3896,27 @@ public final class StreamSetupProbe {
                         if (!awaitTcpPublish && !st.isEncryptedVideoPendingCipher(tcpSock) && cachedTargetAddr != null) {
                             java.net.DatagramSocket loopUdp = selectFallbackUdpIfNoTcp(st.activeVideoUdp, tcpSock, st.localIp, log);
                             VideoStreamCipher loopCipher = (tcpSock != null) ? st.activeVideoCipher.get() : null;
+                            if (st.pendingUnborrowRefresh.compareAndSet(true, false)) {
+                                if (st.videoSource != null) {
+                                    try { st.videoSource.prepareKeyFrameRefresh(); } catch (Throwable ignored) {}
+                                }
+                                if (loopCipher != null && loopCipher.matchesSocket(tcpSock) && loopCipher.hasSentCodecConfig()) {
+                                    H264VideoStreamer.injectCodecConfigRefresh(
+                                        tcpSock, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, log, loopCipher);
+                                } else {
+                                    H264VideoStreamer.injectCodecConfigFromSource(
+                                        loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, log, loopCipher);
+                                }
+                                int unborrowIdr = H264VideoStreamer.injectKeyFrameFromSource(
+                                    loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, log, loopCipher);
+                                if (unborrowIdr > 0) {
+                                    sentNals += unborrowIdr;
+                                    realFramesSent++;
+                                }
+                            }
                             for (int drainBurst = 0; drainBurst < 4
-                                    && !pumpStop.get() && !canceled.getAsBoolean() && !st.controlClosed.get(); drainBurst++) {
+                                    && !pumpStop.get() && !canceled.getAsBoolean() && !st.controlClosed.get()
+                                    && !st.screenBorrowed.get(); drainBurst++) {
                                 if (loopCipher == null ? (videoPolls % 10L == 0L) : !loopCipher.hasSentCodecConfig()) {
                                     ProbeSession.Log cfgLog = (loopCipher != null && !loopCipher.hasSentCodecConfig()) ? log : null;
                                     H264VideoStreamer.injectCodecConfigFromSource(
@@ -3166,21 +3952,23 @@ public final class StreamSetupProbe {
                                         }
                                     }
                                 }
-                                if (realFramesSent == 1L || realFramesSent % 300L == 0L) {
-                                    nextIdleLogMs = System.currentTimeMillis() + 10000L;
+                                if (realFramesSent == 1L || realFramesSent == 300L || realFramesSent % 1800L == 0L) {
+                                    nextIdleLogMs = System.currentTimeMillis() + 60_000L;
                                     log.event("VIDEO_STREAM_PUMPING",
                                         "视频推流管线持续活跃: realSent=" + realFramesSent + " polls=" + videoPolls
                                         + " (实时推流)，帧源=" + st.videoStream.describe()
+                                        + ", vfr=" + queryVfrTierLabel()
                                         + ", target=" + targetHost + ":" + pumpPort
                                         + ", fallbackUdp=" + st.fallbackUdpStreamActive.get()
                                         + ", 累计发送(含心跳/配置) " + VideoSendStats.summary());
                                 }
                             }
                             if (sentNals == 0 && now >= nextIdleLogMs) {
-                                nextIdleLogMs = now + 10000L;
+                                nextIdleLogMs = now + 60_000L;
                                 log.event("VIDEO_STREAM_PUMPING",
                                     "视频推流管线持续活跃: realSent=" + realFramesSent + " polls=" + videoPolls
                                     + " (静态保活等待新帧)，帧源=" + st.videoStream.describe()
+                                    + ", vfr=" + queryVfrTierLabel()
                                     + ", target=" + targetHost + ":" + pumpPort
                                     + ", fallbackUdp=" + st.fallbackUdpStreamActive.get()
                                     + ", 累计发送(含心跳/配置) " + VideoSendStats.summary());
@@ -3189,8 +3977,9 @@ public final class StreamSetupProbe {
                     } catch (Exception ignored) {}
                 }
                 if (sentNals == 0) {
-                    long idleSleepMs = (st.videoStream != null && st.videoStream.describe().startsWith("mediacodec:"))
-                        ? DaemonRecoveryPolicy.VIDEO_PUMP_IDLE_SLEEP_MS : 10L;
+                    long idleSleepMs = borrowedPause ? 25L
+                        : ((st.videoStream != null && st.videoStream.describe().startsWith("mediacodec:"))
+                            ? DaemonRecoveryPolicy.VIDEO_PUMP_IDLE_SLEEP_MS : 10L);
                     try {
                         Thread.sleep(idleSleepMs);
                     } catch (InterruptedException ie) {

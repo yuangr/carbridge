@@ -9,9 +9,13 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
+import android.media.browse.MediaBrowser;
 import android.media.session.MediaController;
+import android.media.session.MediaSession;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.KeyEvent;
@@ -19,7 +23,9 @@ import android.view.KeyEvent;
 import dev.carbridge.probe.domain.MediaControlPolicy;
 import dev.carbridge.probe.domain.MusicLyricsHelper;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -48,6 +54,10 @@ public final class CarMediaSessionTracker {
         public final long durationMs;
         public final long positionMs;
         public final String lyricLine;
+        public final long nextLyricDelayMs;
+        public final String lyricSource;
+        /** 5-line lyric window centered on current line: {@code [prev2, prev1, current, next1, next2]}. */
+        public final String[] lyricWindow;
 
         public NowPlayingSnapshot(
                 boolean hasAccess,
@@ -62,7 +72,8 @@ public final class CarMediaSessionTracker {
                 long durationMs,
                 long positionMs) {
             this(hasAccess, hasSession, packageName, appLabel, title, artist, album,
-                buildTrackKey(packageName, title, artist, album), albumArt, isPlaying, durationMs, positionMs, "");
+                buildTrackKey(packageName, title, artist, album), albumArt, isPlaying, durationMs, positionMs,
+                "", -1L, "");
         }
 
         public NowPlayingSnapshot(
@@ -79,7 +90,7 @@ public final class CarMediaSessionTracker {
                 long durationMs,
                 long positionMs) {
             this(hasAccess, hasSession, packageName, appLabel, title, artist, album,
-                trackKey, albumArt, isPlaying, durationMs, positionMs, "");
+                trackKey, albumArt, isPlaying, durationMs, positionMs, "", -1L, "");
         }
 
         public NowPlayingSnapshot(
@@ -96,6 +107,48 @@ public final class CarMediaSessionTracker {
                 long durationMs,
                 long positionMs,
                 String lyricLine) {
+            this(hasAccess, hasSession, packageName, appLabel, title, artist, album,
+                trackKey, albumArt, isPlaying, durationMs, positionMs, lyricLine, -1L, "");
+        }
+
+        public NowPlayingSnapshot(
+                boolean hasAccess,
+                boolean hasSession,
+                String packageName,
+                String appLabel,
+                String title,
+                String artist,
+                String album,
+                String trackKey,
+                Bitmap albumArt,
+                boolean isPlaying,
+                long durationMs,
+                long positionMs,
+                String lyricLine,
+                long nextLyricDelayMs,
+                String lyricSource) {
+            this(hasAccess, hasSession, packageName, appLabel, title, artist, album,
+                trackKey, albumArt, isPlaying, durationMs, positionMs,
+                lyricLine, nextLyricDelayMs, lyricSource, null);
+        }
+
+        public NowPlayingSnapshot(
+                boolean hasAccess,
+                boolean hasSession,
+                String packageName,
+                String appLabel,
+                String title,
+                String artist,
+                String album,
+                String trackKey,
+                Bitmap albumArt,
+                boolean isPlaying,
+                long durationMs,
+                long positionMs,
+                String lyricLine,
+                long nextLyricDelayMs,
+                String lyricSource,
+                String[] lyricWindow) {
             this.hasAccess = hasAccess;
             this.hasSession = hasSession;
             this.packageName = packageName != null ? packageName : "";
@@ -109,6 +162,15 @@ public final class CarMediaSessionTracker {
             this.durationMs = Math.max(0L, durationMs);
             this.positionMs = Math.max(0L, positionMs);
             this.lyricLine = lyricLine != null ? lyricLine : "";
+            this.nextLyricDelayMs = nextLyricDelayMs;
+            this.lyricSource = lyricSource != null ? lyricSource : "";
+            String[] win = new String[] { "", "", this.lyricLine, "", "" };
+            if (lyricWindow != null && lyricWindow.length == 5) {
+                for (int i = 0; i < 5; i++) {
+                    win[i] = lyricWindow[i] != null ? lyricWindow[i] : "";
+                }
+            }
+            this.lyricWindow = win;
         }
     }
 
@@ -117,23 +179,210 @@ public final class CarMediaSessionTracker {
     private static final int IAP2_ARTWORK_MAX_BYTES = 262_144;
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile String lastActiveMediaPackage = "";
+    private static volatile long lastPlayingElapsedMs = 0L;
     private static final ConcurrentHashMap<String, String> APP_LABEL_CACHE = new ConcurrentHashMap<>();
     private static final Object IAP2_ART_CACHE_LOCK = new Object();
     private static String cachedIap2ArtTrackKey = "";
     private static byte[] cachedIap2ArtJpeg = null;
 
-    private static final long NOTIF_LYRIC_TTL_MS = 12_000L;
+    private static final long NOTIF_LYRIC_TTL_MS = 20_000L;
+    private static final int MAX_CACHED_LRC_TRACKS = 8;
+    private static final long NETEASE_BROWSER_RETRY_COOLDOWN_MS = 5_000L;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final Object NETEASE_BROWSER_LOCK = new Object();
+    private static MediaBrowser neteaseLyricsBrowser = null;
+    private static boolean neteaseBrowserActive = false;
+    private static int neteaseBrowserEpoch = 0;
+    private static long lastNeteaseBrowserFailElapsedMs = 0L;
+
+    private static final class CachedTimedLrc {
+        final NavigableMap<Long, String> map;
+        final String source;
+        CachedTimedLrc(NavigableMap<Long, String> map, String source) {
+            this.map = map;
+            this.source = source;
+        }
+    }
+
+    private static final class ResolvedLyric {
+        static final String[] EMPTY_WINDOW = new String[] { "", "", "", "", "" };
+        static final ResolvedLyric EMPTY = new ResolvedLyric("", -1L, "none", 0, "", EMPTY_WINDOW);
+        final String line;
+        final long nextDelayMs;
+        final String source;
+        final int lineCount;
+        final String metaDiag;
+        final String[] window;
+        ResolvedLyric(String line, long nextDelayMs, String source, int lineCount) {
+            this(line, nextDelayMs, source, lineCount, "", null);
+        }
+        ResolvedLyric(String line, long nextDelayMs, String source, int lineCount, String metaDiag) {
+            this(line, nextDelayMs, source, lineCount, metaDiag, null);
+        }
+        ResolvedLyric(
+                String line,
+                long nextDelayMs,
+                String source,
+                int lineCount,
+                String metaDiag,
+                String[] window) {
+            this.line = line != null ? line : "";
+            this.nextDelayMs = nextDelayMs;
+            this.source = source != null ? source : "none";
+            this.lineCount = lineCount;
+            this.metaDiag = metaDiag != null ? metaDiag : "";
+            if (window != null && window.length == 5) {
+                this.window = window;
+            } else {
+                this.window = new String[] { "", "", this.line, "", "" };
+            }
+        }
+    }
+
     private static final Object LYRIC_LOCK = new Object();
-    private static String cachedLrcTrackKey = "";
-    private static NavigableMap<Long, String> cachedTimedLrc = null;
+    private static final LinkedHashMap<String, CachedTimedLrc> TIMED_LRC_CACHE =
+        new LinkedHashMap<String, CachedTimedLrc>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, CachedTimedLrc> eldest) {
+                return size() > MAX_CACHED_LRC_TRACKS;
+            }
+        };
+    private static final LinkedHashMap<String, String> RECENT_RAW_LRC_OWNERS =
+        new LinkedHashMap<String, String>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                return size() > MAX_CACHED_LRC_TRACKS;
+            }
+        };
     private static String liveNotifLyricPkg = "";
     private static String liveNotifLyricText = "";
+    private static MediaSession.Token liveNotifLyricToken = null;
+    private static String liveNotifLyricTitle = "";
     private static long liveNotifLyricElapsedMs = 0L;
     private static String notifTimedLrcPkg = "";
     private static NavigableMap<Long, String> notifTimedLrc = null;
+    private static int loggedLyricSessionGen = -1;
+    private static String loggedLyricOwnerKey = "";
+    private static String loggedLyricSource = "";
+
+    private static void syncNeteaseLyricsBrowser(Context ctx, String activePkg) {
+        boolean shouldConnect = ctx != null
+            && CarDisplayController.isVirtualDisplaySessionMounted()
+            && MusicLyricsHelper.PKG_NETEASE_CLOUDMUSIC.equals(activePkg);
+        if (!shouldConnect) {
+            disconnectNeteaseLyricsBrowser();
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        final long now = SystemClock.elapsedRealtime();
+        final int epoch;
+        synchronized (NETEASE_BROWSER_LOCK) {
+            if (neteaseBrowserActive) return;
+            if (lastNeteaseBrowserFailElapsedMs > 0L
+                    && (now - lastNeteaseBrowserFailElapsedMs) < NETEASE_BROWSER_RETRY_COOLDOWN_MS) {
+                return;
+            }
+            neteaseBrowserActive = true;
+            epoch = ++neteaseBrowserEpoch;
+        }
+        // Lightweight UCarService connection unlocks ucar.media.metadata.LYRICS_WHOLE; never browse/subscribe.
+        MAIN_HANDLER.post(() -> {
+            synchronized (NETEASE_BROWSER_LOCK) {
+                if (!neteaseBrowserActive || neteaseBrowserEpoch != epoch) return;
+            }
+            MediaBrowser browser = null;
+            try {
+                final int myEpoch = epoch;
+                ComponentName cn = new ComponentName(
+                    MusicLyricsHelper.PKG_NETEASE_CLOUDMUSIC,
+                    MusicLyricsHelper.NETEASE_UCAR_SERVICE);
+                browser = new MediaBrowser(appCtx, cn, new MediaBrowser.ConnectionCallback() {
+                    @Override
+                    public void onConnected() {
+                        synchronized (NETEASE_BROWSER_LOCK) {
+                            if (neteaseBrowserEpoch != myEpoch || !neteaseBrowserActive) return;
+                        }
+                        notifyChanged();
+                        MAIN_HANDLER.postDelayed(CarMediaSessionTracker::notifyChanged, 600L);
+                    }
+
+                    @Override
+                    public void onConnectionSuspended() {
+                        handleNeteaseBrowserFailure(myEpoch);
+                    }
+
+                    @Override
+                    public void onConnectionFailed() {
+                        handleNeteaseBrowserFailure(myEpoch);
+                    }
+                }, null);
+                synchronized (NETEASE_BROWSER_LOCK) {
+                    if (neteaseBrowserEpoch != myEpoch || !neteaseBrowserActive) {
+                        return;
+                    }
+                    neteaseLyricsBrowser = browser;
+                }
+                browser.connect();
+            } catch (Throwable ignored) {
+                if (browser != null) {
+                    try { browser.disconnect(); } catch (Throwable ignoredDisconnect) {}
+                }
+                handleNeteaseBrowserFailure(epoch);
+            }
+        });
+    }
+
+    private static void handleNeteaseBrowserFailure(int epoch) {
+        MediaBrowser toClose = null;
+        synchronized (NETEASE_BROWSER_LOCK) {
+            if (neteaseBrowserEpoch != epoch) return;
+            lastNeteaseBrowserFailElapsedMs = SystemClock.elapsedRealtime();
+            neteaseBrowserActive = false;
+            toClose = neteaseLyricsBrowser;
+            neteaseLyricsBrowser = null;
+        }
+        if (toClose != null) {
+            final MediaBrowser closing = toClose;
+            MAIN_HANDLER.post(() -> {
+                try { closing.disconnect(); } catch (Throwable ignored) {}
+            });
+        }
+    }
+
+    /** Disconnects the lightweight NetEase {@code UCarService} lyric browser if connected. */
+    public static void disconnectNeteaseLyricsBrowser() {
+        final MediaBrowser toClose;
+        synchronized (NETEASE_BROWSER_LOCK) {
+            if (!neteaseBrowserActive && neteaseLyricsBrowser == null) return;
+            neteaseBrowserEpoch++;
+            neteaseBrowserActive = false;
+            toClose = neteaseLyricsBrowser;
+            neteaseLyricsBrowser = null;
+        }
+        if (toClose != null) {
+            Runnable disconnectTask = () -> {
+                try { toClose.disconnect(); } catch (Throwable ignored) {}
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                disconnectTask.run();
+            } else {
+                MAIN_HANDLER.post(disconnectTask);
+            }
+        }
+    }
 
     /** Called by {@link CarMediaNotificationListener} when a player posts a lyric update. */
     public static void updateNotificationLyric(String packageName, String rawText, boolean isTimedLrc) {
+        updateNotificationLyric(packageName, rawText, isTimedLrc, null, "");
+    }
+
+    /** Called by {@link CarMediaNotificationListener} with optional session token scoping. */
+    public static void updateNotificationLyric(
+            String packageName,
+            String rawText,
+            boolean isTimedLrc,
+            MediaSession.Token token,
+            String notifTitle) {
         if (packageName == null || packageName.isEmpty() || rawText == null || rawText.isEmpty()) return;
         synchronized (LYRIC_LOCK) {
             if (isTimedLrc) {
@@ -145,59 +394,173 @@ public final class CarMediaSessionTracker {
             } else {
                 liveNotifLyricPkg = packageName;
                 liveNotifLyricText = rawText;
+                liveNotifLyricToken = token;
+                liveNotifLyricTitle = notifTitle != null ? notifTitle : "";
                 liveNotifLyricElapsedMs = SystemClock.elapsedRealtime();
             }
         }
     }
 
-    private static String resolveActiveLyricLine(
-            String pkg, String trackKey, String title, String artist,
-            MediaMetadata meta, boolean playing, long posMs) {
-        if (!playing || pkg == null || pkg.isEmpty()) return "";
-        // 1. Check MediaMetadata timed LRC fields
-        if (meta != null && trackKey != null && !trackKey.isEmpty()) {
-            NavigableMap<Long, String> map = null;
-            synchronized (LYRIC_LOCK) {
-                if (trackKey.equals(cachedLrcTrackKey)) {
-                    map = cachedTimedLrc;
+    private static ResolvedLyric resolveActiveLyric(
+            String pkg,
+            String ownerKey,
+            String title,
+            String artist,
+            MediaMetadata meta,
+            MediaSession.Token mcToken,
+            boolean playing,
+            long posMs,
+            float playbackSpeed,
+            long durationMs) {
+        if (!playing || pkg == null || pkg.isEmpty()) return ResolvedLyric.EMPTY;
+        boolean cacheHit = false;
+        boolean staleReuse = false;
+        boolean ucarKeyPresent = false;
+        int ucarLen = 0;
+        boolean ucarTimed = false;
+        int anyMetaLen = 0;
+        boolean anyMetaTimed = false;
+        int parsedLines = 0;
+        boolean ucarBrowserConn = false;
+        synchronized (NETEASE_BROWSER_LOCK) {
+            ucarBrowserConn = neteaseLyricsBrowser != null && neteaseLyricsBrowser.isConnected();
+        }
+        if (meta != null) {
+            String ucarVal = safeMetaStr(meta, "ucar.media.metadata.LYRICS_WHOLE");
+            if (ucarVal != null && !ucarVal.isEmpty()) {
+                ucarKeyPresent = true;
+                ucarLen = ucarVal.length();
+                ucarTimed = MusicLyricsHelper.looksLikeTimedLrc(ucarVal);
+            }
+            for (String key : MusicLyricsHelper.METADATA_LYRIC_KEYS) {
+                String val = safeMetaStr(meta, key);
+                if (val != null && val.length() > anyMetaLen) {
+                    anyMetaLen = val.length();
+                    anyMetaTimed = MusicLyricsHelper.looksLikeTimedLrc(val);
                 }
             }
-            if (map == null) {
+        }
+        // 1. Check retained per-track LRU cache or MediaMetadata timed LRC fields
+        if (ownerKey != null && !ownerKey.isEmpty()) {
+            CachedTimedLrc cached;
+            synchronized (LYRIC_LOCK) {
+                cached = TIMED_LRC_CACHE.get(ownerKey);
+            }
+            cacheHit = (cached != null);
+            if (cached == null && meta != null) {
                 String rawLrc = null;
+                String matchedSource = "meta_lrc";
                 for (String key : MusicLyricsHelper.METADATA_LYRIC_KEYS) {
                     String candidate = safeMetaStr(meta, key);
                     if (MusicLyricsHelper.looksLikeTimedLrc(candidate)) {
                         rawLrc = candidate;
+                        matchedSource = "ucar.media.metadata.LYRICS_WHOLE".equals(key)
+                            ? "ucar_lrc" : "meta_lrc";
                         break;
                     }
                 }
                 if (rawLrc != null) {
-                    map = MusicLyricsHelper.parseLrc(rawLrc);
                     synchronized (LYRIC_LOCK) {
-                        cachedLrcTrackKey = trackKey;
-                        cachedTimedLrc = map;
+                        String priorOwner = RECENT_RAW_LRC_OWNERS.get(rawLrc);
+                        staleReuse = priorOwner != null
+                            && !MusicLyricsHelper.isSameTrackOwnerKey(priorOwner, ownerKey);
+                    }
+                    if (!staleReuse) {
+                        NavigableMap<Long, String> parsed = MusicLyricsHelper.parseLrc(rawLrc);
+                        parsedLines = parsed.size();
+                        if (!parsed.isEmpty()) {
+                            cached = new CachedTimedLrc(parsed, matchedSource);
+                            synchronized (LYRIC_LOCK) {
+                                RECENT_RAW_LRC_OWNERS.put(rawLrc, ownerKey);
+                                TIMED_LRC_CACHE.put(ownerKey, cached);
+                            }
+                        }
                     }
                 }
             }
-            if (map != null && !map.isEmpty()) {
-                String line = MusicLyricsHelper.resolveLyricAtPosition(map, posMs);
-                if (!line.isEmpty()) return line;
+            if (cached != null && !cached.map.isEmpty()) {
+                String[] win = MusicLyricsHelper.resolveLyricWindowAtPosition(cached.map, posMs);
+                String line = win[2];
+                long delay = MusicLyricsHelper.nextLyricChangeDelayMs(
+                    cached.map, posMs, playbackSpeed, durationMs);
+                String diag = "hasMeta=" + (meta != null) + " cacheHit=" + cacheHit
+                    + " ucarConn=" + ucarBrowserConn + " ucarKey=" + ucarKeyPresent
+                    + " ucarLen=" + ucarLen + " ucarTimed=" + ucarTimed
+                    + " metaLen=" + anyMetaLen + " metaTimed=" + anyMetaTimed
+                    + " staleReuse=" + staleReuse + " parsed=" + parsedLines;
+                return new ResolvedLyric(line, delay, cached.source, cached.map.size(), diag, win);
+            }
+        }
+        String diag = "hasMeta=" + (meta != null) + " cacheHit=" + cacheHit
+            + " ucarConn=" + ucarBrowserConn + " ucarKey=" + ucarKeyPresent
+            + " ucarLen=" + ucarLen + " ucarTimed=" + ucarTimed
+            + " metaLen=" + anyMetaLen + " metaTimed=" + anyMetaTimed
+            + " staleReuse=" + staleReuse + " parsed=" + parsedLines;
+        // 1b. Single-line live lyric in MediaMetadata (e.g. NetEase ucar.media.metadata.LYRICS_LINE)
+        if (meta != null) {
+            for (String key : MusicLyricsHelper.METADATA_SINGLE_LINE_LYRIC_KEYS) {
+                String rawLine = safeMetaStr(meta, key);
+                if (rawLine == null || rawLine.isEmpty()) continue;
+                String clean = MusicLyricsHelper.sanitizeSingleLineLyric(rawLine, title, artist);
+                if (!clean.isEmpty()) {
+                    String src = "ucar.media.metadata.LYRICS_LINE".equals(key)
+                        ? "ucar_line" : "meta_line";
+                    return new ResolvedLyric(clean, 1_000L, src, 1, diag);
+                }
             }
         }
         // 2. Check timed LRC or single-line live lyric from NotificationListenerService
         long now = SystemClock.elapsedRealtime();
         synchronized (LYRIC_LOCK) {
             if (pkg.equals(notifTimedLrcPkg) && notifTimedLrc != null && !notifTimedLrc.isEmpty()) {
-                String line = MusicLyricsHelper.resolveLyricAtPosition(notifTimedLrc, posMs);
-                if (!line.isEmpty()) return line;
+                String[] win = MusicLyricsHelper.resolveLyricWindowAtPosition(notifTimedLrc, posMs);
+                String line = win[2];
+                long delay = MusicLyricsHelper.nextLyricChangeDelayMs(
+                    notifTimedLrc, posMs, playbackSpeed, durationMs);
+                return new ResolvedLyric(line, delay, "notif_lrc", notifTimedLrc.size(), diag, win);
             }
             if (pkg.equals(liveNotifLyricPkg) && !liveNotifLyricText.isEmpty()
                     && (now - liveNotifLyricElapsedMs) >= 0L
                     && (now - liveNotifLyricElapsedMs) <= NOTIF_LYRIC_TTL_MS) {
-                return MusicLyricsHelper.sanitizeSingleLineLyric(liveNotifLyricText, title, artist);
+                boolean tokenOk = (liveNotifLyricToken == null || mcToken == null
+                    || liveNotifLyricToken.equals(mcToken));
+                if (tokenOk) {
+                    String effTitle = (title != null && !title.isEmpty()) ? title : liveNotifLyricTitle;
+                    String clean = MusicLyricsHelper.sanitizeSingleLineLyric(
+                        liveNotifLyricText, effTitle, artist);
+                    if (!clean.isEmpty()) {
+                        return new ResolvedLyric(clean, -1L, "notif_live", 1, diag);
+                    }
+                }
             }
         }
-        return "";
+        return new ResolvedLyric("", -1L, "none", 0, diag);
+    }
+
+    private static void logLyricSourceIfChanged(String pkg, String ownerKey, ResolvedLyric resolved) {
+        if (!CarDisplayController.isVirtualDisplaySessionMounted()) return;
+        int gen = CarDisplayController.getSessionGeneration();
+        boolean shouldLog;
+        synchronized (LYRIC_LOCK) {
+            shouldLog = (loggedLyricSessionGen != gen)
+                || !ownerKey.equals(loggedLyricOwnerKey)
+                || !resolved.source.equals(loggedLyricSource);
+            if (shouldLog) {
+                loggedLyricSessionGen = gen;
+                loggedLyricOwnerKey = ownerKey;
+                loggedLyricSource = resolved.source;
+            }
+        }
+        if (shouldLog) {
+            CarDisplayController.logSessionEvent(
+                "MEDIA_LYRIC_SOURCE",
+                "pkg=" + pkg + " source=" + resolved.source + " lines=" + resolved.lineCount);
+            if (!resolved.metaDiag.isEmpty()) {
+                CarDisplayController.logSessionEvent(
+                    "MEDIA_LYRIC_META_DIAG",
+                    "pkg=" + pkg + " source=" + resolved.source + " " + resolved.metaDiag);
+            }
+        }
     }
 
     private static String buildTrackKey(String pkg, String title, String artist, String album) {
@@ -256,11 +619,15 @@ public final class CarMediaSessionTracker {
             MediaController fallback = null;
             for (MediaController mc : list) {
                 if (mc == null) continue;
+                String mcPkg = mc.getPackageName();
+                if (MediaControlPolicy.isNonMusicSystemPackage(mcPkg)) continue;
                 PlaybackState ps = mc.getPlaybackState();
                 MediaMetadata meta = mc.getMetadata();
                 if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) {
-                    String p = mc.getPackageName();
-                    if (p != null && !p.isEmpty()) lastActiveMediaPackage = p;
+                    if (mcPkg != null && !mcPkg.isEmpty()) {
+                        lastActiveMediaPackage = mcPkg;
+                        AppPreferences.saveLastMediaPackage(ctx, mcPkg);
+                    }
                     return mc;
                 }
                 if (fallback == null && meta != null) {
@@ -270,10 +637,21 @@ public final class CarMediaSessionTracker {
                     }
                 }
             }
-            MediaController chosen = fallback != null ? fallback : list.get(0);
+            MediaController chosen = fallback;
+            if (chosen == null) {
+                for (MediaController mc : list) {
+                    if (mc != null && !MediaControlPolicy.isNonMusicSystemPackage(mc.getPackageName())) {
+                        chosen = mc;
+                        break;
+                    }
+                }
+            }
             if (chosen != null) {
                 String p = chosen.getPackageName();
-                if (p != null && !p.isEmpty()) lastActiveMediaPackage = p;
+                if (p != null && !p.isEmpty()) {
+                    lastActiveMediaPackage = p;
+                    AppPreferences.saveLastMediaPackage(ctx, p);
+                }
             }
             return chosen;
         } catch (SecurityException se) {
@@ -334,6 +712,9 @@ public final class CarMediaSessionTracker {
         String trackKey = buildTrackKey(pkg, title, artist, album);
         long duration = meta != null ? meta.getLong(MediaMetadata.METADATA_KEY_DURATION) : 0L;
         boolean playing = state != null && state.getState() == PlaybackState.STATE_PLAYING;
+        if (playing) {
+            lastPlayingElapsedMs = SystemClock.elapsedRealtime();
+        }
         long pos = 0L;
         if (state != null) {
             pos = Math.max(0L, state.getPosition());
@@ -406,6 +787,7 @@ public final class CarMediaSessionTracker {
         }
 
         String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
+        syncNeteaseLyricsBrowser(ctx, pkg);
         String appLabel = resolveAppLabel(ctx, pkg);
         MediaMetadata meta = mc.getMetadata();
         PlaybackState state = mc.getPlaybackState();
@@ -418,6 +800,7 @@ public final class CarMediaSessionTracker {
             safeMetaStr(meta, MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
             safeMetaStr(meta, MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)) : "";
         String album = meta != null ? safeMetaStr(meta, MediaMetadata.METADATA_KEY_ALBUM) : "";
+        String mediaId = meta != null ? safeMetaStr(meta, MediaMetadata.METADATA_KEY_MEDIA_ID) : "";
         String trackKey = buildTrackKey(pkg, title, artist, album);
 
         Bitmap art = null;
@@ -437,14 +820,16 @@ public final class CarMediaSessionTracker {
         }
         long duration = meta != null ? meta.getLong(MediaMetadata.METADATA_KEY_DURATION) : 0L;
         boolean playing = state != null && state.getState() == PlaybackState.STATE_PLAYING;
+        if (playing) {
+            lastPlayingElapsedMs = SystemClock.elapsedRealtime();
+        }
+        float speed = (state != null && state.getPlaybackSpeed() > 0f) ? state.getPlaybackSpeed() : 1.0f;
         long pos = 0L;
         if (state != null) {
             pos = Math.max(0L, state.getPosition());
             if (playing && state.getLastPositionUpdateTime() > 0L) {
                 long delta = SystemClock.elapsedRealtime() - state.getLastPositionUpdateTime();
                 if (delta > 0L) {
-                    float speed = state.getPlaybackSpeed();
-                    if (speed <= 0f) speed = 1.0f;
                     pos += Math.round(delta * speed);
                 }
             }
@@ -453,13 +838,20 @@ public final class CarMediaSessionTracker {
             }
         }
         boolean hasContent = !title.isEmpty() || art != null;
-        String lyricLine = hasContent
-            ? resolveActiveLyricLine(pkg, trackKey, title, artist, meta, playing, pos)
-            : "";
+        ResolvedLyric resolved = ResolvedLyric.EMPTY;
+        if (hasContent && playing) {
+            String ownerKey = MusicLyricsHelper.buildLyricOwnerKey(pkg, title, artist, album, mediaId, duration);
+            MediaSession.Token mcToken = null;
+            try { mcToken = mc.getSessionToken(); } catch (Throwable ignored) {}
+            resolved = resolveActiveLyric(
+                pkg, ownerKey, title, artist, meta, mcToken, playing, pos, speed, duration);
+            logLyricSourceIfChanged(pkg, ownerKey, resolved);
+        }
         return new NowPlayingSnapshot(
             true, hasContent, pkg, appLabel,
             title.isEmpty() ? appLabel : title,
-            artist, album, trackKey, art, playing, duration, pos, lyricLine);
+            artist, album, trackKey, art, playing, duration, pos,
+            resolved.line, resolved.nextDelayMs, resolved.source, resolved.window);
     }
 
     private static Bitmap scaleAlbumArtIfNeeded(Bitmap src, int maxDimPx) {
@@ -495,11 +887,35 @@ public final class CarMediaSessionTracker {
         dispatchCommand(ctx, MediaControlPolicy.Command.PAUSE, KeyEvent.KEYCODE_MEDIA_PAUSE);
     }
 
+    /** Returns true if a tracked media session reported {@code STATE_PLAYING} within {@code windowMs}. */
+    public static boolean wasRecentlyPlaying(long windowMs) {
+        long last = lastPlayingElapsedMs;
+        return last > 0L && windowMs > 0L && (SystemClock.elapsedRealtime() - last) <= windowMs;
+    }
+
+    /** Returns true if a media session is actively playing (falling back to {@link AudioManager#isMusicActive()}). */
+    public static boolean isCurrentlyPlaying(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            NowPlayingSnapshot snap = queryNowPlayingMetadataOnly(ctx);
+            if (snap != null && snap.isPlaying) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            return am != null && am.isMusicActive();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Pauses any currently playing media sessions (never toggles/starts paused playback).
      * Returns a non-empty summary when a pause action was dispatched, or empty string otherwise.
      */
     public static String pauseAllPlaying(Context ctx) {
+        disconnectNeteaseLyricsBrowser();
         if (ctx == null) return "";
         int pausedCount = 0;
         StringBuilder pkgs = new StringBuilder();
@@ -574,6 +990,119 @@ public final class CarMediaSessionTracker {
             }
         } catch (Throwable ignored) {}
         return "";
+    }
+
+    /**
+     * Tiered auto-resume when a CarPlay session enters STREAMING:
+     * 1) Skip if audio/session is already playing.
+     * 2) Resume an existing paused MediaController directly (or via its notification action).
+     * 3) Dispatch system-level {@code KEYCODE_MEDIA_PLAY} and verify playback started.
+     * 4) Send targeted {@code ACTION_MEDIA_BUTTON} to the persisted last music app package.
+     */
+    public static String autoResumePlayback(Context ctx) {
+        if (ctx == null) return "no_context";
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null && am.isMusicActive()) {
+                return "already_playing:audio";
+            }
+        } catch (Throwable ignored) {}
+
+        MediaController mc = resolveBestController(ctx);
+        if (mc != null) {
+            String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
+            try {
+                PlaybackState ps = mc.getPlaybackState();
+                if (ps != null && (ps.getState() == PlaybackState.STATE_PLAYING
+                        || ps.getState() == PlaybackState.STATE_BUFFERING)) {
+                    return "already_playing:" + pkg;
+                }
+            } catch (Throwable ignored) {}
+            String tag = safeControllerTag(mc);
+            if (MediaControlPolicy.prefersNotificationOrSystemKey(pkg, tag)) {
+                if (CarMediaNotificationListener.dispatchMediaNotificationAction(
+                        pkg, MediaControlPolicy.Command.PLAY)) {
+                    return "notif_play:" + pkg;
+                }
+                if (CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)) {
+                    return "daemon_play:" + pkg;
+                }
+                if (dispatchMediaButtonToController(mc, KeyEvent.KEYCODE_MEDIA_PLAY)) {
+                    return "media_btn:" + pkg;
+                }
+            }
+            try {
+                mc.getTransportControls().play();
+                return "controller_play:" + pkg;
+            } catch (Throwable ignored) {}
+        }
+
+        boolean sysSent = CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY);
+        if (sysSent) {
+            try {
+                Thread.sleep(220L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            if (isAnyMediaPlaying(ctx)) {
+                return "system_key";
+            }
+        }
+
+        String targetPkg = lastActiveMediaPackage;
+        if (targetPkg == null || targetPkg.isEmpty()
+                || MediaControlPolicy.isNonMusicSystemPackage(targetPkg)) {
+            targetPkg = AppPreferences.loadLastMediaPackage(ctx);
+        }
+        if (MediaControlPolicy.isNonMusicSystemPackage(targetPkg)) {
+            targetPkg = "";
+        }
+        if (targetPkg != null && !targetPkg.isEmpty()) {
+            if (sendTargetedMediaButtonPlay(ctx, targetPkg)) {
+                return "targeted_broadcast:" + targetPkg;
+            }
+        }
+        CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY);
+        return sysSent ? "system_key_unverified" : "fallback_key";
+    }
+
+    private static boolean isAnyMediaPlaying(Context ctx) {
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null && am.isMusicActive()) return true;
+        } catch (Throwable ignored) {}
+        MediaController mc = resolveBestController(ctx);
+        if (mc != null) {
+            try {
+                PlaybackState ps = mc.getPlaybackState();
+                if (ps != null && (ps.getState() == PlaybackState.STATE_PLAYING
+                        || ps.getState() == PlaybackState.STATE_BUFFERING)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static boolean sendTargetedMediaButtonPlay(Context ctx, String pkg) {
+        if (ctx == null || pkg == null || pkg.isEmpty()) return false;
+        try {
+            long now = SystemClock.uptimeMillis();
+            android.content.Intent down = new android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON);
+            down.setPackage(pkg);
+            down.putExtra(android.content.Intent.EXTRA_KEY_EVENT,
+                new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0));
+            ctx.sendBroadcast(down);
+
+            android.content.Intent up = new android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON);
+            up.setPackage(pkg);
+            up.putExtra(android.content.Intent.EXTRA_KEY_EVENT,
+                new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0));
+            ctx.sendBroadcast(up);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static void skipNext(Context ctx) {
@@ -651,6 +1180,11 @@ public final class CarMediaSessionTracker {
             } catch (Throwable ignored) {}
         }
 
+        if (command == MediaControlPolicy.Command.PLAY_PAUSE
+                || command == MediaControlPolicy.Command.PLAY) {
+            return autoResumePlayback(ctx);
+        }
+
         if (CarDisplayController.dispatchSystemMediaKey(fallbackKeyCode)) {
             return "daemon_key:none";
         }
@@ -683,7 +1217,9 @@ public final class CarMediaSessionTracker {
     private static String safeMetaStr(MediaMetadata meta, String key) {
         try {
             CharSequence cs = meta.getText(key);
-            return cs != null ? cs.toString().trim() : "";
+            if (cs != null) return cs.toString().trim();
+            String s = meta.getString(key);
+            return s != null ? s.trim() : "";
         } catch (Throwable ignored) {
             return "";
         }

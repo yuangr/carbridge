@@ -45,7 +45,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
     private static final int BIT_RATE = 192_000;
     private static final int OPUS_NAV_BIT_RATE = 64_000;
     private static final int FRAME_PCM_BYTES = SAMPLES_PER_FRAME * CHANNEL_COUNT * 2;
-    private static final int ENCODED_QUEUE_CAPACITY = 24;
+    private static final int ENCODED_QUEUE_CAPACITY = 16;
     private static final String MIME = "audio/mp4a-latm";
 
     private final AudioRecord audioRecord;
@@ -246,7 +246,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
         try {
             int minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            int bufSize = Math.max(Math.max(minBuf, 8192), FRAME_PCM_BYTES * 8);
+            int bufSize = Math.max(minBuf, FRAME_PCM_BYTES * 6);
             AudioFormat af = new AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(SAMPLE_RATE)
@@ -645,12 +645,23 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
 
     @Override
     public void release() {
+        releaseInternal(true);
+    }
+
+    @Override
+    public void releaseForTelephonyHandoff() {
+        releaseInternal(false);
+    }
+
+    private void releaseInternal(boolean pauseActiveMedia) {
         released = true;
         if (navAudioMode) {
             CarDisplayController.stopNavAudioCapture();
             closeDaemonPipeQuietly();
         } else {
-            CarDisplayController.pauseActiveMediaForDisconnect(log);
+            if (pauseActiveMedia) {
+                CarDisplayController.pauseActiveMediaForDisconnect(log);
+            }
             if (exclusiveDaemonMode) {
                 CarDisplayController.stopExclusiveAudioCapture();
                 CarDisplayController.restoreCarPlayVolume(log);

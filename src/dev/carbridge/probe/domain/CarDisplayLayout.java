@@ -56,6 +56,7 @@ public final class CarDisplayLayout {
     public static final int MEDIA_BTN_SCREEN_POWER = 4;
     public static final int MEDIA_BTN_QUICK_MUSIC_1 = 5;
     public static final int MEDIA_BTN_QUICK_MUSIC_2 = 6;
+    public static final int MEDIA_BTN_TOGGLE_LYRICS = 7;
 
     public static final int HOME_HIT_NONE = -1;
     public static final int HOME_HIT_SPLIT_TOGGLE = -2;
@@ -639,8 +640,19 @@ public final class CarDisplayLayout {
      * OEM-signed {@code UCarMapService} host and shares process density with phone Amap.
      */
     public static boolean shouldUseNativeCarModeByDefault(String pkg) {
+        return shouldUseNativeCarMode(pkg, false);
+    }
+
+    /**
+     * Returns true when {@code pkg} should launch into its OEM UCar/HiCar car-mode activity under
+     * the current {@code amapUcarModeEnabled} setting (Baidu always uses HiCar; phone Amap uses
+     * {@code UcarSplashActivity}/{@code UcarMapActivity} only when explicitly opted in).
+     */
+    public static boolean shouldUseNativeCarMode(String pkg, boolean amapUcarModeEnabled) {
         if (pkg == null) return false;
-        return PKG_BAIDU_MAP.equals(pkg.trim());
+        String clean = pkg.trim();
+        return PKG_BAIDU_MAP.equals(clean)
+            || (amapUcarModeEnabled && PKG_AMAP_PHONE.equals(clean));
     }
 
     /**
@@ -726,10 +738,15 @@ public final class CarDisplayLayout {
      * </ul>
      */
     public static int computeOptimalDpiForPackage(String pkg, int cardW, int cardH, int scaleMode) {
+        return computeOptimalDpiForPackage(pkg, cardW, cardH, scaleMode, false);
+    }
+
+    public static int computeOptimalDpiForPackage(
+            String pkg, int cardW, int cardH, int scaleMode, boolean amapUcarModeEnabled) {
         if (scaleMode == DISPLAY_SCALE_MODE_TABLET_WIDE) {
             return computeLargeScreenDpi(cardH, 0);
         }
-        if (shouldUseNativeCarModeByDefault(pkg)) {
+        if (shouldUseNativeCarMode(pkg, amapUcarModeEnabled)) {
             return AMAP_CAR_DPI;
         }
         if (isNativeAutoHeadunitPackage(pkg)) {
@@ -759,6 +776,9 @@ public final class CarDisplayLayout {
         float ny = cardY / (float) cardH;
         if (standby && ny >= 0.415f && ny <= 0.525f && nx >= 0.04f && nx <= 0.96f) {
             return (nx < 0.50f) ? MEDIA_BTN_QUICK_MUSIC_1 : MEDIA_BTN_QUICK_MUSIC_2;
+        }
+        if (!standby && ny >= 0.11f && ny <= 0.43f && nx >= 0.04f && nx <= 0.96f) {
+            return MEDIA_BTN_TOGGLE_LYRICS;
         }
         if (ny >= 0.54f && ny <= 0.75f) {
             if (nx < 0.34f) {
@@ -805,10 +825,37 @@ public final class CarDisplayLayout {
             }
             int cols = 4;
             int rows = (visibleCount > 8) ? 3 : 2;
-            int col = Math.max(0, Math.min(cols - 1, (int) (((nx - 0.03f) / 0.94f) * cols)));
-            int row = Math.max(0, Math.min(rows - 1, (int) (((ny - 0.21f) / 0.75f) * rows)));
+            float gridL = cardW * 0.03f;
+            float gridT = cardH * 0.21f;
+            float cellW = (cardW * 0.94f) / cols;
+            float cellH = (cardH * 0.75f) / rows;
+            int col = Math.max(0, Math.min(cols - 1, (int) ((cardX - gridL) / cellW)));
+            int row = Math.max(0, Math.min(rows - 1, (int) ((cardY - gridT) / cellH)));
             int idx = row * cols + col;
-            return (idx >= 0 && idx < visibleCount) ? idx : HOME_HIT_NONE;
+            if (idx < 0 || idx >= visibleCount) {
+                return HOME_HIT_NONE;
+            }
+            float padX = Math.max(8f, cellW * 0.045f);
+            float padY = Math.max(8f, cellH * 0.055f);
+            float tileL = gridL + col * cellW + padX;
+            float tileT = gridT + row * cellH + padY;
+            float tileR = gridL + (col + 1) * cellW - padX;
+            float tileB = gridT + (row + 1) * cellH - padY;
+            float innerW = Math.max(1f, tileR - tileL);
+            float innerH = Math.max(1f, tileB - tileT);
+            float iconSize = Math.min(innerW * 0.50f, innerH * 0.56f);
+            float iconL = (tileL + tileR) * 0.5f - iconSize * 0.5f;
+            float iconT = tileT + innerH * 0.11f;
+            float iconR = iconL + iconSize;
+            float iconB = iconT + iconSize;
+            float hitPad = Math.max(10f, iconSize * 0.10f);
+            float hitL = Math.max(tileL, iconL - hitPad);
+            float hitR = Math.min(tileR, iconR + hitPad);
+            float hitT = Math.max(tileT, iconT - hitPad);
+            float hitB = Math.min(tileB, iconB + (tileB - iconB) * 0.82f);
+            return (cardX >= hitL && cardX <= hitR && cardY >= hitT && cardY <= hitB)
+                ? idx
+                : HOME_HIT_NONE;
         }
         return HOME_HIT_NONE;
     }
@@ -921,5 +968,38 @@ public final class CarDisplayLayout {
             default:
                 return new HardKeyEventSpec(mapHardKeyToAndroidKeyCode(type), 0);
         }
+    }
+
+    /**
+     * Returns {@code true} for mobile navigation apps that lock {@code screenOrientation=portrait}
+     * in {@code WINDOWING_MODE_FULLSCREEN} on Android 16/17 non-debuggable user builds (where
+     * {@code cmd activity compat enable} is rejected by PlatformCompat). Launching/resizing these
+     * tasks in {@code WINDOWING_MODE_FREEFORM (5)} with explicit full-display landscape bounds
+     * bypasses fixed-orientation portrait letterboxing.
+     */
+    public static boolean shouldUseFreeformLandscape(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        return PKG_AMAP_PHONE.equals(pkg)
+            || "com.baidu.BaiduMap".equals(pkg)
+            || "com.tencent.map".equals(pkg);
+    }
+
+    /**
+     * Compacts shell output from {@code cmd activity compat enable} into a single-line diagnostic
+     * token (e.g. {@code ok=0/9 err=SecurityException}) for session logs.
+     */
+    public static String summarizeCompatShellOutput(String rawOutput, int appliedCount, int totalCount) {
+        String base = "ok=" + Math.max(0, appliedCount) + "/" + Math.max(0, totalCount);
+        if (rawOutput == null || rawOutput.trim().isEmpty()) {
+            return base;
+        }
+        String single = rawOutput.replace('\r', ' ').replace('\n', ' ').trim();
+        while (single.contains("  ")) {
+            single = single.replace("  ", " ");
+        }
+        if (single.length() > 140) {
+            single = single.substring(0, 140) + "...";
+        }
+        return base + " msg=" + single;
     }
 }

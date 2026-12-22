@@ -344,6 +344,12 @@ public final class RtspMessage {
     public static byte[] buildModesChangedPlist(boolean takeScreen, boolean takeAudio, boolean phoneCallActive) {
         return AirplayPlistBuilders.buildModesChangedPlist(takeScreen, takeAudio, phoneCallActive);
     }
+    public static byte[] buildModesChangedPlist(boolean takeScreen, boolean takeAudio, boolean phoneCallActive, boolean turnByTurnActive) {
+        return AirplayPlistBuilders.buildModesChangedPlist(takeScreen, takeAudio, phoneCallActive, turnByTurnActive);
+    }
+    public static byte[] buildTurnByTurnModesChangedPlist(boolean turnByTurnActive) {
+        return AirplayPlistBuilders.buildTurnByTurnModesChangedPlist(turnByTurnActive);
+    }
     public static byte[] buildMainAudioTeardownPlist(long streamConnectionId) {
         return AirplayPlistBuilders.buildMainAudioTeardownPlist(streamConnectionId);
     }
@@ -352,6 +358,12 @@ public final class RtspMessage {
     }
     public static byte[] buildChangeModesResponsePlist(long screenEntity, long screenPermEntity, long audioEntity, long audioPermEntity) {
         return AirplayPlistBuilders.buildChangeModesResponsePlist(screenEntity, screenPermEntity, audioEntity, audioPermEntity);
+    }
+    public static byte[] buildChangeModesResponsePlist(
+            long screenEntity, long screenPermEntity, long audioEntity, long audioPermEntity,
+            boolean phoneCallActive, boolean turnByTurnActive) {
+        return AirplayPlistBuilders.buildChangeModesResponsePlist(
+            screenEntity, screenPermEntity, audioEntity, audioPermEntity, phoneCallActive, turnByTurnActive);
     }
     public static byte[] buildChangeUIContextPlist(String url) {
         return AirplayPlistBuilders.buildChangeUIContextPlist(url);
@@ -370,6 +382,14 @@ public final class RtspMessage {
     }
     public static byte[] buildSuggestUiUrlsCommandBinaryPlist(java.util.List<String> urls) {
         return AirplayPlistBuilders.buildSuggestUiUrlsCommandBinaryPlist(urls);
+    }
+    public static byte[] buildPostSetupInfoQualifierPlist(boolean advertiseAltScreenUrls) {
+        return AirplayPlistBuilders.buildPostSetupInfoQualifierPlist(advertiseAltScreenUrls);
+    }
+    public static byte[] buildPostSetupInfoQualifierPlist(
+            boolean advertiseAltScreenUrls, boolean advertiseUiContextUrls) {
+        return AirplayPlistBuilders.buildPostSetupInfoQualifierPlist(
+            advertiseAltScreenUrls, advertiseUiContextUrls);
     }
     public static byte[] buildAltScreenTeardownBinaryPlist(long streamConnectionId) {
         return AirplayPlistBuilders.buildAltScreenTeardownBinaryPlist(streamConnectionId);

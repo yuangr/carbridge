@@ -58,8 +58,8 @@ import java.util.function.BooleanSupplier;
 public final class WifiEndpointManager {
     public static final int DEFAULT_RTSP_PORT = 7000;
     public static final int DEFAULT_TIMEOUT_MS = 6000;
-    public static final String BMW_HEAD_UNIT_IP = "172.16.222.97";
-    public static final String BMW_DEFAULT_SUBNET_PREFIX = "172.16.222.";
+    public static final String BMW_HEAD_UNIT_IP = dev.carbridge.probe.domain.TargetHostSelector.BMW_HEAD_UNIT_IP;
+    public static final String BMW_DEFAULT_SUBNET_PREFIX = dev.carbridge.probe.domain.TargetHostSelector.BMW_DEFAULT_SUBNET_PREFIX;
 
     public static final class WifiState {
         public final boolean isConnected;
@@ -90,7 +90,25 @@ public final class WifiEndpointManager {
     /**
      * Resolves the active Wi-Fi Network object from ConnectivityManager.
      * Prioritizes networks in BMW subnet (172.16.222.x) if multiple Wi-Fi interfaces exist.
+     * Excludes VPN overlay networks (e.g. Clash/WireGuard tun0 carrying TRANSPORT_WIFI|TRANSPORT_VPN).
      */
+    private static boolean isNonVpnWifi(NetworkCapabilities caps) {
+        return caps != null
+            && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+    }
+
+    private static boolean isVpnInterfaceName(String ifaceName) {
+        if (ifaceName == null || ifaceName.isEmpty()) return false;
+        String lower = ifaceName.toLowerCase(Locale.ROOT);
+        return lower.startsWith("tun")
+            || lower.startsWith("utun")
+            || lower.startsWith("ppp")
+            || lower.startsWith("wg")
+            || lower.startsWith("tailscale")
+            || lower.startsWith("ipsec");
+    }
+
     public static Network findWifiNetwork(ConnectivityManager cm) {
         if (cm == null) return null;
         Network candidate = null;
@@ -99,8 +117,11 @@ public final class WifiEndpointManager {
             if (networks != null) {
                 for (Network net : networks) {
                     NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    if (isNonVpnWifi(caps)) {
                         LinkProperties lp = cm.getLinkProperties(net);
+                        if (lp != null && isVpnInterfaceName(lp.getInterfaceName())) {
+                            continue;
+                        }
                         if (lp != null) {
                             for (LinkAddress la : lp.getLinkAddresses()) {
                                 InetAddress addr = la.getAddress();
@@ -125,8 +146,11 @@ public final class WifiEndpointManager {
             Network active = cm.getActiveNetwork();
             if (active != null) {
                 NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    return active;
+                if (isNonVpnWifi(caps)) {
+                    LinkProperties lp = cm.getLinkProperties(active);
+                    if (lp == null || !isVpnInterfaceName(lp.getInterfaceName())) {
+                        return active;
+                    }
                 }
             }
         } catch (Throwable ignored) {}
@@ -250,12 +274,15 @@ public final class WifiEndpointManager {
             if (cm != null) {
                 Network active = cm.getActiveNetwork();
                 if (active != null) {
-                    LinkProperties lp = cm.getLinkProperties(active);
-                    if (lp != null) {
-                        for (LinkAddress la : lp.getLinkAddresses()) {
-                            InetAddress addr = la.getAddress();
-                            if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
-                                return addr.getHostAddress();
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        LinkProperties lp = cm.getLinkProperties(active);
+                        if (lp != null && !isVpnInterfaceName(lp.getInterfaceName())) {
+                            for (LinkAddress la : lp.getLinkAddresses()) {
+                                InetAddress addr = la.getAddress();
+                                if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                                    return addr.getHostAddress();
+                                }
                             }
                         }
                     }
@@ -603,9 +630,17 @@ public final class WifiEndpointManager {
                             : "本地尚无持久化 HAP 配对凭据，Attempt 1 将执行完整 Pair-Setup (M1-M6) -> Pair-Verify");
 
                         // Attempt 1 (Plan B): Full persistent HAP Pair-Setup M1-M6 (if unpaired) + Pair-Verify M1-M4 -> Single-display baseline SETUP (no viewAreas, event-driven SETUP /1)
+                        final long attemptStartMs = android.os.SystemClock.elapsedRealtime();
+                        final AtomicBoolean sessionEstablished = new AtomicBoolean(false);
+                        final Runnable trackedSetupSuccess = () -> {
+                            sessionEstablished.set(true);
+                            if (onSessionSetupSuccess != null) {
+                                onSessionSetupSuccess.run();
+                            }
+                        };
                         String attemptResult = runSingleRtspAttempt(
                             wifiNetwork, processBound, targetHost, targetPort, attemptLocalIp, controllerDeviceId, canceled, log,
-                            true, false, true, false, true, true, true, onSessionSetupSuccess, pairingStore,
+                            true, false, true, false, true, true, true, trackedSetupSuccess, pairingStore,
                             initDisplayW, initDisplayH);
                         if (("RTSP_PAIR_AUTH_FAILED".equals(attemptResult) || "RTSP_HAP_HANDSHAKE_FAILED".equals(attemptResult))
                                 && !canceled.getAsBoolean()) {
@@ -619,7 +654,7 @@ public final class WifiEndpointManager {
                                 try {
                                     attemptResult = runSingleRtspAttempt(
                                         wifiNetwork, processBound, targetHost, targetPort, attemptLocalIp, controllerDeviceId, canceled, log,
-                                        true, false, false, true, true, true, true, onSessionSetupSuccess, pairingStore,
+                                        true, false, false, true, true, true, true, trackedSetupSuccess, pairingStore,
                                         initDisplayW, initDisplayH);
                                 } catch (IOException fbEx) {
                                     log.event("RTSP_FALLBACK_TCP_FAILED", "二轮 Pair-Verify 明文重连异常 target=" + targetHost + ":" + targetPort
@@ -627,7 +662,9 @@ public final class WifiEndpointManager {
                                 }
                             }
                         }
-                        if ("RTSP_CONTROL_CLOSED".equals(attemptResult) && !canceled.getAsBoolean()) {
+                        if (dev.carbridge.probe.domain.DaemonRecoveryPolicy.shouldRetryPreRecordFallback(
+                                attemptResult, canceled.getAsBoolean(), sessionEstablished.get(),
+                                android.os.SystemClock.elapsedRealtime() - attemptStartMs)) {
                             log.event("RTSP_FALLBACK_STRATEGY",
                                 "首轮单屏基线事件驱动会话控制连接关闭 (RTSP_CONTROL_CLOSED)；等待 300ms 后保持 WLAN iAP2/mDNS 在线，切换前置 Stream SETUP 单屏基线参数重试 (preRecordStreamSetup=true, forceBaselineSingleDisplay=true, skipPairSetup=true)");
                             try {
@@ -726,12 +763,14 @@ public final class WifiEndpointManager {
             try {
                 req = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                     .build();
             } catch (Throwable fallbackBuild) {
                 req = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build();
             }
@@ -740,6 +779,12 @@ public final class WifiEndpointManager {
             ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    try {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            return;
+                        }
+                    } catch (Throwable ignored) {}
                     if (found[0] == null) {
                         found[0] = network;
                     }

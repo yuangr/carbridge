@@ -1,8 +1,7 @@
-// Copyright (C) 2026 yuangr / CarBridge Contributors
-// SPDX-License-Identifier: GPL-3.0-or-later
-
+import dev.carbridge.probe.domain.AppCatalog;
 import dev.carbridge.probe.domain.Iap2Inspector;
 import dev.carbridge.probe.domain.ProbeSession;
+import dev.carbridge.probe.domain.SessionHealthSummary;
 import dev.carbridge.probe.domain.ConnectionError;
 import dev.carbridge.probe.domain.ProbeMode;
 import dev.carbridge.probe.domain.VerifiedChannel;
@@ -4718,6 +4717,34 @@ public final class ProbeTests {
         runRound170Tests();
         runRound171Tests();
         runRound172Tests();
+        runRound173Tests();
+        runRound174Tests();
+        runRound175Tests();
+        runRound176Tests();
+        runRound177Tests();
+        runRound178Tests();
+        runRound179Tests();
+        runRound180Tests();
+        runRound181Tests();
+        runRound182Tests();
+        runRound183Tests();
+        runRound184Tests();
+        runRound185Tests();
+        runRound186Tests();
+        runRound187Tests();
+        runRound188Tests();
+        runRound189Tests();
+        runRound190Tests();
+        runRound191Tests();
+        runRound192Tests();
+        runRound193Tests();
+        runRound195Tests();
+        runRound196Tests();
+        runRound197Tests();
+        runRound198Tests();
+        runRound199Tests();
+        runRound200Tests();
+        runRound201Tests();
     }
 
     private static String bytesToHex(byte[] data) {
@@ -7497,8 +7524,10 @@ public final class ProbeTests {
             "buildCarPlaySessionModernBinaryPlist(features) declares canonical 'features' key (v0.1.104 alignment)");
         ok(Arrays.asList("viewAreas", "uiContext", "focusTransfer", "altScreen").equals(featDict.get("features")),
             "features list matches [viewAreas, uiContext, focusTransfer, altScreen]");
-        ok(featPlist.length == 467,
-            "buildCarPlaySessionModernBinaryPlist(features) serializes to exactly 467 bytes (v0.1.104 physically verified wire truth)");
+        ok(featDict.containsKey("altScreenURLs")
+                && Arrays.asList("maps:/car/instrumentcluster", "maps:/car/instrumentcluster/map").equals(featDict.get("altScreenURLs"))
+                && featPlist.length > 467,
+            "buildCarPlaySessionModernBinaryPlist(features) includes altScreenURLs when altScreen is requested");
 
         // 2. Stage 1 & Stage 2 modesChanged two-stage handshake payloads (v0.1.109 / v0.1.91 alignment)
         byte[] baselineStage1 = RtspMessage.buildModesChangedPlist(false, false);
@@ -7610,8 +7639,9 @@ public final class ProbeTests {
                         Map<String, Object> reqDict = BinaryPlistReader.parseRootDict(body);
                         firstCandidateHasFeatures.set(reqDict != null
                             && reqDict.containsKey("features")
+                            && reqDict.containsKey("altScreenURLs")
                             && !reqDict.containsKey("enabledFeatures")
-                            && body.length == 467);
+                            && body.length > 467);
                         Map<String, Object> sd = new LinkedHashMap<>();
                         sd.put("eventPort", (long) evPort);
                         sd.put("timingPort", 6020L);
@@ -7668,9 +7698,9 @@ public final class ProbeTests {
         }
 
         ok(firstCandidateHasFeatures.get(),
-            "Candidate #1 SETUP request on wire carries canonical features (467B, v0.1.104 alignment) without root 'enabledFeatures' key");
-        ok(r86Logs.stream().anyMatch(l -> l.startsWith("RTSP_SETUP_SENT") && l.contains("profile=CarPlay-Session-ModernFeatures-Root-NoPort") && l.contains("body_len=467")),
-            "SessionSetupProbe selected CarPlay-Session-ModernFeatures-Root-NoPort (467B) as Candidate #1");
+            "Candidate #1 SETUP request on wire carries canonical features and altScreenURLs without root 'enabledFeatures' key");
+        ok(r86Logs.stream().anyMatch(l -> l.startsWith("RTSP_SETUP_SENT") && l.contains("profile=CarPlay-Session-ModernFeatures-Root-NoPort") && l.contains("body_len=")),
+            "SessionSetupProbe selected CarPlay-Session-ModernFeatures-Root-NoPort as Candidate #1");
         ok(r86Logs.stream().anyMatch(l -> l.startsWith("RTSP_RECORD_RESPONSE") && l.contains("status=200 OK")),
             "RECORD accepted with 200 OK");
         ok(r86Logs.stream().anyMatch(l -> l.startsWith("RTSP_SESSION_ACTIVE_HOLD")),
@@ -9461,7 +9491,7 @@ public final class ProbeTests {
         ok(tdStreams != null && tdStreams.size() == 1 && Long.valueOf(110L).equals(tdStreams.get(0).get("type")),
             "R98: stream teardown bplist carries streams[0].type=110");
         byte[] tdReqBytes = RtspMessage.teardownStream(25, "172.16.222.97", RtspRunState.CANONICAL_SESSION_UUID, tdBody, "AirPlay/371.4.7");
-        String tdReqHead = new String(tdReqBytes, 0, Math.min(tdReqBytes.length, 260), StandardCharsets.US_ASCII);
+        String tdReqHead = new String(tdReqBytes, 0, Math.min(tdReqBytes.length, 320), StandardCharsets.US_ASCII);
         ok(tdReqHead.contains("TEARDOWN rtsp://172.16.222.97/ RTSP/1.0\r\n")
                 && tdReqHead.contains("Content-Type: application/x-apple-binary-plist\r\n")
                 && tdReqHead.contains("Content-Length: " + tdBody.length + "\r\n"),
@@ -9955,14 +9985,14 @@ public final class ProbeTests {
                 RtspMessage.readResponse(evIn);
                 stream1Ready.await(5, TimeUnit.SECONDS);
 
-                // 2) changeModes borrow(3) -> stream-scoped TEARDOWN + close TCP #1
+                // 2) changeModes take(1) -> stream-scoped TEARDOWN + close TCP #1 (v0.8.1 borrow(3) is zero-teardown)
                 Map<String, Object> borrowCmd = new LinkedHashMap<>();
                 borrowCmd.put("type", "changeModes");
                 Map<String, Object> borrowParams = new LinkedHashMap<>();
                 borrowParams.put("reasonStr", "Received request from HMI");
                 Map<String, Object> br1 = new LinkedHashMap<>();
                 br1.put("resourceID", 1L);
-                br1.put("transferType", 3L);
+                br1.put("transferType", 1L);
                 borrowParams.put("resources", Collections.singletonList(br1));
                 borrowCmd.put("params", borrowParams);
                 byte[] borrowB = BinaryPlistWriter.write(borrowCmd);
@@ -9975,19 +10005,11 @@ public final class ProbeTests {
                 stream1Closed.await(5, TimeUnit.SECONDS);
                 Thread.sleep(100);
 
-                // 3) changeModes unborrow(4) -> rebuild SETUP /1 (#2) + TCP #2
-                Map<String, Object> unborrowCmd = new LinkedHashMap<>();
-                unborrowCmd.put("type", "changeModes");
-                Map<String, Object> unborrowParams = new LinkedHashMap<>();
-                Map<String, Object> ur1 = new LinkedHashMap<>();
-                ur1.put("resourceID", 1L);
-                ur1.put("transferType", 4L);
-                unborrowParams.put("resources", Collections.singletonList(ur1));
-                unborrowCmd.put("params", unborrowParams);
-                byte[] unborrowB = BinaryPlistWriter.write(unborrowCmd);
+                // 3) re-entry requestUI -> rebuild SETUP /1 (#2) + TCP #2
+                byte[] ui2B = BinaryPlistWriter.write(Collections.singletonMap("type", "requestUI"));
                 evOut.write(("POST /command RTSP/1.0\r\nCSeq: 3\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: "
-                    + unborrowB.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-                evOut.write(unborrowB);
+                    + ui2B.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                evOut.write(ui2B);
                 evOut.flush();
                 RtspMessage.readResponse(evIn);
                 stream2Ready.await(5, TimeUnit.SECONDS);
@@ -10160,9 +10182,9 @@ public final class ProbeTests {
         ok(disableBtCount.get() == 1 && disableBtBeforeReqUi.get() && setup130Count.get() == 0,
             "R99: Post-RECORD disableBluetooth sent once before requestUI with ZERO SETUP /1 type=130");
         ok(streamTeardownCount.get() == 1 && streamResetCount.get() >= 1,
-            "R99: changeModes borrow(3) executed 1 stream-scoped TEARDOWN (type=110) and triggered VideoFrameSource.onStreamReset()");
+            "R99: changeModes take(1) executed 1 stream-scoped TEARDOWN (type=110) and triggered VideoFrameSource.onStreamReset()");
         ok(setup110Count.get() == 2 && videoConnCount.get() == 2 && stream2Ready.getCount() == 0,
-            "R99: changeModes unborrow(4) rebuilt SETUP /1 (#2) and reconnected TCP #2 (setup110="
+            "R99: re-entry requestUI rebuilt SETUP /1 (#2) and reconnected TCP #2 (setup110="
                 + setup110Count.get() + ", videoConn=" + videoConnCount.get() + ")");
     }
 
@@ -10389,12 +10411,12 @@ public final class ProbeTests {
                 RtspMessage.readResponse(evIn);
                 stream1Ready.await(5, TimeUnit.SECONDS);
 
-                // 2) borrow(3) -> TEARDOWN #1 (nextStreamConnId=2)
+                // 2) take(1) -> TEARDOWN #1 (nextStreamConnId=2; v0.8.1 borrow(3) is zero-teardown)
                 Map<String, Object> borrowCmd = new LinkedHashMap<>();
                 borrowCmd.put("type", "changeModes");
                 Map<String, Object> br1 = new LinkedHashMap<>();
                 br1.put("resourceID", 1L);
-                br1.put("transferType", 3L);
+                br1.put("transferType", 1L);
                 borrowCmd.put("params", Collections.singletonMap("resources", Collections.singletonList(br1)));
                 byte[] borrowB = BinaryPlistWriter.write(borrowCmd);
                 evOut.write(("POST /command RTSP/1.0\r\nCSeq: 2\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: "
@@ -10406,17 +10428,11 @@ public final class ProbeTests {
                 stream1Closed.await(5, TimeUnit.SECONDS);
                 Thread.sleep(100);
 
-                // 3) unborrow(4) -> SETUP /1 (connId=2, DataStream-Salt2)
-                Map<String, Object> unborrowCmd = new LinkedHashMap<>();
-                unborrowCmd.put("type", "changeModes");
-                Map<String, Object> ur1 = new LinkedHashMap<>();
-                ur1.put("resourceID", 1L);
-                ur1.put("transferType", 4L);
-                unborrowCmd.put("params", Collections.singletonMap("resources", Collections.singletonList(ur1)));
-                byte[] unborrowB = BinaryPlistWriter.write(unborrowCmd);
+                // 3) re-entry requestUI -> SETUP /1 (connId=2, DataStream-Salt2)
+                byte[] uiMidB = BinaryPlistWriter.write(Collections.singletonMap("type", "requestUI"));
                 evOut.write(("POST /command RTSP/1.0\r\nCSeq: 3\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: "
-                    + unborrowB.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-                evOut.write(unborrowB);
+                    + uiMidB.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                evOut.write(uiMidB);
                 evOut.flush();
                 RtspMessage.readResponse(evIn);
                 stream2Ready.await(5, TimeUnit.SECONDS);
@@ -13057,8 +13073,9 @@ public final class ProbeTests {
     }
 
     private static void runRound127Tests() throws Exception {
-        ok(CarPlayAudioStreamer.DEFAULT_AUDIO_LATENCY_SAMPLES >= 19200,
-            "R127: Audio target latency >= 400ms (19200 samples) leaves >=200ms jitter buffer margin above 191ms DAC latency");
+        ok(CarPlayAudioStreamer.DEFAULT_AUDIO_LATENCY_SAMPLES >= 11520
+                && CarPlayAudioStreamer.DEFAULT_AUDIO_LATENCY_SAMPLES <= 19200,
+            "R127: Audio target latency in 240-400ms (11520-19200 samples) balances 191ms DAC latency with jitter margin");
 
         double ms1 = NtpTimingResponder.currentMonotonicEpochMillis();
         long ntp1 = NtpTimingResponder.currentMonotonicNtp64();
@@ -13075,9 +13092,10 @@ public final class ProbeTests {
                 && CarDisplayLayout.mapRightMediaCardTouch(w * 0.81f, h * 0.64f, w, h) == CarDisplayLayout.MEDIA_BTN_NEXT
                 && CarDisplayLayout.mapRightMediaCardTouch(w * 0.26f, h * 0.87f, w, h) == CarDisplayLayout.MEDIA_BTN_EXPAND_APP
                 && CarDisplayLayout.mapRightMediaCardTouch(w * 0.74f, h * 0.87f, w, h) == CarDisplayLayout.MEDIA_BTN_SCREEN_POWER
-                && CarDisplayLayout.mapRightMediaCardTouch(w * 0.50f, h * 0.25f, w, h) == CarDisplayLayout.MEDIA_BTN_NONE
+                && CarDisplayLayout.mapRightMediaCardTouch(w * 0.50f, h * 0.25f, w, h) == CarDisplayLayout.MEDIA_BTN_TOGGLE_LYRICS
+                && CarDisplayLayout.mapRightMediaCardTouch(w * 0.50f, h * 0.05f, w, h) == CarDisplayLayout.MEDIA_BTN_NONE
                 && CarDisplayLayout.mapRightMediaCardTouch(-1f, h * 0.64f, w, h) == CarDisplayLayout.MEDIA_BTN_NONE,
-            "R127: Single-display GL Right Media Card hit-testing maps Prev/PlayPause/Next/Expand/ScreenPower cleanly");
+            "R127: Single-display GL Right Media Card hit-testing maps Prev/PlayPause/Next/Expand/ScreenPower/ToggleLyrics cleanly");
     }
 
     private static void runRound128Tests() throws Exception {
@@ -13363,7 +13381,7 @@ public final class ProbeTests {
     }
 
     private static void runRound133Tests() {
-        // 1. Samsung SM-S948U (450 dpi) split card (1560x762 @ 200dpi -> 3510x1714 @ 450dpi)
+        // 1. High-DPI phone (450 dpi) split card (1560x762 @ 200dpi -> 3510x1714 @ 450dpi)
         DaemonRecoveryPolicy.VirtualSurfaceSpec split450 =
             DaemonRecoveryPolicy.computeDensityMatchedSurface(1560, 762, 200, 450);
         ok(split450.dpi == 450 && split450.width == 3510 && split450.height == 1714
@@ -13901,8 +13919,12 @@ public final class ProbeTests {
                 && manTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_COMPONENT_ID)[1] == 1
                 && manTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_INDEX)[1] == 7
                 && (manTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_TYPE)[0] & 0xFF) == 1
-                && manTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_DISTANCE_UNITS)[0] == 2,
-            "R141: 0x5202 TLV IDs, integer widths, and NUL-terminated road fields encoded accurately");
+                && !manTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_DISTANCE_BETWEEN)
+                && !manTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_DISTANCE_STRING)
+                && !manTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_DISTANCE_UNITS)
+                && !manTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_DRIVING_SIDE)
+                && !manTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_JUNCTION_TYPE),
+            "R141: primary 0x5202 emits only 0x00..0x04 with accurate widths and omits secondary fields");
         byte[] afterRoadBytes = manTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_AFTER_ROAD_NAME);
         ok(afterRoadBytes != null && afterRoadBytes.length > 1 && afterRoadBytes[afterRoadBytes.length - 1] == 0
                 && "深南大道".equals(new String(afterRoadBytes, 0, afterRoadBytes.length - 1, StandardCharsets.UTF_8)),
@@ -13911,7 +13933,8 @@ public final class ProbeTests {
         byte[] rg5201 = Iap2RouteGuidanceHelper.buildRouteGuidanceUpdateControlPayload(1, 7, active, true, true);
         java.util.Map<Integer, byte[]> rgTlvs = parseTestControlTlvs(rg5201, 0x5201);
         ok(rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_ROUTE_GUIDANCE_STATE)[0] == 1
-                && rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_STATE)[0] == 2
+                && !rgTlvs.containsKey(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_STATE)
+                && !rgTlvs.containsKey(Iap2RouteGuidanceHelper.RGD_TLV_VISIBLE_IN_APP)
                 && rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_ETA).length == 8
                 && rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_TIME_REMAINING).length == 8
                 && rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_DISTANCE_REMAINING).length == 4
@@ -13920,7 +13943,7 @@ public final class ProbeTests {
                 && rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_LIST)[1] == 7
                 && rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_COUNT)[1] == 1
                 && rgTlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_SOURCE_SUPPORTS_RG)[0] == 1,
-            "R141: 0x5201 TLV widths, units, maneuver index list, and source gate match spec");
+            "R141: 0x5201 TLV widths, units, maneuver index list, and source gate match BMW MGU spec");
 
         // 6. End-to-end Iap2OverAirPlayBridge: 0x5200 -> 0x5202 before 0x5201 -> dedup -> increment -> stop + privacy
         Iap2OverAirPlayBridge rgBridge = new Iap2OverAirPlayBridge(PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID);
@@ -13948,7 +13971,7 @@ public final class ProbeTests {
         ok(!rgBridge.pushRouteGuidanceUpdate(minorMove, rgCapture),
             "R141: Unchanged quantized snapshot is deduplicated cleanly");
 
-        // Next turn changes maneuver -> emits new 0x5202 with incremented index 1 before 0x5201
+        // Next turn changes maneuver -> emits new 0x5202 at fixed primary slot 0 before 0x5201
         Iap2RouteGuidanceHelper.RouteGuidanceSnapshot nextTurn = Iap2RouteGuidanceHelper.fromAmapAutoGuideInfo(
             0, 11, -1, 2, "深南大道", "滨海大道", 250, 3500, 300, 11_000L, 1_700_000_010L);
         ok(rgBridge.pushRouteGuidanceUpdate(nextTurn, rgCapture),
@@ -13957,10 +13980,10 @@ public final class ProbeTests {
         byte[] out4 = rgBridge.pollOutbound();
         java.util.Map<Integer, byte[]> man2Tlvs = parseTestControlTlvs(out3, 0x5202);
         java.util.Map<Integer, byte[]> rg2Tlvs = parseTestControlTlvs(out4, 0x5201);
-        ok(man2Tlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_INDEX)[1] == 1
+        ok(man2Tlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_INDEX)[1] == 0
                 && (man2Tlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_TYPE)[0] & 0xFF) == 29
-                && rg2Tlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_LIST)[1] == 1,
-            "R141: New maneuver increments maneuverIndex to 1 and maps Roundabout Exit 2 -> ManeuverType 29");
+                && rg2Tlvs.get(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_LIST)[1] == 0,
+            "R141: New maneuver reuses fixed primary slot 0 and maps Roundabout Exit 2 -> ManeuverType 29");
 
         // Stop clears active guidance via 0x5201 NO_ROUTE_SET
         ok(rgBridge.pushRouteGuidanceUpdate(Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle(), rgCapture),
@@ -14582,8 +14605,9 @@ public final class ProbeTests {
         java.util.Map<String, Object> stopUiEv = new LinkedHashMap<>();
         stopUiEv.put("type", "stopUI");
         EventChannelListener.dispatchParsedEvent(stopUiEv, "127.0.0.1", altState, (s, d) -> {});
-        ok(altState.altScreenStopRequested.get() && !altState.altScreenActive.get(),
-            "R145: stopUI stops active altScreen cluster pump cleanly");
+        ok(altState.altScreenPaused.get() && !altState.altScreenShowUiReceived.get()
+                && !altState.altScreenTeardownPending.get(),
+            "R145: stopUI pauses active altScreen cluster pump while keeping stream alive");
 
         // 3. Iap2FileTransferSession bounded chunking + NowPlaying 1Hz progress & File Transfer artwork
         Iap2FileTransferSession ft = new Iap2FileTransferSession(Iap2FileTransferSession.MIN_DEVICE_TRANSFER_ID);
@@ -14874,6 +14898,12 @@ public final class ProbeTests {
         ClusterMapLayout.BannerModel bmActive = ClusterMapLayout.fromSnapshot(activeSnap, opts.showEta, "18:30");
         ClusterMapLayout.BannerModel bmEtaOn = ClusterMapLayout.fromSnapshot(activeSnap, true, "18:30");
         ClusterMapLayout.BannerModel bmCruise = ClusterMapLayout.fromSnapshot(null, true, "18:30");
+        ClusterMapLayout.BannerModel bmCruiseBaidu = ClusterMapLayout.fromSnapshot(
+            null, true, "18:30", ClusterMapLayout.clusterMapLabel(AppCatalog.PKG_BAIDU_MAP));
+        ClusterMapLayout.BannerModel bmCruiseAmap = ClusterMapLayout.fromSnapshot(
+            null, true, "18:30", ClusterMapLayout.clusterMapLabel(AppCatalog.PKG_AMAP_PHONE));
+        ClusterMapLayout.BannerModel bmCruiseUnknown = ClusterMapLayout.fromSnapshot(
+            null, true, "18:30", ClusterMapLayout.clusterMapLabel(""));
         ok(opts.showCompass && !opts.showEta && opts.hideSpeedLimit
                 && lay.topBanner && lay.bannerTop == 40f && lay.bannerHeight >= 52f
                 && "480 米".equals(ClusterMapLayout.formatDistanceMeters(480))
@@ -14883,6 +14913,13 @@ public final class ProbeTests {
                 && "剩余 12.5 公里".equals(bmEtaOn.remainingText)
                 && !bmCruise.activeRoute && "高德地图 · 仪表盘".equals(bmCruise.roadText),
             "R147: ClusterMapLayout computes safeArea banner geometry, parses showUI flags, and formats nav/cruise HUD");
+        ok("百度地图 · 仪表盘".equals(bmCruiseBaidu.roadText)
+                && "高德地图 · 仪表盘".equals(bmCruiseAmap.roadText)
+                && "地图 · 仪表盘".equals(bmCruiseUnknown.roadText)
+                && !bmCruiseBaidu.fingerprint.equals(bmCruiseAmap.fingerprint)
+                && "百度地图 · 仪表盘".equals(ClusterMapLayout.clusterMapLabel(AppCatalog.PKG_BAIDU_MAP))
+                && "高德地图 · 仪表盘".equals(ClusterMapLayout.clusterMapLabel(AppCatalog.PKG_AMAP_AUTO)),
+            "R147: cluster cruise label follows foreground map app and joins the banner fingerprint");
 
         // 4. EventChannelListener parses showUI URL options onto RtspRunState
         RtspRunState evState = new RtspRunState();
@@ -15161,6 +15198,15 @@ public final class ProbeTests {
             Iap2RouteGuidanceHelper.parseAmapLinkBiz113Payload(cancelType200, realSnap, 31_000L, 1_700_000_010L);
         ok(!clearedSnap.isActiveRoute(),
             "R150: type=200 with isArrived=false clears active route guidance");
+        String trafficLightOnlyBiz113 = "{\"bizType\":113,\"datas\":[{\"type\":12,\"data\":{\"lightStatus\":1,\"countDown\":15}}]}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot keptAliveSnap =
+            Iap2RouteGuidanceHelper.parseAmapLinkBiz113Payload(trafficLightOnlyBiz113, realSnap, 48_000L, 1_700_000_018L);
+        ok(keptAliveSnap.isActiveRoute()
+                && keptAliveSnap.updatedAtElapsedMs == 48_000L
+                && keptAliveSnap.maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_RIGHT_TURN
+                && Iap2RouteGuidanceHelper.resolveFreshSnapshot(keptAliveSnap, 52_000L).isActiveRoute()
+                && !Iap2RouteGuidanceHelper.resolveFreshSnapshot(keptAliveSnap, 65_000L).isActiveRoute(),
+            "R150: non-terminal biz113 (type=12 traffic light) refreshes updatedAtElapsedMs without losing route, and still expires after 15s silence");
         String queryJson = AmapLinkProtocol.buildGuidanceQueryJson(7, 100123, "SECRET_TOKEN_XYZ", "sess-1");
         ok(queryJson.contains("\"cmd\":7") && queryJson.contains("SECRET_TOKEN_XYZ")
                 && !("status=ok seg=180".contains("SECRET_TOKEN_XYZ"))
@@ -16581,17 +16627,17 @@ public final class ProbeTests {
 
         // 3. GitHub Releases JSON parser (top-level vs nested keys, escaped body, .apk asset preference)
         String sampleReleaseJson = "{\n"
-            + "  \"url\": \"https://api.github.com/repos/yuangr/carbridge-probe/releases/1\",\n"
+            + "  \"url\": \"https://api.github.com/repos/yuangr/carbridge/releases/1\",\n"
             + "  \"author\": { \"login\": \"yuangr\", \"html_url\": \"https://github.com/yuangr\" },\n"
             + "  \"tag_name\": \"v0.6.1\",\n"
             + "  \"name\": \"CarBridge v0.6.1\",\n"
             + "  \"draft\": false,\n"
             + "  \"prerelease\": false,\n"
-            + "  \"html_url\": \"https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.1\",\n"
+            + "  \"html_url\": \"https://github.com/yuangr/carbridge/releases/tag/v0.6.1\",\n"
             + "  \"published_at\": \"2026-12-17T08:00:00Z\",\n"
             + "  \"assets\": [\n"
             + "    { \"name\": \"SHA256SUMS.txt\", \"browser_download_url\": \"https://example.invalid/SHA256SUMS.txt\" },\n"
-            + "    { \"name\": \"carbridge-probe-0.6.1.apk\", \"browser_download_url\": \"https://github.com/yuangr/carbridge-probe/releases/download/v0.6.1/carbridge-probe-0.6.1.apk\" }\n"
+            + "    { \"name\": \"carbridge-0.6.1.apk\", \"browser_download_url\": \"https://github.com/yuangr/carbridge/releases/download/v0.6.1/carbridge-0.6.1.apk\" }\n"
             + "  ],\n"
             + "  \"body\": \"## 本次更新\\r\\n- **界面更清爽**：全新 Material 3 排版\\r\\n- 新增 `检查更新` 弹窗\"\n"
             + "}";
@@ -16600,17 +16646,17 @@ public final class ProbeTests {
         ok(parsed != null
                 && "v0.6.1".equals(parsed.tagName)
                 && "0.6.1".equals(parsed.version)
-                && "https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.1".equals(parsed.htmlUrl),
+                && "https://github.com/yuangr/carbridge/releases/tag/v0.6.1".equals(parsed.htmlUrl),
             "R167: parseLatestReleaseJson reads top-level tag_name and html_url without being shadowed by author.html_url");
         ok(parsed.hasDirectApkAsset()
-                && parsed.preferredDownloadUrl().endsWith("carbridge-probe-0.6.1.apk"),
+                && parsed.preferredDownloadUrl().endsWith("carbridge-0.6.1.apk"),
             "R167: parseLatestReleaseJson prefers .apk asset over SHA256SUMS.txt");
 
-        String noApkJson = "{\"tag_name\":\"v0.6.2\",\"html_url\":\"https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.2\",\"assets\":[]}";
+        String noApkJson = "{\"tag_name\":\"v0.6.2\",\"html_url\":\"https://github.com/yuangr/carbridge/releases/tag/v0.6.2\",\"assets\":[]}";
         dev.carbridge.probe.domain.UpdateCheckerPolicy.ReleaseInfo noApk =
             dev.carbridge.probe.domain.UpdateCheckerPolicy.parseLatestReleaseJson(noApkJson);
         ok(noApk != null && !noApk.hasDirectApkAsset()
-                && "https://github.com/yuangr/carbridge-probe/releases/tag/v0.6.2".equals(noApk.preferredDownloadUrl()),
+                && "https://github.com/yuangr/carbridge/releases/tag/v0.6.2".equals(noApk.preferredDownloadUrl()),
             "R167: Release without .apk asset cleanly falls back to html_url");
 
         ok(dev.carbridge.probe.domain.UpdateCheckerPolicy.parseLatestReleaseJson(
@@ -16736,15 +16782,17 @@ public final class ProbeTests {
                 && logs.stream().noneMatch(l -> l.startsWith("RTSP_FORCE_KEYFRAME_RECEIVED|")),
             "R169: forceKeyFrame(altDisplayUuid) routes to altScreen and does not misroute to main screen");
 
-        // 2. stopUI schedules TEARDOWN; rapid showUI keeps teardownPending + arms reopen & IDR
+        // 2. stopUI pauses stream without TEARDOWN; showUI resumes same stream & requests IDR
         Map<String, Object> stopEvt = new LinkedHashMap<>();
         stopEvt.put("type", "stopUI");
         stopEvt.put("params", Collections.singletonMap("uuid", "dd44b566-fa53-4893-b573-b6344b262958"));
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEvt, "127.0.0.1", st, log);
-        ok(st.altScreenStopRequested.get()
-                && !st.altScreenActive.get()
-                && st.altScreenTeardownPending.get(),
-            "R169: stopUI marks altScreen stopped and schedules stream-scoped TEARDOWN");
+        ok(st.altScreenPaused.get()
+                && st.altScreenActive.get()
+                && !st.altScreenStopRequested.get()
+                && !st.altScreenTeardownPending.get()
+                && st.altScreenIdrResetRequested.get(),
+            "R169: stopUI pauses altScreen in place without TEARDOWN and arms post-showUI IDR reset");
 
         st.altScreenKeyFrameRequested.set(false);
         Map<String, Object> showEvt = new LinkedHashMap<>();
@@ -16754,10 +16802,11 @@ public final class ProbeTests {
         showParams.put("url", "maps:/car/instrumentcluster/map?showCompass=1&showEta=1");
         showEvt.put("params", showParams);
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEvt, "127.0.0.1", st, log);
-        ok(st.altScreenTeardownPending.get()
+        ok(!st.altScreenPaused.get()
+                && !st.altScreenTeardownPending.get()
                 && st.altScreenKeyFrameRequested.get()
-                && st.altScreenReopenRequested.get(),
-            "R169: rapid showUI after stopUI keeps teardownPending while requesting IDR and altScreen reopen");
+                && !st.altScreenReopenRequested.get(),
+            "R169: showUI after stopUI resumes live altScreen on same stream and requests IDR without reopen");
 
         // 3. Main-screen forceKeyFrame (different UUID) still routes to main screen
         logs.clear();
@@ -17011,6 +17060,2005 @@ public final class ProbeTests {
             DaemonRecoveryPolicy.computeDensityMatchedSurface(1880, 792, 224, 450);
         ok(amapDpi.dpi == 450,
             "R172: Host 450dpi density matching for Amap navigation continuity remains intact");
+    }
+
+    private static void runRound173Tests() {
+        // 1. GNSS China AUTO_PENDING refuses uncalibrated GCJ-02 injection when no phone WGS-84 ref exists
+        Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator uncalCn =
+            new Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator();
+        Iap2VehicleLocationHelper.DatumCalibrationDecision dNoRefCn = uncalCn.evaluate(
+            31.2304, 121.4737, false, 0.0, 0.0, 999f, Long.MAX_VALUE);
+        ok(dNoRefCn.rejected
+                && dNoRefCn.mode == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING,
+            "R173: Mainland China uncalibrated GNSS rejects injection while AUTO_PENDING without native ref");
+
+        // Outside Mainland China passes through safely even without a native reference
+        Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator uncalUs =
+            new Iap2VehicleLocationHelper.VehicleGnssDatumCalibrator();
+        Iap2VehicleLocationHelper.DatumCalibrationDecision dNoRefUs = uncalUs.evaluate(
+            37.7749, -122.4194, false, 0.0, 0.0, 999f, Long.MAX_VALUE);
+        ok(!dNoRefUs.rejected
+                && dNoRefUs.mode == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING,
+            "R173: Non-China WGS-84 GNSS passes through safely without rejecting");
+
+        // 2. Runtime defaults: steering-wheel voice defaults to phone assist; cluster card-only defaults true
+        ok(!RtspRunState.carMicUplinkEnabled,
+            "R173: Steering-wheel voice key defaults to phone voice assistant (avoids type=100 port 6000 mute)");
+        ok(RtspRunState.clusterNavCardOnly,
+            "R173: Cluster Style A compact navigation card mode is enabled by default");
+
+        // 3. ClusterMapLayout Style A formatting helpers
+        String[] distM = ClusterMapLayout.splitDistance(354);
+        String[] distMUp = ClusterMapLayout.splitDistance(356);
+        String[] distKm = ClusterMapLayout.splitDistance(2640);
+        ok(distM.length == 2 && "350".equals(distM[0]) && "米".equals(distM[1])
+                && distMUp.length == 2 && "360".equals(distMUp[0]) && "米".equals(distMUp[1]),
+            "R173: splitDistance rounds meters cleanly for cluster typography");
+        ok(distKm.length == 2 && "2.6".equals(distKm[0]) && "公里".equals(distKm[1]),
+            "R173: splitDistance formats kilometers with one decimal");
+        ok("18 分钟".equals(ClusterMapLayout.formatRemainTimeMinutes(1080))
+                && "1 小时 12 分".equals(ClusterMapLayout.formatRemainTimeMinutes(4320))
+                && "".equals(ClusterMapLayout.formatRemainTimeMinutes(0)),
+            "R173: formatRemainTimeMinutes formats remaining trip time concisely");
+        Iap2RouteGuidanceHelper.SecondaryManeuver secRight =
+            new Iap2RouteGuidanceHelper.SecondaryManeuver(Iap2RouteGuidanceHelper.MAN_TYPE_RIGHT_TURN, 0, 0, "", 180);
+        ok("随后 180 米 右转".equals(ClusterMapLayout.formatSecondaryManeuver(secRight)),
+            "R173: formatSecondaryManeuver formats subsequent turn preview");
+
+        // 4. Zero-regression sanity check on cluster resolution, 24fps cap, and 450dpi Amap continuity
+        ok(VideoBitrateAdapter.CLUSTER_FPS == 24
+                && VideoBitrateAdapter.CLUSTER_TARGET_BITRATE_BPS == 2_000_000,
+            "R173: Cluster stream preserves v0.7.3 24fps / 2Mbps thermal budget");
+        DaemonRecoveryPolicy.VirtualSurfaceSpec amapDpi =
+            DaemonRecoveryPolicy.computeDensityMatchedSurface(1880, 792, 224, 450);
+        ok(amapDpi.dpi == 450,
+            "R173: 450dpi navigation density matching stays intact");
+    }
+
+    private static void runRound174Tests() {
+        // 1. Trusted APK download host whitelist (blocks untrusted hosts/redirects)
+        ok(dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost("github.com")
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost("api.github.com")
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost("objects.githubusercontent.com")
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost("release-assets.githubusercontent.com")
+                && !dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost("evil.com")
+                && !dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost("fakegithub.com")
+                && !dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost("")
+                && !dev.carbridge.probe.domain.UpdateCheckerPolicy.isTrustedDownloadHost(null),
+            "R174: APK update downloader restricts hosts strictly to GitHub / githubusercontent domains");
+
+        // 2. Zero-regression sanity checks across v0.7.3..v0.7.6 guarantees
+        ok(!RtspRunState.carMicUplinkEnabled && RtspRunState.clusterNavCardOnly,
+            "R174: Voice assist direct forward & Style A cluster card-only defaults remain intact");
+        ok(VideoBitrateAdapter.CLUSTER_FPS == 24
+                && VideoBitrateAdapter.CLUSTER_TARGET_BITRATE_BPS == 2_000_000,
+            "R174: Cluster 24fps / 2Mbps thermal cap stays intact");
+        HeadlessScreenState hs = new HeadlessScreenState();
+        ok(hs.onSystemScreenOff(true, 1000L, HeadlessScreenState.SLEEP_REASON_POWER_BUTTON)
+                == HeadlessScreenState.Action.ENTER_HEADLESS_OFF
+                && hs.onManualToggle(true, 3000L) == HeadlessScreenState.Action.RESTORE_PHYSICAL_ON
+                && !hs.isPhysicalScreenOff(),
+            "R174: Headless screen-off & restore state machine stays intact");
+        DaemonRecoveryPolicy.VirtualSurfaceSpec amapDpi =
+            DaemonRecoveryPolicy.computeDensityMatchedSurface(1880, 792, 224, 450);
+        ok(amapDpi.dpi == 450,
+            "R174: Host 450dpi navigation density matching stays intact");
+    }
+
+    private static void runRound175Tests() {
+        // 1. Display power shell fallback validator rejects Samsung One UI 9.0 rc=0 help/unknown-command text
+        ok(DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("")
+                && DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("   ")
+                && DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("OK"),
+            "R175: Valid empty or short OK output passes display power shell validator");
+        ok(!DaemonRecoveryPolicy.isDisplayPowerShellOutputValid(null)
+                && !DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("Unknown command: power-off")
+                && !DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("Display manager commands:\n  help")
+                && !DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("Usage: cmd display ...")
+                && !DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("Error: display 0 not found")
+                && !DaemonRecoveryPolicy.isDisplayPowerShellOutputValid("SecurityException: denied"),
+            "R175: Samsung One UI 9.0 / error text rejected even when cmd display exits rc=0");
+
+        // 2. Cluster altScreen post-showUI IDR throttle bypass (prevents Log 2 72ms forceKeyFrame drop)
+        ok(StreamSetupProbe.shouldAllowAltScreenKeyFrame(false, true, 0L)
+                && StreamSetupProbe.shouldAllowAltScreenKeyFrame(false, true, 72L),
+            "R175: First post-showUI cluster forceKeyFrame always bypasses 150ms burst throttle");
+        ok(!StreamSetupProbe.shouldAllowAltScreenKeyFrame(true, true, 72L)
+                && StreamSetupProbe.shouldAllowAltScreenKeyFrame(true, true, 150L),
+            "R175: Duplicate post-showUI cluster forceKeyFrame bursts still respect 150ms throttle");
+        ok(!StreamSetupProbe.shouldAllowAltScreenKeyFrame(false, false, 72L)
+                && StreamSetupProbe.shouldAllowAltScreenKeyFrame(false, false, 150L),
+            "R175: Pre-showUI cluster keyframe bursts respect 150ms throttle");
+
+        // 3. Cluster altScreen setup/reopen runs independently when BMW sends showUI while main screen is taken
+        ok(!StreamSetupProbe.shouldAttemptAltScreenSetup(false, false, false),
+            "R175: Cluster altScreen never opens prematurely before main screen or showUI");
+        ok(StreamSetupProbe.shouldAttemptAltScreenSetup(true, false, false)
+                && StreamSetupProbe.shouldAttemptAltScreenSetup(false, true, false)
+                && StreamSetupProbe.shouldAttemptAltScreenSetup(false, false, true),
+            "R175: Cluster altScreen setup/reopen runs when main video confirmed OR BMW sends showUI/reopen");
+
+        // 4. appStates-only changeModes (no resources) must NOT clear screenBorrowed or trigger UNBORROW_REBUILD
+        RtspRunState st = new RtspRunState();
+        st.videoPortConfirmed.set(true);
+        List<String> appStateLogs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> appStateLogs.add(stage + ":" + detail);
+
+        // First put session into screenBorrowed=true via real borrow(3) while video stream is active
+        Map<String, Object> borrowRes = new LinkedHashMap<>();
+        borrowRes.put("resourceID", 1L);
+        borrowRes.put("transferType", 3L);
+        Map<String, Object> borrowParams = new LinkedHashMap<>();
+        borrowParams.put("resources", Collections.singletonList(borrowRes));
+        Map<String, Object> borrowEvent = new LinkedHashMap<>();
+        borrowEvent.put("type", "changeModes");
+        borrowEvent.put("params", borrowParams);
+        EventChannelListener.dispatchParsedEvent(borrowEvent, "127.0.0.1", st, log);
+        ok(appStateLogs.stream().anyMatch(l -> l.startsWith("RTSP_CHANGE_MODES_BORROW_PAUSED"))
+                && !st.pendingStreamTeardown.get(),
+            "R175: Active-stream borrow(3) pauses pumping without tearing down type=110");
+
+        // Now dispatch appStates-only changeModes (no resources, matching BMW MGU Log 2 [9178024])
+        Map<String, Object> appStateEntry = new LinkedHashMap<>();
+        appStateEntry.put("appStateID", 1L);
+        appStateEntry.put("state", Boolean.TRUE);
+        Map<String, Object> appStateParams = new LinkedHashMap<>();
+        appStateParams.put("appStates", Collections.singletonList(appStateEntry));
+        appStateParams.put("reasonStr", "AppStateChanged");
+        Map<String, Object> appStateEvent = new LinkedHashMap<>();
+        appStateEvent.put("type", "changeModes");
+        appStateEvent.put("params", appStateParams);
+
+        EventChannelListener.dispatchParsedEvent(appStateEvent, "127.0.0.1", st, log);
+        ok(!st.pendingModesChanged.get()
+                && !st.isScreenGrantRequested()
+                && appStateLogs.stream().noneMatch(l -> l.startsWith("RTSP_CHANGE_MODES_UNBORROW_REBUILD")),
+            "R175: appStates-only changeModes preserves borrowed state and does not trigger false UNBORROW_REBUILD");
+
+        // Verify real unborrow(4) still clears screenBorrowed and schedules rebuild
+        Map<String, Object> unborrowRes = new LinkedHashMap<>();
+        unborrowRes.put("resourceID", 1L);
+        unborrowRes.put("transferType", 4L);
+        Map<String, Object> unborrowParams = new LinkedHashMap<>();
+        unborrowParams.put("resources", Collections.singletonList(unborrowRes));
+        Map<String, Object> unborrowEvent = new LinkedHashMap<>();
+        unborrowEvent.put("type", "changeModes");
+        unborrowEvent.put("params", unborrowParams);
+
+        EventChannelListener.dispatchParsedEvent(unborrowEvent, "127.0.0.1", st, log);
+        ok(st.pendingModesChanged.get()
+                && st.isScreenGrantRequested()
+                && appStateLogs.stream().anyMatch(l -> l.startsWith("RTSP_CHANGE_MODES_UNBORROW_REBUILD")),
+            "R175: Real screen unborrow(4) still clears borrowed state and triggers UNBORROW_REBUILD");
+
+        // 5. Cluster I-frame cadence & zero-regression constants
+        ok(DaemonRecoveryPolicy.CLUSTER_IFRAME_INTERVAL_SEC == 2
+                && DaemonRecoveryPolicy.VIDEO_IFRAME_INTERVAL_SEC == 10,
+            "R175: Cluster altScreen uses 2s IDR interval while main screen preserves 10s interval");
+        ok(VideoBitrateAdapter.CLUSTER_FPS == 24
+                && VideoBitrateAdapter.CLUSTER_TARGET_BITRATE_BPS == 2_000_000
+                && RtspRunState.clusterNavCardOnly
+                && !RtspRunState.carMicUplinkEnabled,
+            "R175: Cluster 24fps/2Mbps thermal cap, Style A default, and phone voice-assist default stay intact");
+    }
+
+    private static void runRound176Tests() {
+        // 1. Modern session SETUP advertises altScreenURLs (root path required when HUD is absent)
+        byte[] setupWithAlt = RtspMessage.buildCarPlaySessionModernBinaryPlist(
+            RtspRunState.CANONICAL_SESSION_UUID,
+            RtspRunState.DEFAULT_CONTROLLER_DEVICE_ID,
+            50003,
+            java.util.Arrays.asList("viewAreas", "uiContext", "focusTransfer", "altScreen"));
+        java.util.Map<String, Object> setupDict = BinaryPlistReader.parseRootDict(setupWithAlt);
+        Object altUrlsObj = setupDict != null ? setupDict.get("altScreenURLs") : null;
+        ok(altUrlsObj instanceof java.util.List
+                && ((java.util.List<?>) altUrlsObj).contains("maps:/car/instrumentcluster")
+                && ((java.util.List<?>) altUrlsObj).contains("maps:/car/instrumentcluster/map"),
+            "R176: Session SETUP includes altScreenURLs when altScreen feature is requested");
+
+        byte[] setupNoAlt = RtspMessage.buildCarPlaySessionModernBinaryPlist(
+            RtspRunState.CANONICAL_SESSION_UUID,
+            RtspRunState.DEFAULT_CONTROLLER_DEVICE_ID,
+            50003,
+            java.util.Collections.singletonList("viewAreas"));
+        java.util.Map<String, Object> setupNoAltDict = BinaryPlistReader.parseRootDict(setupNoAlt);
+        ok(setupNoAltDict != null && !setupNoAltDict.containsKey("altScreenURLs"),
+            "R176: Session SETUP omits altScreenURLs when altScreen feature is absent");
+
+        // 2. Post-SETUP GET /info qualifier includes altScreenURLs only when negotiated
+        byte[] infoAlt = RtspMessage.buildPostSetupInfoQualifierPlist(true);
+        java.util.Map<String, Object> infoAltDict = BinaryPlistReader.parseRootDict(infoAlt);
+        ok(infoAltDict != null
+                && infoAltDict.get("qualifier") instanceof java.util.List
+                && infoAltDict.get("altScreenURLs") instanceof java.util.List
+                && ((java.util.List<?>) infoAltDict.get("altScreenURLs")).contains("maps:/car/instrumentcluster"),
+            "R176: Post-SETUP GET /info qualifier advertises altScreenURLs when enabled");
+
+        byte[] infoNoAlt = RtspMessage.buildPostSetupInfoQualifierPlist(false);
+        java.util.Map<String, Object> infoNoAltDict = BinaryPlistReader.parseRootDict(infoNoAlt);
+        ok(infoNoAltDict != null
+                && infoNoAltDict.get("qualifier") instanceof java.util.List
+                && !infoNoAltDict.containsKey("altScreenURLs"),
+            "R176: Post-SETUP GET /info qualifier omits altScreenURLs when disabled");
+
+        // 3. Borrow(3) arriving after unborrow(4) before SETUP finishes preserves screenBorrowed
+        RtspRunState st = new RtspRunState();
+        java.util.List<String> logs = new java.util.ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + "|" + detail);
+        java.util.Map<String, Object> borrowParams = new java.util.LinkedHashMap<>();
+        java.util.Map<String, Object> resBorrow = new java.util.LinkedHashMap<>();
+        resBorrow.put("resourceID", 1L);
+        resBorrow.put("transferType", 3L);
+        borrowParams.put("resources", java.util.Collections.singletonList(resBorrow));
+        java.util.Map<String, Object> borrowEvent = new java.util.LinkedHashMap<>();
+        borrowEvent.put("type", "changeModes");
+        borrowEvent.put("params", borrowParams);
+
+        java.util.Map<String, Object> unborrowParams = new java.util.LinkedHashMap<>();
+        java.util.Map<String, Object> resUnborrow = new java.util.LinkedHashMap<>();
+        resUnborrow.put("resourceID", 1L);
+        resUnborrow.put("transferType", 4L);
+        unborrowParams.put("resources", java.util.Collections.singletonList(resUnborrow));
+        java.util.Map<String, Object> unborrowEvent = new java.util.LinkedHashMap<>();
+        unborrowEvent.put("type", "changeModes");
+        unborrowEvent.put("params", unborrowParams);
+
+        st.pendingModesChanged.set(true);
+        st.videoPortConfirmed.set(false);
+        st.streamSetupSuccess.set(false);
+        EventChannelListener.dispatchParsedEvent(borrowEvent, "127.0.0.1", st, log);
+        ok(!st.pendingModesChanged.get()
+                && logs.stream().anyMatch(l -> l.contains("preserveBorrowed=true")),
+            "R176: Pre-stream borrow(3) interrupting a pending rebuild preserves screenBorrowed=true");
+
+        logs.clear();
+        EventChannelListener.dispatchParsedEvent(unborrowEvent, "127.0.0.1", st, log);
+        ok(st.pendingModesChanged.get()
+                && st.isScreenGrantRequested()
+                && logs.stream().anyMatch(l -> l.startsWith("RTSP_CHANGE_MODES_UNBORROW_REBUILD")),
+            "R176: Subsequent unborrow(4) rebuilds type=110 after interrupted borrow(3)");
+
+        // 4. Plain pre-stream borrow(3) with no pending rebuild remains silent/unborrowed
+        RtspRunState fresh = new RtspRunState();
+        logs.clear();
+        EventChannelListener.dispatchParsedEvent(borrowEvent, "127.0.0.1", fresh, log);
+        ok(!fresh.pendingModesChanged.get()
+                && logs.stream().noneMatch(l -> l.contains("preserveBorrowed=true")),
+            "R176: Initial pre-stream borrow(3) without pending rebuild stays silent");
+    }
+
+    private static void runRound177Tests() {
+        // 1. type=111 SETUP retains verified BMW MGU-48 v0.7.8 schema: type, streamConnectionID, uuid, latencyMs=50 (no displayUUID)
+        byte[] altSetup = RtspMessage.buildCarPlayAltScreenStreamBinaryPlist(205L, InfoDescriptorParser.BMW_IC_UUID);
+        java.util.Map<String, Object> altDict = BinaryPlistReader.parseRootDict(altSetup);
+        java.util.Map<?, ?> s0 = (java.util.Map<?, ?>) ((java.util.List<?>) altDict.get("streams")).get(0);
+        ok(((Number) s0.get("type")).intValue() == 111
+                && InfoDescriptorParser.BMW_IC_UUID.equals(s0.get("uuid"))
+                && Long.valueOf(205L).equals(s0.get("streamConnectionID"))
+                && !s0.containsKey("displayUUID")
+                && s0.get("latencyMs") instanceof Number
+                && ((Number) s0.get("latencyMs")).intValue() == 50,
+            "R177: type=111 SETUP retains latencyMs=50 and omits displayUUID");
+
+        // 2. Post-SETUP GET /info qualifier includes uiContextURLs when negotiated
+        byte[] infoBoth = RtspMessage.buildPostSetupInfoQualifierPlist(true, true);
+        java.util.Map<String, Object> bothDict = BinaryPlistReader.parseRootDict(infoBoth);
+        ok(bothDict != null
+                && bothDict.containsKey("altScreenURLs")
+                && java.util.Arrays.asList("maps:", "mobilephone:", "nowplaying:").equals(bothDict.get("uiContextURLs")),
+            "R177: Post-SETUP GET /info advertises uiContextURLs when uiContext is negotiated");
+
+        byte[] infoAltOnly = RtspMessage.buildPostSetupInfoQualifierPlist(true, false);
+        java.util.Map<String, Object> altOnlyDict = BinaryPlistReader.parseRootDict(infoAltOnly);
+        ok(altOnlyDict != null && altOnlyDict.containsKey("altScreenURLs") && !altOnlyDict.containsKey("uiContextURLs"),
+            "R177: Post-SETUP GET /info omits uiContextURLs when uiContext is not negotiated");
+
+        // 3. stripInlineParameterSetNals strips SPS/PPS for H.264 and VPS/SPS/PPS/SEI for HEVC (AVCC 4-byte length-prefixed)
+        java.util.List<byte[]> h264In = java.util.Arrays.asList(
+            new byte[] { 0x00, 0x00, 0x00, 0x02, 0x67, 0x42 },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, 0x68, (byte) 0xCE },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, 0x65, 0x11 },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, 0x41, 0x22 },
+            new byte[] { 0x00, 0x00, 0x00, 0x01 });
+        java.util.List<byte[]> h264Out = H264VideoStreamer.stripInlineParameterSetNals(h264In, false);
+        ok(h264Out.size() == 2 && (h264Out.get(0)[4] & 0x1F) == 5 && (h264Out.get(1)[4] & 0x1F) == 1,
+            "R177: H.264 stripInlineParameterSetNals removes AVCC NAL 7/8 and short arrays, keeps IDR/P");
+
+        java.util.List<byte[]> hevcIn = java.util.Arrays.asList(
+            new byte[] { 0x00, 0x00, 0x00, 0x02, (byte) (32 << 1), 0x01 },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, (byte) (33 << 1), 0x01 },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, (byte) (34 << 1), 0x01 },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, (byte) (39 << 1), 0x01 },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, (byte) (40 << 1), 0x01 },
+            new byte[] { 0x00, 0x00, 0x00, 0x02, (byte) (19 << 1), 0x01 },
+            new byte[] { 0x00, 0x00, 0x00, 0x01, (byte) (19 << 1) });
+        java.util.List<byte[]> hevcOut = H264VideoStreamer.stripInlineParameterSetNals(hevcIn, true);
+        ok(hevcOut.size() == 1 && ((hevcOut.get(0)[4] >>> 1) & 0x3F) == 19,
+            "R177: HEVC stripInlineParameterSetNals removes AVCC VPS/SPS/PPS/SEI and short arrays, keeps IRAP");
+
+        // 4. hexBytes helper formats lowercase hex accurately
+        ok("01abff".equals(H264VideoStreamer.hexBytes(new byte[] { 0x01, (byte) 0xAB, (byte) 0xFF }, 10)),
+            "R177: H264VideoStreamer.hexBytes formats lowercase hex");
+    }
+
+    private static void runRound178Tests() {
+        // 1. Three-tier adaptive VFR (60fps active -> 30fps cruise -> ~8fps deep-idle)
+        ok(DaemonRecoveryPolicy.resolveCompositorFrameIntervalNs(
+                true, true, 1_000_000_000L, 500_000_000L, false)
+                == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_60FPS,
+            "R178: active interaction keeps 60fps in VFR");
+        ok(DaemonRecoveryPolicy.resolveCompositorFrameIntervalNs(
+                true, true, 8_000_000_000L, 2_000_000_000L, false)
+                == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_30FPS,
+            "R178: 6s-20s cruise steps down to 30fps");
+        ok(DaemonRecoveryPolicy.resolveCompositorFrameIntervalNs(
+                true, true, 25_000_000_000L, 2_000_000_000L, false)
+                == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_IDLE_8FPS,
+            "R178: >=20s idle and >=1.5s quiet content enters 8fps deep-idle VFR");
+        ok(DaemonRecoveryPolicy.resolveCompositorFrameIntervalNs(
+                true, true, 25_000_000_000L, 400_000_000L, false)
+                == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_30FPS,
+            "R178: moving map content (<1.5s quiet) stays at 30fps even after 20s idle");
+        ok(DaemonRecoveryPolicy.resolveCompositorFrameIntervalNs(
+                true, true, 25_000_000_000L, 5_000_000_000L, true)
+                == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_60FPS,
+            "R178: active video playback never throttles into deep-idle VFR");
+        ok(DaemonRecoveryPolicy.resolveCompositorFrameIntervalNs(
+                false, true, 25_000_000_000L, 2_000_000_000L, false)
+                == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_IDLE_8FPS,
+            "R178: 30fps mode with adaptive VFR enabled also steps down to 8fps when quiet");
+
+        // 2. Stale non-IDR frame drop IDR recovery threshold
+        ok(!DaemonRecoveryPolicy.shouldRequestIdrAfterStaleDrop(3),
+            "R178: <4 consecutive stale non-IDR drops do not force IDR");
+        ok(DaemonRecoveryPolicy.shouldRequestIdrAfterStaleDrop(4),
+            "R178: >=4 consecutive stale non-IDR drops trigger proactive IDR");
+
+        // 3. Classic Bluetooth ACL auto-connect policy
+        long nowMs = 2_000_000L;
+        ok(DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                true, true, true, false, 0L, 0L, nowMs),
+            "R178: classic matched peer triggers auto-connect when enabled and idle");
+        ok(!DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                false, true, true, false, 0L, 0L, nowMs),
+            "R178: auto-connect disabled suppresses ACL trigger");
+        ok(!DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                true, false, true, false, 0L, 0L, nowMs),
+            "R178: BLE-only ACL never triggers auto-connect");
+        ok(!DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                true, true, false, false, 0L, 0L, nowMs),
+            "R178: unmatched Bluetooth peer never triggers auto-connect");
+        ok(!DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                true, true, true, true, 0L, 0L, nowMs),
+            "R178: busy session suppresses duplicate auto-connect");
+        ok(!DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                true, true, true, false, nowMs - 60_000L, 0L, nowMs),
+            "R178: manual disconnect 10-min cooldown suppresses auto-connect");
+        ok(!DaemonRecoveryPolicy.shouldTriggerAutoConnectOnAcl(
+                true, true, true, false, 0L, nowMs - 10_000L, nowMs),
+            "R178: 30s ACL debounce suppresses rapid repeated auto-connect");
+    }
+
+    private static void runRound179Tests() {
+        // 1. VFR tier label mapping & StreamSetupProbe supplier wiring
+        ok("ACTIVE/60fps".equals(DaemonRecoveryPolicy.describeCompositorVfrTier(
+                DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_60FPS)),
+            "R179: 60fps interval describes ACTIVE/60fps");
+        ok("CRUISE/30fps".equals(DaemonRecoveryPolicy.describeCompositorVfrTier(
+                DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_30FPS)),
+            "R179: 30fps interval describes CRUISE/30fps");
+        ok("IDLE/8fps".equals(DaemonRecoveryPolicy.describeCompositorVfrTier(
+                DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_IDLE_8FPS)),
+            "R179: 8fps interval describes IDLE/8fps");
+        StreamSetupProbe.setVfrTierSupplier(null);
+        ok("unknown".equals(StreamSetupProbe.queryVfrTierLabel()),
+            "R179: unset VFR tier supplier falls back to unknown");
+        StreamSetupProbe.setVfrTierSupplier(() -> "IDLE/8fps");
+        ok("IDLE/8fps".equals(StreamSetupProbe.queryVfrTierLabel()),
+            "R179: registered VFR tier supplier reports active tier label");
+        StreamSetupProbe.setVfrTierSupplier(null);
+
+        // 2. Borrow(3) keeps live TCP socket alive & unborrow(4) triggers instant refresh when socket is open
+        RtspRunState st = new RtspRunState();
+        st.videoPortConfirmed.set(true);
+        java.net.Socket fakeLiveSock = new java.net.Socket() {
+            @Override public boolean isClosed() { return false; }
+            @Override public boolean isConnected() { return true; }
+        };
+        st.activeVideoTcp.set(fakeLiveSock);
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + ":" + detail);
+
+        Map<String, Object> borrowRes = new LinkedHashMap<>();
+        borrowRes.put("resourceID", 1L);
+        borrowRes.put("transferType", 3L);
+        Map<String, Object> borrowEvent = new LinkedHashMap<>();
+        borrowEvent.put("type", "changeModes");
+        borrowEvent.put("params", Collections.singletonMap("resources", Collections.singletonList(borrowRes)));
+
+        EventChannelListener.dispatchParsedEvent(borrowEvent, "127.0.0.1", st, log);
+        ok(st.screenBorrowed.get() && !st.pendingStreamTeardown.get()
+                && logs.stream().anyMatch(l -> l.startsWith("RTSP_CHANGE_MODES_BORROW_PAUSED")),
+            "R179: borrow(3) pauses stream pumping without scheduling TEARDOWN");
+
+        logs.clear();
+        Map<String, Object> unborrowRes = new LinkedHashMap<>();
+        unborrowRes.put("resourceID", 1L);
+        unborrowRes.put("transferType", 4L);
+        Map<String, Object> unborrowEvent = new LinkedHashMap<>();
+        unborrowEvent.put("type", "changeModes");
+        unborrowEvent.put("params", Collections.singletonMap("resources", Collections.singletonList(unborrowRes)));
+
+        EventChannelListener.dispatchParsedEvent(unborrowEvent, "127.0.0.1", st, log);
+        ok(!st.screenBorrowed.get() && st.pendingUnborrowRefresh.get() && !st.pendingModesChanged.get()
+                && logs.stream().anyMatch(l -> l.startsWith("RTSP_CHANGE_MODES_UNBORROW_RESUME")),
+            "R179: unborrow(4) with live TCP socket schedules instant avcC+IDR refresh instead of rebuild");
+
+        // 3. Alt-screen SPS/PPS strip diagnostic flag defaults to false (preserves inline SPS/PPS for BMW cluster)
+        ok(!RtspRunState.altScreenStripSpsPps,
+            "R179: altScreenStripSpsPps defaults to false");
+    }
+
+    private static void runRound180Tests() {
+        // 1. shouldRetryPreRecordFallback: skip fallback after long established session (ignition off)
+        ok(DaemonRecoveryPolicy.shouldRetryPreRecordFallback("RTSP_CONTROL_CLOSED", false, false, 1200L),
+            "R180: early RTSP_CONTROL_CLOSED before session establishment retries pre-RECORD fallback");
+        ok(DaemonRecoveryPolicy.shouldRetryPreRecordFallback("RTSP_CONTROL_CLOSED", false, true, 5000L),
+            "R180: short established session (<15s) still allows pre-RECORD fallback");
+        ok(!DaemonRecoveryPolicy.shouldRetryPreRecordFallback("RTSP_CONTROL_CLOSED", false, true, 15_000L),
+            "R180: established session >=15s skips redundant pre-RECORD fallback");
+        ok(!DaemonRecoveryPolicy.shouldRetryPreRecordFallback("RTSP_CONTROL_CLOSED", true, false, 500L),
+            "R180: canceled session never retries pre-RECORD fallback");
+        ok(!DaemonRecoveryPolicy.shouldRetryPreRecordFallback("RTSP_CONNECT_FAILED", false, false, 500L),
+            "R180: non-RTSP_CONTROL_CLOSED result never retries pre-RECORD fallback");
+
+        // 2. altScreenClosedByPeer is cleared by explicit stopUI
+        RtspRunState altSt = new RtspRunState();
+        altSt.altScreenClosedByPeer.set(true);
+        altSt.altScreenReopenRequested.set(true);
+        List<String> altLogs = new ArrayList<>();
+        ProbeSession.Log altLog = (stage, detail) -> altLogs.add(stage + ":" + detail);
+        Map<String, Object> stopUiEvent = new LinkedHashMap<>();
+        stopUiEvent.put("type", "stopUI");
+        EventChannelListener.dispatchParsedEvent(stopUiEvent, "127.0.0.1", altSt, altLog);
+        ok(!altSt.altScreenClosedByPeer.get() && !altSt.altScreenReopenRequested.get() && altSt.altScreenPaused.get()
+                && altLogs.stream().anyMatch(l -> l.startsWith("RTSP_ALT_SCREEN_STOP_UI")),
+            "R180: explicit stopUI clears altScreenClosedByPeer and prevents auto-reopen");
+
+        // 3. unborrow(4) with live TCP socket only arms pendingUnborrowRefresh without concurrent event-thread burst
+        RtspRunState ubSt = new RtspRunState();
+        ubSt.videoPortConfirmed.set(true);
+        ubSt.screenBorrowed.set(true);
+        java.net.Socket fakeLiveSock = new java.net.Socket() {
+            @Override public boolean isClosed() { return false; }
+            @Override public boolean isConnected() { return true; }
+        };
+        ubSt.activeVideoTcp.set(fakeLiveSock);
+        List<String> ubLogs = new ArrayList<>();
+        ProbeSession.Log ubLog = (stage, detail) -> ubLogs.add(stage + ":" + detail);
+        Map<String, Object> unborrowRes = new LinkedHashMap<>();
+        unborrowRes.put("resourceID", 1L);
+        unborrowRes.put("transferType", 4L);
+        Map<String, Object> unborrowEvent = new LinkedHashMap<>();
+        unborrowEvent.put("type", "changeModes");
+        unborrowEvent.put("params", Collections.singletonMap("resources", Collections.singletonList(unborrowRes)));
+        EventChannelListener.dispatchParsedEvent(unborrowEvent, "127.0.0.1", ubSt, ubLog);
+        ok(!ubSt.screenBorrowed.get() && ubSt.pendingUnborrowRefresh.get() && !ubSt.pendingModesChanged.get()
+                && ubLogs.stream().anyMatch(l -> l.startsWith("RTSP_CHANGE_MODES_UNBORROW_RESUME"))
+                && ubLogs.stream().noneMatch(l -> l.startsWith("VIDEO_BURST_TRIGGERED")),
+            "R180: unborrow(4) hands refresh strictly to video pump thread without concurrent event-thread burst");
+    }
+
+    private static void runRound181Tests() {
+        // 1. Bounded exponential backoff for mid-session alt-screen peer disconnect
+        ok(DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(0) == 3_000L,
+            "R181: alt-screen reconnect backoff attempt 0 is 3000ms");
+        ok(DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(1) == 6_000L,
+            "R181: alt-screen reconnect backoff attempt 1 is 6000ms");
+        ok(DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(2) == 12_000L,
+            "R181: alt-screen reconnect backoff attempt 2 is 12000ms");
+        ok(DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(3) == -1L,
+            "R181: alt-screen reconnect backoff stops after 3 attempts");
+        ok(DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(-2) == 3_000L,
+            "R181: negative attempt count clamps to 3000ms");
+
+        // 2. Explicit stopUI clears backoff schedule and attempt counter
+        RtspRunState st = new RtspRunState();
+        st.altScreenClosedByPeer.set(true);
+        st.altScreenReconnectAttempts.set(2);
+        st.altScreenReconnectNotBeforeMs.set(999_999L);
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + ":" + detail);
+        Map<String, Object> stopUi = new LinkedHashMap<>();
+        stopUi.put("type", "stopUI");
+        EventChannelListener.dispatchParsedEvent(stopUi, "127.0.0.1", st, log);
+        ok(!st.altScreenClosedByPeer.get()
+                && st.altScreenReconnectAttempts.get() == 0
+                && st.altScreenReconnectNotBeforeMs.get() == 0L,
+            "R181: stopUI clears alt-screen reconnect backoff timestamp and attempt count");
+
+        // 3. SessionHealthSummary aggregates borrow/alt/VFR/drop/TCP metrics
+        SessionHealthSummary hs = new SessionHealthSummary();
+        hs.record("RTSP_CHANGE_MODES_BORROW_PAUSED", "transferType=3");
+        hs.record("RTSP_CHANGE_MODES_UNBORROW_RESUME", "transferType=4");
+        hs.record("RTSP_CHANGE_MODES_BORROW_PAUSED", "transferType=3");
+        hs.record("RTSP_CHANGE_MODES_UNBORROW_REBUILD", "transferType=4");
+        hs.record("RTSP_ALT_SCREEN_STARTED", "port=5000");
+        hs.record("VIDEO_ALT_SCREEN_PUMP_EXIT", "sentFrames=100");
+        hs.record("RTSP_ALT_SCREEN_BACKOFF_REOPEN_QUEUED", "attempt=1");
+        hs.record("VIDEO_STREAM_PUMPING", "sentFrames=100 vfr=ACTIVE/60fps");
+        hs.record("VIDEO_STREAM_PUMPING", "sentFrames=200 vfr=CRUISE/30fps");
+        hs.record("VIDEO_STREAM_PUMPING", "sentFrames=250 vfr=IDLE/8fps");
+        hs.record("VIDEO_STALE_FRAMES_DROPPED", "dropped=2");
+        hs.record("VIDEO_TCP_EOF", "closed");
+        String formatted = hs.formatSummary(125_400L);
+        ok(hs.getBorrowCount() == 2 && hs.getUnborrowResumeCount() == 1 && hs.getUnborrowRebuildCount() == 1
+                && hs.getAltScreenStartedCount() == 1 && hs.getAltScreenExitCount() == 1 && hs.getAltScreenReopenCount() == 1
+                && hs.getVfrActiveTicks() == 1 && hs.getVfrCruiseTicks() == 1 && hs.getVfrIdleTicks() == 1
+                && hs.getStaleDropEvents() == 1 && hs.getTcpErrorEvents() == 1
+                && formatted.contains("durationSec=125")
+                && formatted.contains("borrow=2 unborrowResume=1 unborrowRebuild=1")
+                && formatted.contains("vfr(A/C/I)=1/1/1"),
+            "R181: SessionHealthSummary aggregates and formats all session health metrics");
+    }
+
+    private static void runRound182Tests() {
+        // 1. Centralized AppCatalog lookup
+        ok(AppCatalog.isAmapPackage("com.autonavi.minimap")
+                && AppCatalog.isAmapPackage("com.autonavi.amapauto")
+                && !AppCatalog.isAmapPackage("com.baidu.BaiduMap"),
+            "R182: AppCatalog identifies Amap phone and auto packages");
+        ok(AppCatalog.isKnownNavPackage(AppCatalog.PKG_BAIDU_MAP)
+                && AppCatalog.isKnownNavPackage(AppCatalog.PKG_GOOGLE_MAPS)
+                && !AppCatalog.isKnownNavPackage(AppCatalog.PKG_APPLE_MUSIC),
+            "R182: AppCatalog separates known navigation and media packages");
+        ok(AppCatalog.isKnownMediaPackage(AppCatalog.PKG_APPLE_MUSIC)
+                && AppCatalog.isKnownMediaPackage(AppCatalog.PKG_NETEASE_MUSIC)
+                && !AppCatalog.isKnownMediaPackage(null),
+            "R182: AppCatalog identifies known media packages safely");
+
+        // 2. Generic Bluetooth address & dynamic suffix helpers on VerifiedChannel
+        ok(VerifiedChannel.isValidBluetoothAddress("AA:BB:CC:DD:EE:FF")
+                && !VerifiedChannel.isValidBluetoothAddress("INVALID")
+                && VerifiedChannel.matchesSuffix("AA:BB:CC:DD:12:34", "12:34")
+                && !VerifiedChannel.matchesSuffix("AA:BB:CC:DD:12:34", "99:99")
+                && !VerifiedChannel.matchesSuffix("AA:BB:CC:DD:12:34", ""),
+            "R182: VerifiedChannel supports generic Bluetooth address validation and dynamic suffix matching");
+
+        // 3. Configurable repository URL builders on UpdateCheckerPolicy
+        ok(dev.carbridge.probe.domain.UpdateCheckerPolicy.REPO_WEB_URL.equals(
+                    dev.carbridge.probe.domain.UpdateCheckerPolicy.buildRepoWebUrl(null, null))
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.RELEASES_WEB_URL.equals(
+                    dev.carbridge.probe.domain.UpdateCheckerPolicy.buildReleasesWebUrl("", ""))
+                && dev.carbridge.probe.domain.UpdateCheckerPolicy.buildLatestReleaseApiUrl("org", "app")
+                    .endsWith("/repos/org/app/releases/latest"),
+            "R182: UpdateCheckerPolicy builds parameterized GitHub release URLs");
+    }
+
+    private static void runRound183Tests() {
+        ok(CarDisplayLayout.shouldUseFreeformLandscape("com.autonavi.minimap")
+                && CarDisplayLayout.shouldUseFreeformLandscape("com.baidu.BaiduMap")
+                && CarDisplayLayout.shouldUseFreeformLandscape("com.tencent.map")
+                && !CarDisplayLayout.shouldUseFreeformLandscape("com.apple.android.music")
+                && !CarDisplayLayout.shouldUseFreeformLandscape("dev.carbridge.probe")
+                && !CarDisplayLayout.shouldUseFreeformLandscape(null),
+            "R183: shouldUseFreeformLandscape targets portrait-locked map apps only");
+        String s1 = CarDisplayLayout.summarizeCompatShellOutput("", 9, 9);
+        String s2 = CarDisplayLayout.summarizeCompatShellOutput("SecurityException:\n  non-debuggable   app", 0, 9);
+        ok("ok=9/9".equals(s1)
+                && s2.startsWith("ok=0/9 msg=SecurityException: non-debuggable app"),
+            "R183: summarizeCompatShellOutput compacts multi-line compat diagnostics");
+
+        // 1. Telephony downlink soft limiter: reduces full-scale +/-32767 peaks with headroom
+        byte[] clipPcm = new byte[4];
+        clipPcm[0] = (byte) 0xFF; clipPcm[1] = (byte) 0x7F; // +32767
+        clipPcm[2] = (byte) 0x00; clipPcm[3] = (byte) 0x80; // -32768
+        int limitedPeak = AudioPcmProcessor.applySoftLimiterPcm16Le(clipPcm, clipPcm.length, 0.707f);
+        ok(limitedPeak > 20000 && limitedPeak <= 24000,
+            "R183: applySoftLimiterPcm16Le attenuates full-scale downlink PCM by -3dB without hard clipping");
+
+        // 2. Thermal-capped VirtualDisplay surface spec: caps 450dpi split at 2560px and scales DPI to keep sw>=600dp
+        DaemonRecoveryPolicy.VirtualSurfaceSpec thermalSplit =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                "com.autonavi.minimap", 1764, 768, 200, 450, true, 0);
+        ok(thermalSplit.width <= DaemonRecoveryPolicy.MAX_THERMAL_VIRTUAL_SURFACE_DIM
+                && thermalSplit.width >= 2540
+                && thermalSplit.height > 1050 && thermalSplit.height < 1180
+                && thermalSplit.dpi >= 280 && thermalSplit.dpi <= 300
+                && Math.round(thermalSplit.height * 160f / thermalSplit.dpi) >= 600,
+            "R183: computeThermalCappedSessionSurfaceSpec caps 450dpi split surface at 2560px and scales DPI for sw>=600dp");
+
+        // 3. Thermal 4-tier VFR: drops to ~20fps eco-cruise after 30s inactivity even with active 3D map redraws
+        long ecoNs = DaemonRecoveryPolicy.resolveThermalCompositorFrameIntervalNs(
+            true, true, 35_000_000_000L, 100_000_000L, false);
+        long videoNs = DaemonRecoveryPolicy.resolveThermalCompositorFrameIntervalNs(
+            true, true, 35_000_000_000L, 100_000_000L, true);
+        long idleNs = DaemonRecoveryPolicy.resolveThermalCompositorFrameIntervalNs(
+            true, true, 35_000_000_000L, 2_000_000_000L, false);
+        ok(ecoNs == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_CRUISE_LOW_20FPS
+                && "CRUISE_ECO/20fps".equals(DaemonRecoveryPolicy.describeCompositorVfrTier(ecoNs))
+                && videoNs == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_60FPS
+                && idleNs == DaemonRecoveryPolicy.MIN_FRAME_INTERVAL_NS_IDLE_8FPS,
+            "R183: resolveThermalCompositorFrameIntervalNs enters 20fps eco-cruise for 3D maps without throttling video");
+
+        // 4. Relaxed Amap traffic-light parser tolerance (link sum mismatch <= 15m, multi-light scan, showType=1)
+        String tolType2 = "{\"linkInfo\":["
+            + "{\"length\":80,\"lon\":[121.47000,121.47100],\"lat\":[31.23000,31.23000]},"
+            + "{\"length\":55,\"lon\":[121.47100,121.47200],\"lat\":[31.23000,31.23000]}"
+            + "]}";
+        java.util.List<dev.carbridge.probe.domain.AmapTrafficLightHelper.LinkEndpoint> tolEnds =
+            dev.carbridge.probe.domain.AmapTrafficLightHelper.parseLinkEndpoints(tolType2, 140L);
+        String multiType12 = "{\"commonInfos\":["
+            + "{\"pos\":{\"lon\":121.49000,\"lat\":31.25000},\"statusInfos\":[]},"
+            + "{\"pos\":{\"lon\":121.47110,\"lat\":31.23005},\"statusInfos\":[{\"mainAction\":8,\"showType\":1,\"status\":4,\"remainTime\":18}]}"
+            + "]}";
+        dev.carbridge.probe.domain.AmapTrafficLightHelper.TrafficSignal tolSig =
+            dev.carbridge.probe.domain.AmapTrafficLightHelper.parseType12TrafficLight(
+                multiType12, tolEnds, 320, 1, 50_000L);
+        ok(tolEnds.size() == 2 && tolSig != null
+                && tolSig.color == dev.carbridge.probe.domain.AmapTrafficLightHelper.COLOR_GREEN
+                && "直行绿灯 18s".equals(tolSig.formatLabel(50_000L)),
+            "R183: AmapTrafficLightHelper accepts +/-5m link tolerance, 25m GPS snap, 350m range, and showType=1");
+    }
+
+    private static void runRound184Tests() {
+        // 1. SessionHealthSummary counts CRUISE_ECO/20fps alongside CRUISE/30fps
+        SessionHealthSummary hsEco = new SessionHealthSummary();
+        hsEco.record("VIDEO_STREAM_PUMPING", "vfr=ACTIVE/60fps");
+        hsEco.record("VIDEO_STREAM_PUMPING", "vfr=CRUISE/30fps");
+        hsEco.record("VIDEO_STREAM_PUMPING", "vfr=CRUISE_ECO/20fps");
+        hsEco.record("VIDEO_STREAM_PUMPING", "vfr=CRUISE_ECO/20fps");
+        hsEco.record("VIDEO_STREAM_PUMPING", "vfr=IDLE/8fps");
+        ok(hsEco.getVfrActiveTicks() == 1
+                && hsEco.getVfrCruiseTicks() == 3
+                && hsEco.getVfrIdleTicks() == 1
+                && hsEco.formatSummary(60_000L).contains("vfr(A/C/I)=1/3/1"),
+            "R184: SessionHealthSummary counts CRUISE_ECO/20fps inside cruise VFR ticks");
+
+        // 2. Notification TBT fallback parser
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot nRight =
+            Iap2RouteGuidanceHelper.parseAmapNavigationNotification(
+                "前方300米右转进入深南大道", "剩余12.5公里 预计25分钟", "", "", 1000L, 1_700_000_000_000L);
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot nUTurn =
+            Iap2RouteGuidanceHelper.parseAmapNavigationNotification(
+                "1.2公里后掉头", "沿滨海大道行驶 剩余1小时5分钟", "", "", 2000L, 1_700_000_000_000L);
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot nKeepLeft =
+            Iap2RouteGuidanceHelper.parseAmapNavigationNotification(
+                "200米后靠左行驶", "进入科技南路", "", "", 3000L, 0L);
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot nArrive =
+            Iap2RouteGuidanceHelper.parseAmapNavigationNotification(
+                "已到达目的地附近", "", "", "", 4000L, 0L);
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot nMusic =
+            Iap2RouteGuidanceHelper.parseAmapNavigationNotification(
+                "Music", "Now Playing 3分钟", "", "", 5000L, 0L);
+        ok(nRight != null && nRight.isActiveRoute()
+                && nRight.maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_RIGHT_TURN
+                && nRight.segRemainDisM == 300
+                && "深南大道".equals(nRight.afterRoadName)
+                && nRight.routeRemainDisM == 12500
+                && nRight.routeRemainTimeSec == 1500
+                && nRight.etaEpochSec == 1_700_001_500L,
+            "R184: parseAmapNavigationNotification parses right turn, road, distance, and ETA");
+        ok(nUTurn != null
+                && nUTurn.maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_U_TURN
+                && nUTurn.segRemainDisM == 1200
+                && "滨海大道".equals(nUTurn.afterRoadName)
+                && nUTurn.routeRemainTimeSec == 3900
+                && nKeepLeft != null
+                && nKeepLeft.maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_KEEP_LEFT
+                && nKeepLeft.segRemainDisM == 200
+                && "科技南路".equals(nKeepLeft.afterRoadName)
+                && nArrive != null
+                && nArrive.routeState == Iap2RouteGuidanceHelper.ROUTE_STATE_ARRIVED
+                && nArrive.maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_ARRIVE_AT_DESTINATION
+                && nMusic == null,
+            "R184: parseAmapNavigationNotification handles U-turn, keep-left, arrival, and ignores non-nav");
+
+        // 3. Three-way snapshot selection prioritizes IPC and falls back to notification TBT
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot idle = Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle();
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot ipcLeft = new Iap2RouteGuidanceHelper.RouteGuidanceSnapshot(
+            Iap2RouteGuidanceHelper.ROUTE_STATE_ROUTE_SET,
+            Iap2RouteGuidanceHelper.MANEUVER_STATE_CONTINUE,
+            Iap2RouteGuidanceHelper.MAN_TYPE_LEFT_TURN,
+            0, 0, "", "北环大道", "", "Amap", 500, 4000, 480, 0L, 1500L);
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot pickedFallback =
+            Iap2RouteGuidanceHelper.selectFresherSnapshot(idle, idle, nRight, 2000L);
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot pickedIpc =
+            Iap2RouteGuidanceHelper.selectFresherSnapshot(idle, ipcLeft, nRight, 2000L);
+        ok(pickedFallback == nRight && pickedIpc == ipcLeft,
+            "R184: 3-way selectFresherSnapshot falls back to notification TBT only when primary IPC is idle");
+
+        // 4. VideoFrameSource.prepareKeyFrameRefresh() delegates to requestKeyFrame() without onStreamReset()
+        final int[] counts = new int[2];
+        VideoFrameSource dummySrc = new VideoFrameSource() {
+            @Override public String describe() { return "dummy"; }
+            @Override public byte[] codecConfig() { return null; }
+            @Override public java.util.List<byte[]> keyFrameNalUnits() { return java.util.Collections.emptyList(); }
+            @Override public void requestKeyFrame() { counts[0]++; }
+            @Override public void onStreamReset() { counts[1]++; }
+            @Override public void release() {}
+        };
+        dummySrc.prepareKeyFrameRefresh();
+        ok(counts[0] == 1 && counts[1] == 0,
+            "R184: VideoFrameSource.prepareKeyFrameRefresh delegates to requestKeyFrame without onStreamReset");
+    }
+
+    private static void runRound185Tests() {
+        // 1. Daemon handshake validity guard edge cases
+        ok(!DaemonRecoveryPolicy.isValidDaemonHandshake(true, -1, 0)
+                && !DaemonRecoveryPolicy.isValidDaemonHandshake(true, -1, 23)
+                && !DaemonRecoveryPolicy.isValidDaemonHandshake(true, 2000, 0)
+                && !DaemonRecoveryPolicy.isValidDaemonHandshake(true, 2000, -1)
+                && !DaemonRecoveryPolicy.isValidDaemonHandshake(false, 2000, 23)
+                && DaemonRecoveryPolicy.isValidDaemonHandshake(true, 2000, 23)
+                && DaemonRecoveryPolicy.isValidDaemonHandshake(true, 0, 23),
+            "R185: isValidDaemonHandshake rejects dead binders, negative UIDs, and non-positive protocol versions");
+
+        // 2. Reinstalled app UID refresh authorization check
+        ok(!dev.carbridge.probe.domain.IpcSecurityPolicy.isAllowedDaemonCallerUid(10234, 10299)
+                && dev.carbridge.probe.domain.IpcSecurityPolicy.isAllowedDaemonCallerUid(10299, 10299)
+                && dev.carbridge.probe.domain.IpcSecurityPolicy.isAllowedDaemonCallerUid(0, 10299)
+                && dev.carbridge.probe.domain.IpcSecurityPolicy.isAllowedDaemonCallerUid(2000, 10299)
+                && !dev.carbridge.probe.domain.IpcSecurityPolicy.isAllowedDaemonCallerUid(10300, 10299),
+            "R185: isAllowedDaemonCallerUid accepts refreshed app UID and root/shell while rejecting stale/unrelated UIDs");
+    }
+
+    private static void runRound186Tests() {
+        // 1. Fresh split surface caps at 2560px, scales DPI to preserve sw>=600dp, and stays identical on app switch
+        DaemonRecoveryPolicy.VirtualSurfaceSpec splitInit =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                "com.autonavi.minimap", 1764, 768, 200, 450, true, 0);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec biliSwitch =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                "com.bilibili.app.in", 1764, 768, 200, 450, true, splitInit.dpi);
+        int splitSwDp = Math.round(splitInit.height * 160f / splitInit.dpi);
+        ok(splitInit.width <= DaemonRecoveryPolicy.MAX_THERMAL_VIRTUAL_SURFACE_DIM
+                && splitInit.dpi < 450 && splitSwDp >= 600
+                && biliSwitch.width == splitInit.width
+                && biliSwitch.height == splitInit.height
+                && biliSwitch.dpi == splitInit.dpi,
+            "R186: thermal cap scales DPI to keep sw>=600dp with zero resize jitter on app switch");
+
+        // 2. Split -> Fullscreen -> Split toggle keeps locked DPI and sw>=600dp without shrinking card height
+        DaemonRecoveryPolicy.VirtualSurfaceSpec fullToggle =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                "com.autonavi.minimap", 2520, 768, 200, 450, true, splitInit.dpi);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec backToSplit =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                "com.autonavi.minimap", 1764, 768, 200, 450, true, splitInit.dpi);
+        int fullToggleSwDp = Math.round(fullToggle.height * 160f / fullToggle.dpi);
+        ok(fullToggle.dpi == splitInit.dpi
+                && fullToggle.height == splitInit.height
+                && fullToggle.width <= DaemonRecoveryPolicy.MAX_VIRTUAL_SURFACE_DIM
+                && fullToggleSwDp >= 600
+                && backToSplit.width == splitInit.width
+                && backToSplit.height == splitInit.height
+                && backToSplit.dpi == splitInit.dpi,
+            "R186: split <-> fullscreen toggle locks DPI and keeps sw>=600dp without height collapse");
+
+        // 3. Fresh fullscreen creation caps at 2560px with sw>=600dp and preserves DPI when switching to split
+        DaemonRecoveryPolicy.VirtualSurfaceSpec fullInit =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                "com.bilibili.app.in", 2520, 768, 200, 450, true, 0);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec fullToSplit =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                "com.autonavi.minimap", 1764, 768, 200, 450, true, fullInit.dpi);
+        int fullInitSwDp = Math.round(fullInit.height * 160f / fullInit.dpi);
+        int fullToSplitSwDp = Math.round(fullToSplit.height * 160f / fullToSplit.dpi);
+        ok(fullInit.width <= DaemonRecoveryPolicy.MAX_THERMAL_VIRTUAL_SURFACE_DIM
+                && fullInitSwDp >= 600
+                && fullToSplit.dpi == fullInit.dpi
+                && fullToSplitSwDp >= 600,
+            "R186: fresh fullscreen session preserves sw>=600dp and locked DPI across toggle to split");
+    }
+
+    private static void runRound187Tests() throws Exception {
+        // 1. Cluster map SPS/PPS preservation default
+        ok(!RtspRunState.altScreenStripSpsPps,
+            "R187: altScreenStripSpsPps defaults to false to preserve inline SPS/PPS");
+
+        // 2. Dual-maneuver collision regression (primary stays slot 0, secondary stays slot 1, 0x0E precedes 0x0D)
+        String turn1 = "{\"type\":0,\"icon\":3,\"curRoadName\":\"世纪大道\",\"nextRoadName\":\"张杨路\","
+            + "\"segRemainDis\":150,\"routeRemainDis\":5600,\"routeRemainTime\":420,\"roundAboutNum\":0}";
+        String lanesJson = "{\"backLane\":[0,2,3,255],\"frontLane\":[255,2,255,255]}";
+        String routeJson = "{\"segmentInfo\":[{\"iconType\":3,\"nextRoadName\":\"张杨路\",\"segLength\":150},"
+            + "{\"iconType\":2,\"nextRoadName\":\"东方路\",\"segLength\":820}]}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot s1 = Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+            Iap2RouteGuidanceHelper.AMAP_LINK_CB_ROUTE_SEGMENT,
+            routeJson,
+            Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+                Iap2RouteGuidanceHelper.AMAP_LINK_CB_LANE_INFO,
+                lanesJson,
+                Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+                    Iap2RouteGuidanceHelper.AMAP_LINK_CB_TURN_INFO, turn1, null, 20_000L, 1_700_000_000L),
+                20_100L, 1_700_000_001L),
+            20_200L, 1_700_000_002L);
+        String turn2 = "{\"type\":0,\"icon\":2,\"curRoadName\":\"张杨路\",\"nextRoadName\":\"深南大道\","
+            + "\"segRemainDis\":40,\"routeRemainDis\":5400,\"routeRemainTime\":400,\"roundAboutNum\":0}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot s2 = Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+            Iap2RouteGuidanceHelper.AMAP_LINK_CB_ROUTE_SEGMENT,
+            routeJson,
+            Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+                Iap2RouteGuidanceHelper.AMAP_LINK_CB_TURN_INFO, turn2, s1, 21_000L, 1_700_000_003L),
+            21_100L, 1_700_000_004L);
+
+        Iap2OverAirPlayBridge bridge = new Iap2OverAirPlayBridge(PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID);
+        List<String> rgLogs = new ArrayList<>();
+        ProbeSession.Log rgCap = (stage, detail) -> rgLogs.add(stage + "|" + detail);
+        byte[] start5200 = hex("4040001452000006000000010004000100040002");
+        bridge.onInboundPayload(start5200, rgCap);
+
+        // No fabricated initial state=0 before any active route is available
+        ok(!bridge.pushRouteGuidanceUpdate(Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle(), rgCap, 1_000L)
+                && bridge.pollOutbound() == null,
+            "R187: idle push right after 0x5200 emits zero frames (no fabricated initial state=0)");
+
+        ok(bridge.pushRouteGuidanceUpdate(s1, rgCap, 1_000L),
+            "R187: initial dual-maneuver active route enqueues frames");
+        byte[] initMan1 = bridge.pollOutbound();
+        byte[] initMan2 = bridge.pollOutbound();
+        byte[] initLane = bridge.pollOutbound();
+        byte[] initRg = bridge.pollOutbound();
+        ok(initMan1 != null && initMan2 != null && initLane != null && initRg != null
+                && bridge.pollOutbound() == null,
+            "R187: initial dual push emits 0x5202(0), 0x5202(1), 0x5204(0), 0x5201");
+
+        // Verify 0x5201 places 0x000E (count) strictly before 0x000D (list)
+        int pos0E = -1, pos0D = -1;
+        int initRgDecl = ((initRg[2] & 0xFF) << 8) | (initRg[3] & 0xFF);
+        for (int p = 6; p + 4 <= Math.min(initRg.length, initRgDecl); ) {
+            int pLen = ((initRg[p] & 0xFF) << 8) | (initRg[p + 1] & 0xFF);
+            int pId = ((initRg[p + 2] & 0xFF) << 8) | (initRg[p + 3] & 0xFF);
+            if (pLen < 4) break;
+            if (pId == Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_COUNT) pos0E = p;
+            if (pId == Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_LIST) pos0D = p;
+            p += pLen;
+        }
+        ok(pos0E > 0 && pos0D > pos0E,
+            "R187: 0x5201 emits ManeuverCount (0x0E) strictly before ManeuverList (0x0D)");
+
+        // Secondary 0x5202 keeps 0x05/0x06/0x07 distance fields and omits 0x04/0x08/0x09
+        Map<Integer, byte[]> secTlvs = parseTestControlTlvs(initMan2, 0x5202);
+        ok(secTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_INDEX)[1] == 1
+                && secTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_DISTANCE_BETWEEN)
+                && secTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_DISTANCE_STRING)
+                && secTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_DISTANCE_UNITS)
+                && !secTlvs.containsKey(Iap2RouteGuidanceHelper.MAN_TLV_AFTER_ROAD_NAME),
+            "R187: secondary 0x5202 emits slot=1 with inter-maneuver distance 0x05..0x07");
+
+        // Primary turn change with unchanged secondary NEVER collides (always [0, 1], never [1, 1])
+        ok(bridge.pushRouteGuidanceUpdate(s2, rgCap, 2_000L),
+            "R187: changed primary maneuver pushes updated primary + status");
+        byte[] u1 = bridge.pollOutbound();
+        byte[] u2 = bridge.pollOutbound();
+        byte[] u3 = bridge.pollOutbound();
+        ok(u1 != null && u2 != null && u3 == null,
+            "R187: unchanged secondary is not redundantly re-sent");
+        Map<Integer, byte[]> uMan = parseTestControlTlvs(u1, 0x5202);
+        Map<Integer, byte[]> uRg = parseTestControlTlvs(u2, 0x5201);
+        byte[] manList = uRg.get(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_LIST);
+        ok(uMan.get(Iap2RouteGuidanceHelper.MAN_TLV_INDEX)[1] == 0
+                && uRg.get(Iap2RouteGuidanceHelper.RGD_TLV_MANEUVER_COUNT)[1] == 2
+                && manList != null && manList.length == 4
+                && manList[0] == 0 && manList[1] == 0 && manList[2] == 0 && manList[3] == 1,
+            "R187: dual-maneuver list stays [0, 1] without mIdx==secIdx collision");
+
+        // 10s heartbeat for unchanged active route
+        ok(!bridge.pushRouteGuidanceUpdate(s2, rgCap, 5_000L),
+            "R187: unchanged snapshot at +3s is deduplicated");
+        ok(bridge.pushRouteGuidanceUpdate(s2, rgCap, 12_000L),
+            "R187: unchanged active snapshot at +10s emits heartbeat");
+        byte[] hbFrame = bridge.pollOutbound();
+        ok(hbFrame != null && (hbFrame[4] & 0xFF) == 0x52 && (hbFrame[5] & 0xFF) == 0x01
+                && bridge.pollOutbound() == null,
+            "R187: 10s heartbeat emits 0x5201 only without duplicate 0x5202");
+
+        // 3. 0x5204 LaneInfo sub-TLV IDs match Apple iAP2 spec (0=POSITION, 1=STATUS, 2=ANGLES)
+        byte[] laneBytes = parseTestControlTlvs(initLane, 0x5204).get(Iap2RouteGuidanceHelper.LANE_TLV_LANE_INFO);
+        int lp = 0, posLen = -1, statusLen = -1, angleLen = -1;
+        while (laneBytes != null && lp + 4 <= laneBytes.length) {
+            int sl = ((laneBytes[lp] & 0xFF) << 8) | (laneBytes[lp + 1] & 0xFF);
+            int sid = ((laneBytes[lp + 2] & 0xFF) << 8) | (laneBytes[lp + 3] & 0xFF);
+            if (sl < 4 || lp + sl > laneBytes.length) break;
+            if (sid == 0) posLen = sl - 4;
+            else if (sid == 1) statusLen = sl - 4;
+            else if (sid == 2) angleLen = sl - 4;
+            lp += sl;
+        }
+        ok(posLen == 2 && statusLen == 1 && angleLen == 2,
+            "R187: 0x5204 LaneInfo sub-TLVs follow 0=POSITION(2B), 1=STATUS(1B), 2=ANGLES(2B)");
+
+        // 4. 0x1D01 TLV 0x001E numeric caps parsing + enforcement + UTF-8 safe truncation
+        java.io.ByteArrayOutputStream sub = new java.io.ByteArrayOutputStream();
+        byte[] compName = "BMW-HUD\0".getBytes(StandardCharsets.UTF_8);
+        int[][] u16Pairs = { {0, 1}, {2, 16}, {3, 20}, {4, 10}, {5, 13}, {6, 1}, {8, 0} };
+        for (int idx = 0; idx < u16Pairs.length; idx++) {
+            int id = u16Pairs[idx][0], val = u16Pairs[idx][1];
+            sub.write(0); sub.write(6); sub.write((id >>> 8) & 0xFF); sub.write(id & 0xFF);
+            sub.write((val >>> 8) & 0xFF); sub.write(val & 0xFF);
+            if (idx == 0) {
+                int nl = 4 + compName.length;
+                sub.write((nl >>> 8) & 0xFF); sub.write(nl & 0xFF); sub.write(0); sub.write(1);
+                sub.write(compName, 0, compName.length);
+            }
+        }
+        byte[] subBytes = sub.toByteArray();
+        int outerLen = 4 + subBytes.length;
+        int totalLen = 6 + outerLen;
+        java.io.ByteArrayOutputStream idPkt = new java.io.ByteArrayOutputStream(totalLen);
+        idPkt.write(0x40); idPkt.write(0x40);
+        idPkt.write((totalLen >>> 8) & 0xFF); idPkt.write(totalLen & 0xFF);
+        idPkt.write(0x1D); idPkt.write(0x01);
+        idPkt.write((outerLen >>> 8) & 0xFF); idPkt.write(outerLen & 0xFF);
+        idPkt.write(0x00); idPkt.write(0x1E);
+        idPkt.write(subBytes, 0, subBytes.length);
+        byte[] id1d01 = idPkt.toByteArray();
+
+        IdentificationInspector insp = new IdentificationInspector();
+        List<String> idLogs = new ArrayList<>();
+        insp.accept(id1d01, 0, id1d01.length, (st, d) -> idLogs.add(st + "|" + d));
+        Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps parsedCaps = insp.routeGuidanceCaps().get(1);
+        ok(insp.complete() && parsedCaps != null
+                && parsedCaps.maxCurrentRoadBytes == 16
+                && parsedCaps.maxAfterRoadBytes == 10
+                && parsedCaps.maxManeuverDescBytes == 13
+                && parsedCaps.maneuverCapacity == 1
+                && parsedCaps.laneGuidanceCapacity == 0
+                && idLogs.stream().noneMatch(l -> l.contains("BMW-HUD")),
+            "R187: IdentificationInspector extracts 0x001E numeric caps without retaining component name");
+
+        Iap2OverAirPlayBridge capBridge = new Iap2OverAirPlayBridge(PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID);
+        List<String> capLogs = new ArrayList<>();
+        ProbeSession.Log capLog = (st, d) -> capLogs.add(st + "|" + d);
+        capBridge.onInboundPayload(id1d01, capLog);
+        while (capBridge.pollOutbound() != null) {}
+        capBridge.onInboundPayload(start5200, capLog);
+        ok(capBridge.pushRouteGuidanceUpdate(s2, capLog, 1_000L),
+            "R187: cap-constrained bridge pushes active guidance");
+        byte[] capMan = capBridge.pollOutbound();
+        byte[] capRg = capBridge.pollOutbound();
+        ok(capMan != null && capRg != null && capBridge.pollOutbound() == null,
+            "R187: manCap=1 and laneCap=0 suppress secondary 0x5202 and 0x5204");
+        Map<Integer, byte[]> capManTlvs = parseTestControlTlvs(capMan, 0x5202);
+        byte[] capAfter = capManTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_AFTER_ROAD_NAME);
+        byte[] capDesc = capManTlvs.get(Iap2RouteGuidanceHelper.MAN_TLV_DESCRIPTION);
+        ok(capAfter != null && capAfter.length <= 10 && capAfter[capAfter.length - 1] == 0
+                && "深南大".equals(new String(capAfter, 0, capAfter.length - 1, StandardCharsets.UTF_8))
+                && capDesc != null && capDesc.length <= 13 && capDesc[capDesc.length - 1] == 0
+                && "左转进入".equals(new String(capDesc, 0, capDesc.length - 1, StandardCharsets.UTF_8))
+                && capLogs.stream().noneMatch(l -> l.contains("BMW-HUD") || l.contains("深南大道")),
+            "R187: 0x001E UTF-8 byte caps truncate cleanly on multi-byte Chinese boundaries without leaking text");
+
+        // 5. Baidu Map notification TBT fallback
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot baiduSnap =
+            Iap2RouteGuidanceHelper.parseNavigationNotification(
+                "前方200米左转进入长安街", "剩余8.5公里 15分钟", "", "",
+                "BaiduMap", 1_000L, 1_700_000_000_000L);
+        ok(baiduSnap != null && baiduSnap.isActiveRoute()
+                && "BaiduMap".equals(baiduSnap.sourceName)
+                && baiduSnap.maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_LEFT_TURN
+                && baiduSnap.segRemainDisM == 200
+                && baiduSnap.routeRemainDisM == 8500
+                && baiduSnap.routeRemainTimeSec == 900,
+            "R187: parseNavigationNotification supports Baidu Map sourceName and TBT extraction");
+
+        // 6. MusicLyricsHelper Phase 1: NetEase mediaId normalization, owner key, boundary delay, sanitizer
+        ok("123456".equals(dev.carbridge.probe.domain.MusicLyricsHelper.normalizeMediaId(
+                    dev.carbridge.probe.domain.MusicLyricsHelper.PKG_NETEASE_CLOUDMUSIC, "other_id__123456"))
+                && "other_id__123456".equals(dev.carbridge.probe.domain.MusicLyricsHelper.normalizeMediaId(
+                    "com.tencent.qqmusic", "other_id__123456")),
+            "R187: normalizeMediaId strips other_id__ prefix only for NetEase Cloud Music");
+        String ok1 = dev.carbridge.probe.domain.MusicLyricsHelper.buildLyricOwnerKey(
+            dev.carbridge.probe.domain.MusicLyricsHelper.PKG_NETEASE_CLOUDMUSIC,
+            "晴天", "周杰伦", "叶惠美", "123456", 269_500L);
+        String ok2 = dev.carbridge.probe.domain.MusicLyricsHelper.buildLyricOwnerKey(
+            dev.carbridge.probe.domain.MusicLyricsHelper.PKG_NETEASE_CLOUDMUSIC,
+            "晴天", "周杰伦", "叶惠美", "other_id__123456", 269_200L);
+        ok(ok1.equals(ok2),
+            "R187: buildLyricOwnerKey matches NetEase pre/post UCarService media IDs");
+        String qqInitial = dev.carbridge.probe.domain.MusicLyricsHelper.buildLyricOwnerKey(
+            "com.tencent.qqmusic", "山茶又开花", "任素汐", "", "song-1", 0L);
+        String qqEnriched = dev.carbridge.probe.domain.MusicLyricsHelper.buildLyricOwnerKey(
+            "com.tencent.qqmusic", "山茶又开花", "任素汐", "山茶又开花", "song-1", 201_000L);
+        String qqOther = dev.carbridge.probe.domain.MusicLyricsHelper.buildLyricOwnerKey(
+            "com.tencent.qqmusic", "17岁", "刘德华", "Everyone Is No.1", "song-2", 240_000L);
+        ok(dev.carbridge.probe.domain.MusicLyricsHelper.isSameTrackOwnerKey(qqInitial, qqEnriched)
+                && !dev.carbridge.probe.domain.MusicLyricsHelper.isSameTrackOwnerKey(qqInitial, qqOther),
+            "R187: isSameTrackOwnerKey allows progressive metadata enrichment on same track while blocking cross-track stale LRC reuse");
+        java.util.NavigableMap<Long, String> lrc = dev.carbridge.probe.domain.MusicLyricsHelper.parseLrc(
+            "[00:05.00]第一句\n[00:06.00]第二句\n[00:20.00]第三句");
+        ok(dev.carbridge.probe.domain.MusicLyricsHelper.nextLyricChangeDelayMs(lrc, 5_000L, 1.0f, 30_000L) == 1_000L
+                && dev.carbridge.probe.domain.MusicLyricsHelper.nextLyricChangeDelayMs(lrc, 5_000L, 2.0f, 30_000L) == 500L
+                && dev.carbridge.probe.domain.MusicLyricsHelper.nextLyricChangeDelayMs(lrc, 21_000L, 1.0f, 30_000L) == -1L
+                && dev.carbridge.probe.domain.MusicLyricsHelper.nextLyricChangeDelayMs(lrc, 6_000L, 1.0f, 15_000L) == -1L,
+            "R187: nextLyricChangeDelayMs computes clamped speed-adjusted delays and stops past track end");
+        ok("".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("暂无歌词", "晴天", "周杰伦"))
+                && "".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("纯音乐，请欣赏", "晴天", "周杰伦"))
+                && "".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("晴天 · 周杰伦", "晴天", "周杰伦"))
+                && "".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("网易云音乐正在播放", "我不难过", "孙燕姿"))
+                && "".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("QQ音乐正在播放", "晴天", "周杰伦"))
+                && "故事的小黄花".equals(dev.carbridge.probe.domain.MusicLyricsHelper.sanitizeSingleLineLyric("故事的小黄花", "晴天", "周杰伦"))
+                && "ucar.media.metadata.LYRICS_LINE".equals(dev.carbridge.probe.domain.MusicLyricsHelper.METADATA_SINGLE_LINE_LYRIC_KEYS[0])
+                && !dev.carbridge.probe.domain.MusicLyricsHelper.isLikelyNotificationBodyLyric("周杰伦", "晴天", "周杰伦")
+                && dev.carbridge.probe.domain.MusicLyricsHelper.isLikelyNotificationBodyLyric("刮风这天我试过握着你手", "晴天", "周杰伦"),
+            "R187: lyric sanitizer and notification body check reject status/echo text and accept real lyrics");
+    }
+
+    private static void runRound188Tests() {
+        // 1. Exclude broken v19..v23 daemons (Redirect.DISCARD NoSuchFieldError) from Binder self-upgrade
+        ok(!DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(0)
+                && !DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(7)
+                && DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(8)
+                && DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(15)
+                && DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(18)
+                && !DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(19)
+                && !DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(20)
+                && !DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(21)
+                && !DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(22)
+                && !DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(23)
+                && DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(24)
+                && DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(25),
+            "R188: supportsReliableDaemonSelfUpgrade blocks v19..v23 and allows v8..v18 and v24+");
+
+        // 2. Linear 5-step onboarding order: BT+Notif -> Accessibility -> Wireless ADB -> Remaining/WRITE_SECURE -> Car -> Ready
+        ok(dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    true, false, false, false, false, false, false).stepNumber == 1
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    true, true, false, false, false, false, false).stepNumber == 2
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    true, true, true, false, false, false, false).stepNumber == 3
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    true, true, false, false, true, false, false).stepNumber == 3
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    true, true, true, true, false, false, false).stepNumber == 4
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    true, true, true, true, false, true, false).stepNumber == 5
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    true, true, true, true, false, true, true).stepNumber == 0,
+            "R188: evaluateLinearSetupStep orders BT+Notif -> Accessibility -> Wireless ADB -> AutoGrant -> Car -> Ready");
+
+        // 3. Pure mirroring skips Accessibility and Wireless ADB steps
+        ok(dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    false, false, false, false, false, false, false).stepNumber == 1
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    false, true, false, false, false, false, false).stepNumber == 5
+                && dev.carbridge.probe.domain.OnboardingEvaluator.evaluateLinearSetupStep(
+                    false, true, false, false, false, false, true).stepNumber == 0,
+            "R188: evaluateLinearSetupStep skips Accessibility and Wireless ADB in pure mirror mode");
+    }
+
+    private static void runRound189Tests() {
+        // 1. SDK gate & sample rate normalization for VoIP duplex redirection
+        boolean expectVoip37 = dev.carbridge.probe.domain.CarBridgeEdition.supportsVoipDuplexCallBridge();
+        ok(!dev.carbridge.probe.domain.VoipCallAudioPolicy.supportsVoipDuplexRedirect(31)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.supportsVoipDuplexRedirect(35)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.supportsVoipDuplexRedirect(36)
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.supportsVoipDuplexRedirect(37) == expectVoip37
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.supportsVoipDuplexRedirect(38) == expectVoip37,
+            "R189: supportsVoipDuplexRedirect matches API 37+ and edition capability");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.normalizeVoipSampleRate(8000) == 8000
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.normalizeVoipSampleRate(16000) == 16000
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.normalizeVoipSampleRate(24000) == 24000
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.normalizeVoipSampleRate(0) == 16000
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.normalizeVoipSampleRate(48000) == 16000
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.normalizeVoipSampleRate(-1) == 16000,
+            "R189: normalizeVoipSampleRate accepts 8k/16k/24k and defaults invalid rates to 16k");
+
+        // 2. Anti-echo commPolicy suspension & VoIP duplex latch hysteresis
+        ok(!dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldSuspendCommOverlay(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_NORMAL,
+                false, false, false, 1000L, 0L),
+            "R189: MODE_NORMAL keeps commPolicy active");
+        ok(!dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldSuspendCommOverlay(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                false, false, false, 1000L, 0L),
+            "R189: playback-only WeChat voice message keeps commPolicy active for car speakers");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldSuspendCommOverlay(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                true, false, false, 1000L, 1000L),
+            "R189: active VoIP recording in MODE_IN_COMMUNICATION suspends commPolicy");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldUpdateVoipDuplexLatch(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                false, true, 1500L, 1000L),
+            "R189: latch stays engaged during brief 500ms recording transition");
+        ok(!dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldUpdateVoipDuplexLatch(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                false, true, 3500L, 1000L),
+            "R189: latch auto-releases after 2.5s without recording to handle stuck MODE_IN_COMMUNICATION");
+        ok(!dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldSuspendCommOverlay(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_NORMAL,
+                true, true, false, 1500L, 1000L),
+            "R189: returning to MODE_NORMAL immediately clears latch and resumes commPolicy");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldSuspendCommOverlay(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_NORMAL,
+                false, false, true, 1000L, 0L),
+            "R189: armed Android 17 VoIP redirect suspends commPolicy even while ringing in MODE_NORMAL");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldSuspendCommOverlay(
+                dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_CALL,
+                false, false, false, 1000L, 0L),
+            "R189: cellular MODE_IN_CALL suspends commPolicy");
+
+        // 3. WeChat call notification classification
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.classifyWechatCallNotification(
+                "com.example.other", "call", "voip_ringtone_channel", true, true, 1)
+                    == dev.carbridge.probe.domain.VoipCallAudioPolicy.WechatNotifState.NONE
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.classifyWechatCallNotification(
+                    dev.carbridge.probe.domain.AppCatalog.PKG_WECHAT, "call", "c", true, false, 1)
+                    == dev.carbridge.probe.domain.VoipCallAudioPolicy.WechatNotifState.INCOMING
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.classifyWechatCallNotification(
+                    dev.carbridge.probe.domain.AppCatalog.PKG_WECHAT, "call", "c", true, false, 2)
+                    == dev.carbridge.probe.domain.VoipCallAudioPolicy.WechatNotifState.ONGOING
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.classifyWechatCallNotification(
+                    dev.carbridge.probe.domain.AppCatalog.PKG_WECHAT, "call", "prefix#voip_ringtone_channel_1", true, true, 0)
+                    == dev.carbridge.probe.domain.VoipCallAudioPolicy.WechatNotifState.INCOMING
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.classifyWechatCallNotification(
+                    dev.carbridge.probe.domain.AppCatalog.PKG_WECHAT, "msg", "message_channel", false, false, 0)
+                    == dev.carbridge.probe.domain.VoipCallAudioPolicy.WechatNotifState.NONE,
+            "R189: classifyWechatCallNotification distinguishes CallStyle, legacy voip ringtone, and regular messages");
+
+        // 4. Pairing and full-duplex acceptance checks
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.isPairedRemoteSubmixDevice(
+                25, "mix:123", 25, "mix:123", 25)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.isPairedRemoteSubmixDevice(
+                    25, "", 25, "", 25)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.isPairedRemoteSubmixDevice(
+                    25, "mix:1", 25, "mix:2", 25)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.isPairedRemoteSubmixDevice(
+                    2, "mix:1", 25, "mix:1", 25),
+            "R189: isPairedRemoteSubmixDevice requires matching non-empty REMOTE_SUBMIX addresses");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAcceptVoipDuplexSession(true, true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAcceptVoipDuplexSession(true, false)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAcceptVoipDuplexSession(false, true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAcceptVoipDuplexSession(false, false),
+            "R189: shouldAcceptVoipDuplexSession enforces strict full duplex");
+
+        // 5. v24 -> v25 daemon self-upgrade path remains allowed
+        ok(DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(24)
+                && DaemonRecoveryPolicy.supportsReliableDaemonSelfUpgrade(25),
+            "R189: daemon v24 and v25 allow reliable self-upgrade");
+    }
+
+    private static void runRound190Tests() throws Exception {
+        // 1. AirPlay turnByTurn (appStateID=3) in modesChanged, scoped turnByTurn update, and changeModes ACK
+        byte[] mcOn = RtspMessage.buildModesChangedPlist(true, true, false, true);
+        Map<String, Object> mcOnRoot = BinaryPlistReader.parseRootDict(mcOn);
+        Map<?, ?> mcOnParams = (Map<?, ?>) mcOnRoot.get("params");
+        List<?> mcOnStates = (List<?>) mcOnParams.get("appStates");
+        long tbtEntityOn = -1L;
+        for (Object item : mcOnStates) {
+            Map<?, ?> m = (Map<?, ?>) item;
+            if (((Number) m.get("appStateID")).longValue() == 3L) {
+                tbtEntityOn = ((Number) m.get("entity")).longValue();
+            }
+        }
+        byte[] mcOff = RtspMessage.buildModesChangedPlist(true, true, false, false);
+        Map<String, Object> mcOffRoot = BinaryPlistReader.parseRootDict(mcOff);
+        List<?> mcOffStates = (List<?>) ((Map<?, ?>) mcOffRoot.get("params")).get("appStates");
+        long tbtEntityOff = -1L;
+        for (Object item : mcOffStates) {
+            Map<?, ?> m = (Map<?, ?>) item;
+            if (((Number) m.get("appStateID")).longValue() == 3L) {
+                tbtEntityOff = ((Number) m.get("entity")).longValue();
+            }
+        }
+        ok(tbtEntityOn == 1L && tbtEntityOff == 0L,
+            "R190: buildModesChangedPlist propagates turnByTurn (appStateID=3) entity 1/0");
+
+        byte[] scopedOn = RtspMessage.buildTurnByTurnModesChangedPlist(true);
+        Map<String, Object> scopedOnRoot = BinaryPlistReader.parseRootDict(scopedOn);
+        Map<?, ?> scopedParams = (Map<?, ?>) scopedOnRoot.get("params");
+        List<?> scopedStates = (List<?>) scopedParams.get("appStates");
+        ok("modesChanged".equals(scopedOnRoot.get("type"))
+                && !scopedParams.containsKey("resources")
+                && scopedStates.size() == 1
+                && ((Number) ((Map<?, ?>) scopedStates.get(0)).get("appStateID")).longValue() == 3L
+                && ((Number) ((Map<?, ?>) scopedStates.get(0)).get("entity")).longValue() == 1L,
+            "R190: buildTurnByTurnModesChangedPlist emits scoped appStateID=3 update without touching resources");
+
+        Map<String, Object> cmEv = new java.util.LinkedHashMap<>();
+        cmEv.put("type", "changeModes");
+        byte[] cmAck = EventChannelListener.buildAckForChangeModes(cmEv, true, true, true);
+        Map<String, Object> cmAckRoot = BinaryPlistReader.parseRootDict(cmAck);
+        List<?> cmAckStates = (List<?>) ((Map<?, ?>) cmAckRoot.get("params")).get("appStates");
+        long ackPhone = -1L, ackTbt = -1L;
+        for (Object item : cmAckStates) {
+            Map<?, ?> m = (Map<?, ?>) item;
+            long id = ((Number) m.get("appStateID")).longValue();
+            if (id == 2L) ackPhone = ((Number) m.get("entity")).longValue();
+            if (id == 3L) ackTbt = ((Number) m.get("entity")).longValue();
+        }
+        ok(ackPhone == 1L && ackTbt == 1L,
+            "R190: buildAckForChangeModes preserves active phoneCall and turnByTurn entities");
+
+        // 2. Cluster altScreen VideoConfig policy on forceKeyFrame (suppress duplicate identical avcC after post-showUI IDR)
+        ok(!StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, false, true, true)
+                && StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(false, false, true, true)
+                && StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, true, true, true)
+                && StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, false, false, true)
+                && !StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, false, false, false),
+            "R190: shouldSendAltScreenConfigOnKeyFrame refreshes VideoConfig only on first send, avcC change, or first post-showUI IDR");
+
+        // 3. InfoDescriptorParser parses keepAliveSendStatsAsBody (default true)
+        Map<String, Object> infoTrue = new java.util.LinkedHashMap<>();
+        infoTrue.put("keepAliveSendStatsAsBody", Boolean.TRUE);
+        Map<String, Object> infoFalse = new java.util.LinkedHashMap<>();
+        infoFalse.put("keepAliveSendStatsAsBody", Boolean.FALSE);
+        Map<String, Object> infoOmitted = new java.util.LinkedHashMap<>();
+        infoOmitted.put("model", "TestHU");
+        ok(InfoDescriptorParser.parseDisplayInfo(BinaryPlistWriter.write(infoTrue), (s, d) -> {}).keepAliveSendStatsAsBody
+                && !InfoDescriptorParser.parseDisplayInfo(BinaryPlistWriter.write(infoFalse), (s, d) -> {}).keepAliveSendStatsAsBody
+                && InfoDescriptorParser.parseDisplayInfo(BinaryPlistWriter.write(infoOmitted), (s, d) -> {}).keepAliveSendStatsAsBody,
+            "R190: InfoDescriptorParser parses keepAliveSendStatsAsBody and defaults true when omitted");
+
+        // 4. 0x1D01 TLV 0x0007 parsing + 0x5204 lane-guidance gating
+        java.io.ByteArrayOutputStream sub1e = new java.io.ByteArrayOutputStream();
+        int[][] capsNoLane = { {0, 1}, {6, 50} };
+        for (int[] kv : capsNoLane) {
+            sub1e.write(0); sub1e.write(6);
+            sub1e.write((kv[0] >>> 8) & 0xFF); sub1e.write(kv[0] & 0xFF);
+            sub1e.write((kv[1] >>> 8) & 0xFF); sub1e.write(kv[1] & 0xFF);
+        }
+        byte[] sub1eBytes = sub1e.toByteArray();
+        int tlv1eLen = 4 + sub1eBytes.length;
+        byte[] msgListNoLane = new byte[] { 0x52, 0x01, 0x52, 0x02 };
+        int tlv07Len = 4 + msgListNoLane.length;
+        int totalIdLen = 6 + tlv1eLen + tlv07Len;
+        java.io.ByteArrayOutputStream idNoLaneBuf = new java.io.ByteArrayOutputStream(totalIdLen);
+        idNoLaneBuf.write(0x40); idNoLaneBuf.write(0x40);
+        idNoLaneBuf.write((totalIdLen >>> 8) & 0xFF); idNoLaneBuf.write(totalIdLen & 0xFF);
+        idNoLaneBuf.write(0x1D); idNoLaneBuf.write(0x01);
+        idNoLaneBuf.write((tlv1eLen >>> 8) & 0xFF); idNoLaneBuf.write(tlv1eLen & 0xFF);
+        idNoLaneBuf.write(0x00); idNoLaneBuf.write(0x1E);
+        idNoLaneBuf.write(sub1eBytes, 0, sub1eBytes.length);
+        idNoLaneBuf.write((tlv07Len >>> 8) & 0xFF); idNoLaneBuf.write(tlv07Len & 0xFF);
+        idNoLaneBuf.write(0x00); idNoLaneBuf.write(0x07);
+        idNoLaneBuf.write(msgListNoLane, 0, msgListNoLane.length);
+        byte[] idNoLane = idNoLaneBuf.toByteArray();
+
+        IdentificationInspector streamInsp = new IdentificationInspector();
+        int mid = idNoLane.length / 2;
+        streamInsp.accept(idNoLane, 0, mid, (s, d) -> {});
+        streamInsp.accept(idNoLane, mid, idNoLane.length - mid, (s, d) -> {});
+        java.util.Set<Integer> staticMsgIds =
+            Iap2RouteGuidanceHelper.parseDeclaredReceiveMessageIdsFromIdentification(idNoLane, 0, idNoLane.length);
+        ok(streamInsp.complete()
+                && streamInsp.hasDeclaredReceiveMessageIds()
+                && streamInsp.declaredReceiveMessageIds().contains(0x5201)
+                && streamInsp.declaredReceiveMessageIds().contains(0x5202)
+                && !streamInsp.declaredReceiveMessageIds().contains(0x5204)
+                && staticMsgIds != null && staticMsgIds.equals(streamInsp.declaredReceiveMessageIds()),
+            "R190: streaming IdentificationInspector and static parser extract 0x0007 receive message IDs");
+
+        Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps capsLaneUnknown =
+            new Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps(1, 21, 26, 26, 26, 50, -1);
+        java.util.Set<Integer> allow5204 = new java.util.LinkedHashSet<>();
+        allow5204.add(0x5201);
+        allow5204.add(0x5202);
+        allow5204.add(0x5204);
+        ok(!Iap2OverAirPlayBridge.shouldAllowLaneGuidance(capsLaneUnknown, streamInsp.declaredReceiveMessageIds())
+                && Iap2OverAirPlayBridge.shouldAllowLaneGuidance(capsLaneUnknown, allow5204)
+                && !Iap2OverAirPlayBridge.shouldAllowLaneGuidance(capsLaneUnknown, null)
+                && Iap2OverAirPlayBridge.shouldAllowLaneGuidance(null, null),
+            "R190: shouldAllowLaneGuidance gates 0x5204 on 0x0007 allowlist when laneCap=-1");
+
+        String laneTurnJson = "{\"type\":0,\"icon\":2,\"curRoadName\":\"A路\",\"nextRoadName\":\"B路\","
+            + "\"segRemainDis\":120,\"routeRemainDis\":2000,\"routeRemainTime\":240}";
+        String laneJson = "{\"backLane\":[0,2],\"frontLane\":[255,2]}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot laneSnap = Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+            Iap2RouteGuidanceHelper.AMAP_LINK_CB_LANE_INFO, laneJson,
+            Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+                Iap2RouteGuidanceHelper.AMAP_LINK_CB_TURN_INFO, laneTurnJson, null, 1_000L, 1_700_000_000L),
+            1_050L, 1_700_000_001L);
+        Iap2OverAirPlayBridge noLaneBridge = new Iap2OverAirPlayBridge(PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID);
+        ProbeSession.Log noopLog = (s, d) -> {};
+        noLaneBridge.onInboundPayload(idNoLane, noopLog);
+        while (noLaneBridge.pollOutbound() != null) {}
+        noLaneBridge.onInboundPayload(hex("4040001452000006000000010004000100040002"), noopLog);
+        ok(noLaneBridge.pushRouteGuidanceUpdate(laneSnap, noopLog, 2_000L),
+            "R190: bridge without 0x5204 support still pushes guidance");
+        byte[] f1 = noLaneBridge.pollOutbound();
+        byte[] f2 = noLaneBridge.pollOutbound();
+        byte[] f3 = noLaneBridge.pollOutbound();
+        Map<Integer, byte[]> f2Tlvs = parseTestControlTlvs(f2, 0x5201);
+        ok(f1 != null && f2 != null && f3 == null
+                && !f2Tlvs.containsKey(Iap2RouteGuidanceHelper.RGD_TLV_LANE_GUIDANCE_INDEX)
+                && !f2Tlvs.containsKey(Iap2RouteGuidanceHelper.RGD_TLV_LANE_GUIDANCE_TOTAL_COUNT)
+                && !f2Tlvs.containsKey(Iap2RouteGuidanceHelper.RGD_TLV_LANE_GUIDANCE_SHOWING),
+            "R190: bridge omits 0x5204 and 0x5201 lane TLVs when peer lacks 0x5204 in 0x0007");
+
+        // 5. Dynamic secondary maneuver tracking by curSegIdx and pathID reset
+        String multiRouteJson = "{\"pathID\":1001,\"segmentInfo\":["
+            + "{\"iconType\":2,\"nextRoadName\":\"路A\",\"segLength\":100},"
+            + "{\"iconType\":3,\"nextRoadName\":\"路B\",\"segLength\":200},"
+            + "{\"iconType\":4,\"nextRoadName\":\"路C\",\"segLength\":300}]}";
+        String seg0Turn = "{\"type\":0,\"icon\":2,\"pathID\":1001,\"curSegIdx\":0,\"curRoadName\":\"起\","
+            + "\"nextRoadName\":\"路A\",\"segRemainDis\":100,\"routeRemainDis\":600,\"routeRemainTime\":90}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot afterSegRoute = Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+            Iap2RouteGuidanceHelper.AMAP_LINK_CB_ROUTE_SEGMENT, multiRouteJson,
+            Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+                Iap2RouteGuidanceHelper.AMAP_LINK_CB_TURN_INFO, seg0Turn, null, 1_000L, 1_700_000_000L),
+            1_050L, 1_700_000_001L);
+        String seg1Turn = "{\"type\":0,\"icon\":3,\"pathID\":1001,\"curSegIdx\":1,\"curRoadName\":\"路A\","
+            + "\"nextRoadName\":\"路B\",\"segRemainDis\":200,\"routeRemainDis\":500,\"routeRemainTime\":70}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot afterSeg1 = Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+            Iap2RouteGuidanceHelper.AMAP_LINK_CB_TURN_INFO, seg1Turn, afterSegRoute, 2_000L, 1_700_000_002L);
+        String seg2Turn = "{\"type\":0,\"icon\":4,\"pathID\":1001,\"curSegIdx\":2,\"curRoadName\":\"路B\","
+            + "\"nextRoadName\":\"路C\",\"segRemainDis\":300,\"routeRemainDis\":300,\"routeRemainTime\":40}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot afterSeg2 = Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+            Iap2RouteGuidanceHelper.AMAP_LINK_CB_TURN_INFO, seg2Turn, afterSeg1, 3_000L, 1_700_000_003L);
+        String newPathTurn = "{\"type\":0,\"icon\":2,\"pathID\":2002,\"curSegIdx\":0,\"curRoadName\":\"新\","
+            + "\"nextRoadName\":\"路X\",\"segRemainDis\":150,\"routeRemainDis\":900,\"routeRemainTime\":120}";
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot afterReroute = Iap2RouteGuidanceHelper.parseAmapLinkJsonEvent(
+            Iap2RouteGuidanceHelper.AMAP_LINK_CB_TURN_INFO, newPathTurn, afterSeg1, 4_000L, 1_700_000_004L);
+        ok(afterSegRoute.secondaryManeuver != null && "路B".equals(afterSegRoute.secondaryManeuver.afterRoadName)
+                && afterSeg1.secondaryManeuver != null && "路C".equals(afterSeg1.secondaryManeuver.afterRoadName)
+                && afterSeg2.secondaryManeuver == null
+                && afterReroute.secondaryManeuver == null
+                && afterReroute.routeSegments.isEmpty(),
+            "R190: secondaryManeuver advances with curSegIdx and clears on final segment or pathID change");
+
+        // 6. Native DPI anti-nav-drop, 2560px thermal cap, Amap UCar 1:1 sizing & Display #0 unlock guard
+        DaemonRecoveryPolicy.VirtualSurfaceSpec host450 =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                CarDisplayLayout.PKG_AMAP_PHONE, 1762, 762, 200, 450, true, 0, true, false);
+        int sw450 = (Math.min(host450.width, host450.height) * 160) / host450.dpi;
+        DaemonRecoveryPolicy.VirtualSurfaceSpec host300 =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                CarDisplayLayout.PKG_AMAP_PHONE, 1762, 762, 200, 300, true, 0, true, false);
+        int sw300 = (Math.min(host300.width, host300.height) * 160) / host300.dpi;
+        DaemonRecoveryPolicy.VirtualSurfaceSpec capped2560 =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                CarDisplayLayout.PKG_AMAP_PHONE, 1762, 762, 200, 450, true, 0, false, false);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec ucar1to1 =
+            DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                CarDisplayLayout.PKG_AMAP_PHONE, 1762, 762, 280, 450, true, 0, true, true);
+        ok(host450.dpi == 450 && host450.width <= 4096 && sw450 >= 600
+                && host300.dpi == 300 && host300.width <= 2700 && sw300 >= 600
+                && capped2560.width <= 2560 && capped2560.dpi == 290
+                && ucar1to1.width == 1762 && ucar1to1.height == 762 && ucar1to1.dpi == 280,
+            "R190: surface spec balances host-DPI anti-nav-drop, 300dpi low-res, 2560px cap, and UCar 1:1");
+
+        ok(!CarDisplayLayout.shouldUseNativeCarMode(CarDisplayLayout.PKG_AMAP_PHONE, false)
+                && CarDisplayLayout.shouldUseNativeCarMode(CarDisplayLayout.PKG_AMAP_PHONE, true)
+                && CarDisplayLayout.shouldUseNativeCarMode(CarDisplayLayout.PKG_BAIDU_MAP, false)
+                && CarDisplayLayout.computeOptimalDpiForPackage(
+                    CarDisplayLayout.PKG_AMAP_PHONE, 1762, 762, CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, true) == 280
+                && CarDisplayLayout.computeOptimalDpiForPackage(
+                    CarDisplayLayout.PKG_AMAP_PHONE, 1762, 762, CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, false) == 200,
+            "R190: shouldUseNativeCarMode and computeOptimalDpiForPackage honor Amap UCar toggle");
+
+        ok(DaemonRecoveryPolicy.isPackageRunningOnPhysicalDisplay0(
+                "taskId=10983 taskDisp=0 top=com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity winMode=fullscreen",
+                CarDisplayLayout.PKG_AMAP_PHONE)
+                && !DaemonRecoveryPolicy.isPackageRunningOnPhysicalDisplay0(
+                    "taskId=10983 taskDisp=226 top=com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity winMode=fullscreen",
+                    CarDisplayLayout.PKG_AMAP_PHONE)
+                && !DaemonRecoveryPolicy.isPackageRunningOnPhysicalDisplay0(
+                    "taskId=100 top=dev.carbridge.probe/.MainActivity taskDisp=0",
+                    CarDisplayLayout.PKG_AMAP_PHONE)
+                && !DaemonRecoveryPolicy.isPackageRunningOnPhysicalDisplay0(null, CarDisplayLayout.PKG_AMAP_PHONE),
+            "R190: isPackageRunningOnPhysicalDisplay0 prevents unlock recovery from yanking Display #0 foreground apps");
+    }
+
+    private static void runRound191Tests() {
+        // 1. type=111 SETUP restores verified BMW MGU-48 v0.7.8 latencyMs=50 schema without displayUUID
+        byte[] altSetup = RtspMessage.buildCarPlayAltScreenStreamBinaryPlist(204L, InfoDescriptorParser.BMW_IC_UUID);
+        Map<String, Object> altRoot = BinaryPlistReader.parseRootDict(altSetup);
+        List<?> altStreams = (List<?>) altRoot.get("streams");
+        Map<?, ?> s0 = (Map<?, ?>) altStreams.get(0);
+        ok(((Number) s0.get("type")).intValue() == 111
+                && Long.valueOf(204L).equals(s0.get("streamConnectionID"))
+                && InfoDescriptorParser.BMW_IC_UUID.equals(s0.get("uuid"))
+                && s0.get("latencyMs") instanceof Number
+                && ((Number) s0.get("latencyMs")).intValue() == 50
+                && !s0.containsKey("displayUUID"),
+            "R191: buildCarPlayAltScreenStreamBinaryPlist emits type=111, streamConnectionID, uuid, latencyMs=50");
+
+        // 2. Full modesChanged retains MainScreen + MainAudio resources alongside turnByTurn (appStateID=3)
+        byte[] fullMc = RtspMessage.buildModesChangedPlist(true, true, false, true);
+        Map<String, Object> fullParams = (Map<String, Object>) BinaryPlistReader.parseRootDict(fullMc).get("params");
+        List<?> resources = (List<?>) fullParams.get("resources");
+        List<?> appStates = (List<?>) fullParams.get("appStates");
+        long screenEntity = -1L, audioEntity = -1L, tbtEntity = -1L;
+        for (Object r : resources) {
+            Map<?, ?> rm = (Map<?, ?>) r;
+            long rid = ((Number) rm.get("resourceID")).longValue();
+            long ent = ((Number) rm.get("entity")).longValue();
+            if (rid == 1L) screenEntity = ent;
+            if (rid == 2L) audioEntity = ent;
+        }
+        for (Object a : appStates) {
+            Map<?, ?> am = (Map<?, ?>) a;
+            if (((Number) am.get("appStateID")).longValue() == 3L) {
+                tbtEntity = ((Number) am.get("entity")).longValue();
+            }
+        }
+        ok(screenEntity == 1L && audioEntity == 1L && tbtEntity == 1L,
+            "R191: full modesChanged preserves MainScreen=1 and MainAudio=1 alongside turnByTurn=1");
+
+        // 3. Cluster forceKeyFrame avoids redundant VideoConfig once initial/post-showUI IDR is already sent
+        ok(!StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, false, true, true)
+                && !StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, false, true, false)
+                && !StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, false, false, false)
+                && StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(false, false, false, false)
+                && StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, true, true, true),
+            "R191: shouldSendAltScreenConfigOnKeyFrame suppresses redundant VideoConfig after post-showUI IDR unless avcC changed");
+    }
+
+    private static void runRound192Tests() {
+        // 1. altPump hands TCP socket & encoder ownership to handleAltScreenTeardownRequest only when active teardown is pending
+        ok(StreamSetupProbe.shouldHandoffAltSocketToTeardown(true, false, false)
+                && !StreamSetupProbe.shouldHandoffAltSocketToTeardown(false, false, false)
+                && !StreamSetupProbe.shouldHandoffAltSocketToTeardown(true, true, false)
+                && !StreamSetupProbe.shouldHandoffAltSocketToTeardown(true, false, true),
+            "R192: shouldHandoffAltSocketToTeardown hands off only when teardownPending && !controlClosed && !pumpStop");
+
+        // 2. changeUIContext("maps:") recovery fires only when a prior non-maps context was sent on a negotiated session
+        ok(StreamSetupProbe.shouldRestoreMapsUiContext(true, "nowplaying:")
+                && StreamSetupProbe.shouldRestoreMapsUiContext(true, "mobilephone:")
+                && !StreamSetupProbe.shouldRestoreMapsUiContext(true, null)
+                && !StreamSetupProbe.shouldRestoreMapsUiContext(true, "")
+                && !StreamSetupProbe.shouldRestoreMapsUiContext(true, "maps:")
+                && !StreamSetupProbe.shouldRestoreMapsUiContext(true, "MAPS:")
+                && !StreamSetupProbe.shouldRestoreMapsUiContext(false, "nowplaying:"),
+            "R192: shouldRestoreMapsUiContext restores maps: only after a prior non-maps context");
+
+        // 3. Stale non-IDR drain drop gates subsequent non-IDR frames until a fresh live sync frame arrives
+        ok(DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(1, false)
+                && DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(3, false)
+                && !DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(0, false)
+                && !DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(1, true)
+                && !DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(3, true),
+            "R192: shouldGateNonIdrUntilSyncAfterDrop gates orphaned P-frames after intermediate drops");
+
+        // 4. stopUI arms altScreenTeardownPending + altScreenStopRequested; rapid showUI preserves teardownPending and requests reopen
+        RtspRunState st = new RtspRunState();
+        st.altDisplayUuid = InfoDescriptorParser.BMW_IC_UUID;
+        st.altScreenActive.set(true);
+        st.altScreenSetupAttempted.set(true);
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = new ProbeSession.Log() {
+            @Override
+            public void event(String stage, String detail) {
+                logs.add(stage + "|" + detail);
+            }
+        };
+        Map<String, Object> stopEvt = new LinkedHashMap<>();
+        stopEvt.put("type", "stopUI");
+        stopEvt.put("params", Collections.singletonMap("uuid", InfoDescriptorParser.BMW_IC_UUID));
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEvt, "127.0.0.1", st, log);
+        ok(st.altScreenPaused.get()
+                && st.altScreenActive.get()
+                && !st.altScreenTeardownPending.get()
+                && !st.altScreenStopRequested.get()
+                && !st.altScreenShowUiReceived.get(),
+            "R192: stopUI pauses live altScreen without TEARDOWN");
+
+        Map<String, Object> showEvt = new LinkedHashMap<>();
+        showEvt.put("type", "showUI");
+        Map<String, Object> showParams = new LinkedHashMap<>();
+        showParams.put("uuid", InfoDescriptorParser.BMW_IC_UUID);
+        showParams.put("url", "maps:/car/instrumentcluster/map?showCompass=user&showETA=yes&showSpeedLimit=no");
+        showEvt.put("params", showParams);
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEvt, "127.0.0.1", st, log);
+        ok(!st.altScreenPaused.get()
+                && !st.altScreenTeardownPending.get()
+                && st.altScreenShowUiReceived.get()
+                && !st.altScreenReopenRequested.get(),
+            "R192: rapid showUI after stopUI resumes live altScreen on same stream without reopen");
+
+        // 5. requestUI(url) deduplicates changeUIContext on the same main stream connection
+        ok(!StreamSetupProbe.shouldSendRequestedUiContext("maps:", "maps:", 5L, 5L)
+                && !StreamSetupProbe.shouldSendRequestedUiContext("MAPS:", "maps:", 5L, 5L)
+                && StreamSetupProbe.shouldSendRequestedUiContext("maps:", "maps:", 1L, 5L)
+                && StreamSetupProbe.shouldSendRequestedUiContext("nowplaying:", "maps:", 5L, 5L)
+                && StreamSetupProbe.shouldSendRequestedUiContext("maps:", null, 0L, 5L)
+                && !StreamSetupProbe.shouldSendRequestedUiContext("  ", "maps:", 5L, 5L),
+            "R192: shouldSendRequestedUiContext suppresses duplicate context on same connId and allows new connId/url");
+    }
+
+    private static void runRound193Tests() {
+        // 1. MusicLyricsHelper.resolveLyricWindowAtPosition returns 5-line [prev2, prev1, current, next1, next2] window
+        java.util.NavigableMap<Long, String> lrc = dev.carbridge.probe.domain.MusicLyricsHelper.parseLrc(
+            "[00:05.00]第一句\n[00:10.00]第二句\n[00:15.00]第三句\n[00:20.00]第四句\n[00:25.00]第五句\n");
+        String[] beforeFirst = dev.carbridge.probe.domain.MusicLyricsHelper.resolveLyricWindowAtPosition(lrc, 2_000L);
+        ok(beforeFirst.length == 5
+                && "".equals(beforeFirst[0]) && "".equals(beforeFirst[1]) && "".equals(beforeFirst[2])
+                && "第一句".equals(beforeFirst[3]) && "第二句".equals(beforeFirst[4]),
+            "R193: resolveLyricWindowAtPosition fills next1/next2 before first lyric timestamp");
+        String[] mid = dev.carbridge.probe.domain.MusicLyricsHelper.resolveLyricWindowAtPosition(lrc, 16_000L);
+        ok("第一句".equals(mid[0]) && "第二句".equals(mid[1]) && "第三句".equals(mid[2])
+                && "第四句".equals(mid[3]) && "第五句".equals(mid[4]),
+            "R193: resolveLyricWindowAtPosition returns full 5-line context around middle lyric");
+        String[] last = dev.carbridge.probe.domain.MusicLyricsHelper.resolveLyricWindowAtPosition(lrc, 26_000L);
+        ok("第三句".equals(last[0]) && "第四句".equals(last[1]) && "第五句".equals(last[2])
+                && "".equals(last[3]) && "".equals(last[4]),
+            "R193: resolveLyricWindowAtPosition leaves next1/next2 empty at final lyric");
+        String[] emptyWin = dev.carbridge.probe.domain.MusicLyricsHelper.resolveLyricWindowAtPosition(null, 10_000L);
+        ok(emptyWin.length == 5 && "".equals(emptyWin[2]),
+            "R193: resolveLyricWindowAtPosition handles null map safely");
+
+        // 2. CarDisplayLayout.mapRightMediaCardTouch maps top cover/lyric area to MEDIA_BTN_TOGGLE_LYRICS only when active
+        int toggleActive = CarDisplayLayout.mapRightMediaCardTouch(480f, 200f, 960, 765, false);
+        int toggleStandby = CarDisplayLayout.mapRightMediaCardTouch(480f, 200f, 960, 765, true);
+        int topMargin = CarDisplayLayout.mapRightMediaCardTouch(480f, 50f, 960, 765, false);
+        ok(toggleActive == CarDisplayLayout.MEDIA_BTN_TOGGLE_LYRICS
+                && toggleStandby == CarDisplayLayout.MEDIA_BTN_NONE
+                && topMargin == CarDisplayLayout.MEDIA_BTN_NONE,
+            "R193: mapRightMediaCardTouch maps cover/lyric panel to MEDIA_BTN_TOGGLE_LYRICS only when session is active");
+
+        // 3. mapHomeOverlayTouch hits compact icon+label bounds and ignores empty cell corners
+        int hcw = 1560;
+        int hch = 762;
+        float cell0CenterX = hcw * (0.03f + 0.94f * 0.125f);
+        float cell0CenterY = hch * (0.21f + 0.75f * 0.25f);
+        float cell0CornerX = hcw * 0.04f;
+        float cell0CornerY = hch * 0.22f;
+        ok(CarDisplayLayout.mapHomeOverlayTouch(cell0CenterX, cell0CenterY, hcw, hch, 6) == 0
+                && CarDisplayLayout.mapHomeOverlayTouch(cell0CornerX, cell0CornerY, hcw, hch, 6) == CarDisplayLayout.HOME_HIT_NONE,
+            "R193: mapHomeOverlayTouch rejects non-icon cell whitespace while keeping icon center accurate");
+
+        // R194: /feedback statsDictionary + streams parser, stream-scoped TEARDOWN Session header,
+        // and HyperCar-aligned changeUIContext("maps:") mainConnId scoping.
+        {
+            java.util.Map<String, Object> fbRoot = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Object> sMain = new java.util.LinkedHashMap<>();
+            sMain.put("type", 110);
+            sMain.put("streamConnectionID", 1L);
+            sMain.put("rfps", 60.0);
+            sMain.put("ltnc", 12.5);
+            java.util.Map<String, Object> sAlt = new java.util.LinkedHashMap<>();
+            sAlt.put("type", 111);
+            sAlt.put("streamConnectionID", 205L);
+            sAlt.put("rfps", 0.0);
+            sAlt.put("uuid", InfoDescriptorParser.BMW_IC_UUID);
+            fbRoot.put("streams", java.util.Arrays.asList(sMain, sAlt));
+            java.util.Map<String, Object> statsDict = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Object> altRow = new java.util.LinkedHashMap<>();
+            altRow.put("stty", 111);
+            altRow.put("rfps", 14.5);
+            altRow.put("ltnc", 18.0);
+            statsDict.put("205", altRow);
+            fbRoot.put("statsDictionary", statsDict);
+            byte[] fbPlist = BinaryPlistWriter.write(fbRoot);
+            String fbSum = InfoDescriptorParser.summarizeFeedbackBody(fbPlist, 1L, 205L);
+            ok(fbSum.contains("conn=1(main)") && fbSum.contains("conn=205(alt)")
+                    && fbSum.contains("rfps=0.00") && fbSum.contains("rfps=14.50") && fbSum.contains("stty=111"),
+                "R194: summarizeFeedbackBody parses streams and statsDictionary while preserving explicit 0.00 rfps");
+            ok("state=empty_body".equals(InfoDescriptorParser.summarizeFeedbackBody(new byte[0], 1L, 205L)),
+                "R194: summarizeFeedbackBody reports empty_body on zero-length payload");
+
+            byte[] tdWire = RtspMessage.teardownStream(
+                53, "172.16.222.97", "11111111-2222-3333-4444-555555555555",
+                RtspMessage.buildAltScreenTeardownBinaryPlist(InfoDescriptorParser.BMW_IC_UUID, 0L), null);
+            String tdStr = new String(tdWire, StandardCharsets.US_ASCII);
+            ok(tdStr.contains("Session: 11111111-2222-3333-4444-555555555555\r\n")
+                    && tdStr.contains("X-Apple-Session-ID: 11111111-2222-3333-4444-555555555555\r\n"),
+                "R194: teardownStream carries Session header matching SETUP /1");
+
+            ok(StreamSetupProbe.shouldRestoreMapsUiContext(true, null, -1L, 1L),
+                "R194: shouldRestoreMapsUiContext triggers initial maps: report when mainConnId > 0");
+            ok(!StreamSetupProbe.shouldRestoreMapsUiContext(true, "maps:", 1L, 1L),
+                "R194: shouldRestoreMapsUiContext deduplicates maps: on same mainConnId");
+            ok(StreamSetupProbe.shouldRestoreMapsUiContext(true, "maps:", 1L, 2L),
+                "R194: shouldRestoreMapsUiContext re-reports maps: after main video reconnect");
+            ok(StreamSetupProbe.shouldRestoreMapsUiContext(true, "nowplaying:", 1L, 1L),
+                "R194: shouldRestoreMapsUiContext restores maps: after non-maps context");
+            ok(!StreamSetupProbe.shouldRestoreMapsUiContext(false, "nowplaying:", 1L, 2L),
+                "R194: shouldRestoreMapsUiContext stays false when uiContext is not negotiated");
+        }
+    }
+
+    private static void runRound195Tests() {
+        // 1. Live altScreen: stopUI keeps stream alive (paused=true, no TEARDOWN),
+        //    showUI + forceKeyFrame resumes same stream and requests IDR without reopen.
+        RtspRunState st = new RtspRunState();
+        st.altDisplayUuid = InfoDescriptorParser.BMW_IC_UUID;
+        st.altScreenActive.set(true);
+        st.altScreenShowUiReceived.set(true);
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + "|" + detail);
+
+        Map<String, Object> stopEvt = new LinkedHashMap<>();
+        stopEvt.put("type", "stopUI");
+        stopEvt.put("params", Collections.singletonMap("uuid", InfoDescriptorParser.BMW_IC_UUID));
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEvt, "127.0.0.1", st, log);
+        ok(st.altScreenPaused.get() && st.altScreenActive.get() && !st.altScreenTeardownPending.get()
+                && !st.altScreenStopRequested.get() && st.altScreenIdrResetRequested.get()
+                && !st.altScreenShowUiReceived.get(),
+            "R195: stopUI keeps live type=111 stream paused without TEARDOWN");
+
+        // 2. Peer closes socket while paused -> altScreenActive becomes false;
+        //    subsequent showUI falls back to reopen.
+        st.altScreenActive.set(false);
+        Map<String, Object> showEvt = new LinkedHashMap<>();
+        showEvt.put("type", "showUI");
+        Map<String, Object> showParams = new LinkedHashMap<>();
+        showParams.put("uuid", InfoDescriptorParser.BMW_IC_UUID);
+        showParams.put("url", "maps:/car/instrumentcluster/map?showETA=yes&showCompass=user");
+        showEvt.put("params", showParams);
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEvt, "127.0.0.1", st, log);
+        ok(!st.altScreenPaused.get() && st.altScreenShowUiReceived.get()
+                && st.altScreenKeyFrameRequested.get() && st.altScreenReopenRequested.get(),
+            "R195: showUI falls back to reopen when peer closed paused type=111 stream");
+
+        // 3. Main videoStreamConnectionId stays stable for maps: UI context deduplication
+        RtspRunState cidSt = new RtspRunState();
+        cidSt.videoStreamConnectionId = 1L;
+        ok(!StreamSetupProbe.shouldRestoreMapsUiContext(true, "maps:", 1L, cidSt.videoStreamConnectionId),
+            "R195: maps: UI context stays deduplicated on unchanged main videoStreamConnectionId");
+    }
+
+    private static void runRound196Tests() throws Exception {
+        ok(StreamSetupProbe.shouldSkipSuggestUiOnReopen(
+                true, true, true, InfoDescriptorParser.BMW_IC_UUID),
+            "R196: BMW IC reopen skips suggestUI only when both suggestUI and showUI are active");
+        ok(!StreamSetupProbe.shouldSkipSuggestUiOnReopen(
+                true, true, false, InfoDescriptorParser.BMW_IC_UUID),
+            "R196: BMW IC reopen re-sends suggestUI when showUI was cleared after peer close");
+        ok(!StreamSetupProbe.shouldSkipSuggestUiOnReopen(
+                true, false, true, InfoDescriptorParser.BMW_IC_UUID),
+            "R196: BMW IC reopen re-sends suggestUI when suggestUI flag was reset");
+        ok(!StreamSetupProbe.shouldSkipSuggestUiOnReopen(
+                false, true, true, InfoDescriptorParser.BMW_IC_UUID),
+            "R196: Initial BMW IC open never skips suggestUI");
+        ok(!StreamSetupProbe.shouldSkipSuggestUiOnReopen(
+                true, true, true, "00000000-0000-0000-0000-000000000000"),
+            "R196: Non-BMW alt display never skips suggestUI");
+
+        ok(!StreamSetupProbe.shouldAutoReopenPeerClosedAltScreen(false, false, false),
+            "R196: Peer-closed cluster does not rush-reopen while foreground is non-map music app");
+        ok(StreamSetupProbe.shouldAutoReopenPeerClosedAltScreen(true, false, false),
+            "R196: Peer-closed cluster reopens once primary screen returns to map app");
+        ok(StreamSetupProbe.shouldAutoReopenPeerClosedAltScreen(false, true, false),
+            "R196: Peer-closed cluster reopens when turn-by-turn navigation is active");
+        ok(StreamSetupProbe.shouldAutoReopenPeerClosedAltScreen(false, false, true),
+            "R196: Peer-closed cluster reopens when head unit explicitly sends showUI");
+
+        ok(CarPlayAudioStreamer.DEFAULT_AUDIO_LATENCY_SAMPLES == 18240,
+            "R196: Default main audio RTCP target latency updated to 18240 samples (380ms)");
+    }
+
+    private static void runRound197Tests() throws Exception {
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(false),
+            "R197: Active Bluetooth HFP/LE-Audio SCO yields CarPlay call bridge");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldWaitForBluetoothScoGrace(false, true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldWaitForBluetoothScoGrace(true, true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldWaitForBluetoothScoGrace(false, false),
+            "R197: PSTN call bridge waits briefly for SCO handoff only when SCO device is available and not yet active");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.COMM_OUT_PREP_TIMEOUT_MS == 1200L
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.HFP_SCO_GRACE_MS == 650L,
+            "R197: VoIP comm_out timeout (1200ms) and HFP SCO grace (650ms) match expected bounds");
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAttemptCommOutVoipPrep(
+                    dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_COMMUNICATION, false, true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAttemptCommOutVoipPrep(
+                    dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_COMMUNICATION, true, true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAttemptCommOutVoipPrep(
+                    dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_NORMAL, false, true)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldAttemptCommOutVoipPrep(
+                    dev.carbridge.probe.domain.VoipCallAudioPolicy.AUDIO_MODE_IN_COMMUNICATION, false, false),
+            "R197: comm_out VoIP redirection attempts at most once per MODE_IN_COMMUNICATION episode");
+
+        ok(!dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectMode("samsung")
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectModeForApi("samsung", 37)
+                && !dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectModeForApi("samsung", 33)
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.shouldUseCallRedirectModeForApi("google", 33),
+            "R197: API 34+ enables MODE_CALL_REDIRECT with USAGE_CALL_ASSISTANT on Samsung while preserving legacy helper");
+
+        ok(dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeUplinkPrimeFrames(16000, 320, 1280) == 320
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeUplinkPrimeFrames(16000, 160, 1280) == 320
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeUplinkPrimeFrames(16000, 9000, 1280) == 1280
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeUplinkPrimeFrames(16000, 9000, 9000) == 4800,
+            "R197: Uplink silence prefill enforces >=20ms floor and <=min(buffer, 300ms) ceiling");
+
+        // Verify queue-drop discontinuity triggers AUDIO_QUEUE_DROPPED log, M=1 marker, and 0x90 D4 Sync
+        final byte[] derived = VideoStreamCipher.deriveDataStreamOutputKey(hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), 102L);
+        final int count = 3;
+        final CountDownLatch dataDone = new CountDownLatch(1);
+        final CountDownLatch ctrlDone = new CountDownLatch(1);
+        final List<Byte> markerBytes = Collections.synchronizedList(new ArrayList<>());
+        final List<Long> rtpTimestamps = Collections.synchronizedList(new ArrayList<>());
+        final List<Boolean> syncFirstFlags = Collections.synchronizedList(new ArrayList<>());
+        final List<String> pumpLogs = Collections.synchronizedList(new ArrayList<>());
+        try (java.net.DatagramSocket dataRx = new java.net.DatagramSocket(0, InetAddress.getLoopbackAddress());
+             java.net.DatagramSocket ctrlRx = new java.net.DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+            dataRx.setSoTimeout(3000);
+            ctrlRx.setSoTimeout(3000);
+            Thread dataRxThread = new Thread(() -> {
+                byte[] buf = new byte[512];
+                for (int i = 0; i < count; i++) {
+                    try {
+                        java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                        dataRx.receive(p);
+                        byte[] pkt = Arrays.copyOf(p.getData(), p.getLength());
+                        markerBytes.add(pkt[1]);
+                        long ts = ((pkt[4] & 0xFFL) << 24)
+                            | ((pkt[5] & 0xFFL) << 16)
+                            | ((pkt[6] & 0xFFL) << 8)
+                            | (pkt[7] & 0xFFL);
+                        rtpTimestamps.add(ts);
+                    } catch (Throwable ignored) {}
+                }
+                dataDone.countDown();
+            });
+            Thread ctrlRxThread = new Thread(() -> {
+                byte[] buf = new byte[128];
+                for (int i = 0; i < 2; i++) {
+                    try {
+                        java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                        ctrlRx.receive(p);
+                        byte[] pkt = Arrays.copyOf(p.getData(), p.getLength());
+                        if (pkt.length == 20 && pkt[1] == (byte) 0xD4) {
+                            syncFirstFlags.add(pkt[0] == (byte) 0x90);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                ctrlDone.countDown();
+            });
+            dataRxThread.start();
+            ctrlRxThread.start();
+            final AtomicBoolean stopDropTest = new AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicInteger prod = new java.util.concurrent.atomic.AtomicInteger(0);
+            final java.util.concurrent.atomic.AtomicLong pendingDrop = new java.util.concurrent.atomic.AtomicLong(0L);
+            final AtomicBoolean fadeRequested = new AtomicBoolean(false);
+            AudioFrameSource dropSrc = new AudioFrameSource() {
+                @Override public int sampleRate() { return 48_000; }
+                @Override public int channelCount() { return 2; }
+                @Override public int samplesPerFrame() { return 1024; }
+                @Override public byte[] nextAacFrame(long timeoutMs) {
+                    int idx = prod.getAndIncrement();
+                    if (idx == 1) pendingDrop.set(2L);
+                    if (idx < count) return ("udp-frame-197-" + idx).getBytes(StandardCharsets.UTF_8);
+                    stopDropTest.set(true);
+                    return null;
+                }
+                @Override public long drainDroppedFrameCount() { return pendingDrop.getAndSet(0L); }
+                @Override public void requestRecoveryFadeIn() { fadeRequested.set(true); }
+                @Override public String describe() { return "mock-udp-197"; }
+                @Override public void release() {}
+            };
+            try (java.net.DatagramSocket txSock = new java.net.DatagramSocket();
+                 java.net.DatagramSocket ctrlTxSock = new java.net.DatagramSocket()) {
+                Thread pump = CarPlayAudioStreamer.startAudioUdpPumpThread(
+                    txSock, InetAddress.getLoopbackAddress(), dataRx.getLocalPort(),
+                    derived, dropSrc, stopDropTest, () -> false,
+                    (stage, detail) -> pumpLogs.add(stage + " " + detail),
+                    ctrlTxSock, ctrlRx.getLocalPort(),
+                    CarPlayAudioStreamer.DEFAULT_AUDIO_LATENCY_SAMPLES, "hap_datastream_salt102");
+                ok(dataDone.await(3, TimeUnit.SECONDS) && ctrlDone.await(3, TimeUnit.SECONDS),
+                    "R197: Queue-drop UDP discontinuity test delivered expected RTP & RTCP Sync packets");
+                pump.join(1000);
+            }
+            dataRxThread.join(1000);
+            ctrlRxThread.join(1000);
+            ok(fadeRequested.get()
+                && pumpLogs.stream().anyMatch(l -> l.startsWith("AUDIO_QUEUE_DROPPED ") && l.contains("dropped=2"))
+                && markerBytes.size() == 3
+                && markerBytes.get(0) == (byte) 0xE0
+                && markerBytes.get(1) == (byte) 0xE0
+                && markerBytes.get(2) == (byte) 0x60
+                && rtpTimestamps.size() == 3
+                && (rtpTimestamps.get(1) - rtpTimestamps.get(0)) == 3072L
+                && syncFirstFlags.size() == 2 && syncFirstFlags.get(0) && syncFirstFlags.get(1),
+                "R197: Dropped frames log AUDIO_QUEUE_DROPPED, advance RTP timestamp by 3072, set M=1, and re-emit D4 RTCP Sync");
+        }
+    }
+
+    private static void runRound198Tests() {
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.VOIP_WATCH_TIMEOUT_MS == 90_000L
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.VOIP_WATCH_POLL_INTERVAL_MS == 200L,
+            "R198: VoIP watcher covers 90s ring/answer window at 200ms poll interval");
+
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus("unpaired_none")
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus("unpaired_dl_only")
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus("ul_open_fail")
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus("worker_err_RuntimeException")
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus("idle")
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus("armed:16000:comm_out")
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.isTerminalVoipPrepFailureStatus("matched:16000"),
+            "R198: Terminal VoIP prep failure statuses exit early without swallowing active wait states");
+
+        ok(dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldIgnorePstnInCallEvent(
+                    false, false, dev.carbridge.probe.domain.VoipCallAudioPolicy.CallKind.NONE, 1000L, 0L)
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldIgnorePstnInCallEvent(
+                    true, true, dev.carbridge.probe.domain.VoipCallAudioPolicy.CallKind.PSTN, 1000L, 0L)
+                && dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldIgnorePstnInCallEvent(
+                    true, false, dev.carbridge.probe.domain.VoipCallAudioPolicy.CallKind.NONE, 1000L, 2000L)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldIgnorePstnInCallEvent(
+                    true, false, dev.carbridge.probe.domain.VoipCallAudioPolicy.CallKind.NONE, 2500L, 2000L)
+                && !dev.carbridge.probe.domain.VoipCallAudioPolicy.shouldIgnorePstnInCallEvent(
+                    true, true, dev.carbridge.probe.domain.VoipCallAudioPolicy.CallKind.VOIP_DUPLEX, 1000L, 0L),
+            "R198: PSTN MODE_IN_CALL guard blocks disabled/duplicate/cooldown events while allowing fresh calls and VoIP preemption");
+
+        boolean prevPstn = RtspRunState.telephonyCallBridgeEnabled;
+        boolean prevVoip = RtspRunState.voipCallBridgeEnabled;
+        try {
+            ok(prevVoip, "R198: voipCallBridgeEnabled defaults to true");
+            RtspRunState.telephonyCallBridgeEnabled = false;
+            RtspRunState.voipCallBridgeEnabled = true;
+            ok(!RtspRunState.telephonyCallBridgeEnabled && RtspRunState.voipCallBridgeEnabled,
+                "R198: PSTN and VoIP call bridge toggles operate independently");
+        } finally {
+            RtspRunState.telephonyCallBridgeEnabled = prevPstn;
+            RtspRunState.voipCallBridgeEnabled = prevVoip;
+        }
+    }
+
+    private static void runRound199Tests() {
+        // 1. ClusterMapLayout.shouldShowClusterLiveMap auto-fallback for non-Amap maps in card-only mode
+        ok(!ClusterMapLayout.shouldShowClusterLiveMap(true, true, AppCatalog.PKG_AMAP_PHONE, false, false, true),
+            "R199: Amap card-only keeps card mode when idle");
+        ok(!ClusterMapLayout.shouldShowClusterLiveMap(true, true, AppCatalog.PKG_AMAP_PHONE, true, false, true),
+            "R199: Amap card-only keeps card mode when TBT active");
+        ok(ClusterMapLayout.shouldShowClusterLiveMap(true, true, AppCatalog.PKG_BAIDU_MAP, false, false, true),
+            "R199: Baidu card-only without structured TBT auto-falls back to live map");
+        ok(!ClusterMapLayout.shouldShowClusterLiveMap(true, true, AppCatalog.PKG_BAIDU_MAP, true, false, true),
+            "R199: Baidu card-only with active structured TBT keeps card mode");
+        ok(ClusterMapLayout.shouldShowClusterLiveMap(false, true, AppCatalog.PKG_AMAP_PHONE, true, false, true)
+                && ClusterMapLayout.shouldShowClusterLiveMap(false, true, AppCatalog.PKG_BAIDU_MAP, false, false, true),
+            "R199: cardOnly=false mirrors live map for both Amap and Baidu");
+        ok(!ClusterMapLayout.shouldShowClusterLiveMap(false, true, AppCatalog.PKG_BAIDU_MAP, false, true, true)
+                && !ClusterMapLayout.shouldShowClusterLiveMap(false, false, AppCatalog.PKG_BAIDU_MAP, false, false, true)
+                && !ClusterMapLayout.shouldShowClusterLiveMap(true, true, AppCatalog.PKG_BAIDU_MAP, false, false, false),
+            "R199: homeOverlay, non-map, or no first frame disables cluster live map");
+
+        // 2. AudioFrameSource.releaseForTelephonyHandoff default delegates to release() and overrides independently
+        final int[] defCalls = new int[1];
+        AudioFrameSource defSrc = new AudioFrameSource() {
+            @Override public int sampleRate() { return 48000; }
+            @Override public int channelCount() { return 2; }
+            @Override public int samplesPerFrame() { return 1024; }
+            @Override public byte[] nextAacFrame(long timeoutMs) { return null; }
+            @Override public String describe() { return "def"; }
+            @Override public void release() { defCalls[0]++; }
+        };
+        defSrc.releaseForTelephonyHandoff();
+        ok(defCalls[0] == 1, "R199: default releaseForTelephonyHandoff delegates to release()");
+
+        final int[] ovCalls = new int[2];
+        AudioFrameSource ovSrc = new AudioFrameSource() {
+            @Override public int sampleRate() { return 48000; }
+            @Override public int channelCount() { return 2; }
+            @Override public int samplesPerFrame() { return 1024; }
+            @Override public byte[] nextAacFrame(long timeoutMs) { return null; }
+            @Override public String describe() { return "ov"; }
+            @Override public void release() { ovCalls[0]++; }
+            @Override public void releaseForTelephonyHandoff() { ovCalls[1]++; }
+        };
+        ovSrc.releaseForTelephonyHandoff();
+        ok(ovCalls[0] == 0 && ovCalls[1] == 1,
+            "R199: overridden releaseForTelephonyHandoff does not invoke disconnect release()");
+
+        // 3. Full modesChanged for turnByTurn preserves resourceID=1 & resourceID=2 ownership
+        byte[] tbtPlist = RtspMessage.buildModesChangedPlist(true, true, false, true);
+        Map<String, Object> tbtRoot = BinaryPlistReader.parseRootDict(tbtPlist);
+        ok(tbtRoot != null && "modesChanged".equals(tbtRoot.get("type"))
+                && tbtRoot.get("params") instanceof Map,
+            "R199: full turnByTurn modesChanged builds valid root dict");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tbtParams = (Map<String, Object>) tbtRoot.get("params");
+        ok(tbtParams.get("resources") instanceof List && tbtParams.get("appStates") instanceof List,
+            "R199: full turnByTurn modesChanged includes both resources and appStates");
+        @SuppressWarnings("unchecked")
+        List<Object> tbtRes = (List<Object>) tbtParams.get("resources");
+        boolean hasScreenCtrl = false;
+        boolean hasAudioCtrl = false;
+        for (Object item : tbtRes) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> r = (Map<String, Object>) item;
+            Long rid = r.get("resourceID") instanceof Number ? ((Number) r.get("resourceID")).longValue() : null;
+            Long ent = r.get("entity") instanceof Number ? ((Number) r.get("entity")).longValue() : null;
+            Long perm = r.get("permanentEntity") instanceof Number ? ((Number) r.get("permanentEntity")).longValue() : null;
+            if (Long.valueOf(1L).equals(rid) && Long.valueOf(1L).equals(ent) && Long.valueOf(1L).equals(perm)) {
+                hasScreenCtrl = true;
+            }
+            if (Long.valueOf(2L).equals(rid) && Long.valueOf(1L).equals(ent) && Long.valueOf(1L).equals(perm)) {
+                hasAudioCtrl = true;
+            }
+        }
+        @SuppressWarnings("unchecked")
+        List<Object> tbtStates = (List<Object>) tbtParams.get("appStates");
+        boolean hasTbtActive = false;
+        for (Object item : tbtStates) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> s = (Map<String, Object>) item;
+            Long sid = s.get("appStateID") instanceof Number ? ((Number) s.get("appStateID")).longValue() : null;
+            Long ent = s.get("entity") instanceof Number ? ((Number) s.get("entity")).longValue() : null;
+            if (Long.valueOf(3L).equals(sid) && Long.valueOf(1L).equals(ent)) {
+                hasTbtActive = true;
+            }
+        }
+        ok(hasScreenCtrl && hasAudioCtrl && hasTbtActive,
+            "R199: full turnByTurn modesChanged keeps screen/audio entity=1 & permanentEntity=1 while setting appStateID=3 entity=1");
+    }
+
+    private static void runRound200Tests() {
+        boolean expectVendorUplink =
+            dev.carbridge.probe.domain.CarBridgeEdition.supportsSamsungVoiceTxIncallMusic();
+        ok(dev.carbridge.probe.domain.ProTelephonyCapabilities
+                    .shouldPreferSamsungVoiceTxIncallMusic("samsung", 37) == expectVendorUplink
+                && dev.carbridge.probe.domain.ProTelephonyCapabilities
+                    .shouldPreferSamsungVoiceTxIncallMusic("Samsung", 34) == expectVendorUplink,
+            "R200: Vendor API 34+ PSTN uplink matches edition capability");
+        ok(!dev.carbridge.probe.domain.ProTelephonyCapabilities.shouldPreferSamsungVoiceTxIncallMusic("samsung", 33)
+                && !dev.carbridge.probe.domain.ProTelephonyCapabilities.shouldPreferSamsungVoiceTxIncallMusic("Google", 37)
+                && !dev.carbridge.probe.domain.ProTelephonyCapabilities.shouldPreferSamsungVoiceTxIncallMusic(null, 37),
+            "R200: Non-matching or pre-API-34 devices never enable vendor uplink routing");
+        ok(dev.carbridge.probe.domain.ProTelephonyCapabilities.isVendorUplinkTagValid() == expectVendorUplink,
+            "R200: Vendor uplink tag invariant matches edition capability");
+    }
+
+    private static void runRound201Tests() throws Exception {
+        dev.carbridge.probe.domain.CarPlayTelephonyProtocol.TelephonyStreamSpec spec =
+            new dev.carbridge.probe.domain.CarPlayTelephonyProtocol.TelephonyStreamSpec(
+                dev.carbridge.probe.domain.CarPlayTelephonyProtocol.STREAM_TYPE_TELEPHONY,
+                dev.carbridge.probe.domain.CarPlayMicProtocol.MicFormat.OPUS_16);
+        byte[] setupPlist = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.buildTelephonySetupPlist(
+            spec, 505L, 48123, 0);
+        java.util.Map<String, Object> parsedSetup = BinaryPlistReader.parseRootDict(setupPlist);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> s0 =
+            (java.util.Map<String, Object>) ((java.util.List<?>) parsedSetup.get("streams")).get(0);
+        ok(Long.valueOf(60L).equals(BinaryPlistReader.getLong(s0, "audioLatencyMs")),
+            "R201: buildTelephonySetupPlist encodes audioLatencyMs == 60");
+
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) key[i] = (byte) (i + 19);
+        dev.carbridge.probe.domain.CarPlayTelephonyProtocol.RtpEncryptor encryptor =
+            new dev.carbridge.probe.domain.CarPlayTelephonyProtocol.RtpEncryptor(key);
+        dev.carbridge.probe.domain.CarPlayMicProtocol.RtpDecryptor decryptor =
+            new dev.carbridge.probe.domain.CarPlayMicProtocol.RtpDecryptor(key);
+        byte[] p1 = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        byte[] p2 = new byte[] { 9, 10, 11, 12, 13, 14, 15, 16 };
+        byte[] p3 = new byte[] { 17, 18, 19, 20, 21, 22, 23, 24 };
+        byte[] w1 = encryptor.encryptPacket(1, 65536L, 0x4342544CL, true, p1, 0L);
+        byte[] w1Static = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.encryptRtpPacket(
+            key, 1, 65536L, 0x4342544CL, true, p1, 0L);
+        byte[] w2 = encryptor.encryptPacket(2, 65856L, 0x4342544CL, false, p2, 1L);
+        byte[] w2Static = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.encryptRtpPacket(
+            key, 2, 65856L, 0x4342544CL, false, p2, 1L);
+        byte[] w3 = encryptor.encryptPacket(3, 66176L, 0x4342544CL, false, p3, 2L);
+        byte[] w3Static = dev.carbridge.probe.domain.CarPlayTelephonyProtocol.encryptRtpPacket(
+            key, 3, 66176L, 0x4342544CL, false, p3, 2L);
+        ok(java.util.Arrays.equals(w1, w1Static)
+                && java.util.Arrays.equals(w2, w2Static)
+                && java.util.Arrays.equals(w3, w3Static),
+            "R201: RtpEncryptor matches static encryptRtpPacket across sequential packets");
+        byte[] d1 = decryptor.decryptPacket(w1, w1.length);
+        byte[] d2 = decryptor.decryptPacket(w2, w2.length);
+        byte[] d2Replay = decryptor.decryptPacket(w2, w2.length);
+        byte[] w3Tampered = w3.clone();
+        w3Tampered[12] ^= 0x55;
+        byte[] d3Tampered = decryptor.decryptPacket(w3Tampered, w3Tampered.length);
+        byte[] d3 = decryptor.decryptPacket(w3, w3.length);
+        ok(java.util.Arrays.equals(d1, p1)
+                && java.util.Arrays.equals(d2, p2)
+                && d2Replay == null
+                && d3Tampered == null
+                && java.util.Arrays.equals(d3, p3)
+                && decryptor.rejected == 1L
+                && decryptor.duplicates == 1L,
+            "R201: RtpDecryptor reusable cipher authenticates sequentially and rejects tamper/replay");
+
+        ok(dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeUplinkBufferBytes(16000, 3852) == 7680
+                && dev.carbridge.probe.domain.CarPlayTelephonyProtocol.computeUplinkBufferBytes(16000, 9000) == 9000,
+            "R201: computeUplinkBufferBytes enforces ~240ms floor while preserving larger OS minimums");
+
+        ok(dev.carbridge.probe.domain.MediaControlPolicy.isNonMusicSystemPackage("com.android.server.telecom")
+                && dev.carbridge.probe.domain.MediaControlPolicy.isNonMusicSystemPackage("com.samsung.android.incallui")
+                && dev.carbridge.probe.domain.MediaControlPolicy.isNonMusicSystemPackage("com.android.systemui")
+                && !dev.carbridge.probe.domain.MediaControlPolicy.isNonMusicSystemPackage("com.netease.cloudmusic")
+                && !dev.carbridge.probe.domain.MediaControlPolicy.isNonMusicSystemPackage("com.tencent.qqmusic")
+                && !dev.carbridge.probe.domain.MediaControlPolicy.isNonMusicSystemPackage("")
+                && !dev.carbridge.probe.domain.MediaControlPolicy.isNonMusicSystemPackage(null),
+            "R201: isNonMusicSystemPackage blocks telecom/UI packages and allows music players");
+
+        String ed = dev.carbridge.probe.domain.CarBridgeEdition.EDITION;
+        ok("pro".equals(ed) || "community".equals(ed),
+            "R201: CarBridgeEdition.EDITION is a valid build profile");
     }
 
     private static byte[] buildLocInfoControl(String nmea) {

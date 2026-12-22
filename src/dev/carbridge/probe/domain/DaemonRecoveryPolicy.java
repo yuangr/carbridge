@@ -24,6 +24,8 @@ public final class DaemonRecoveryPolicy {
     public static final long AUDIO_RECONNECT_POLL_MS = 350L;
     /** Maximum pixel width/height for density-matched VirtualDisplay surfaces (universal GPU safe). */
     public static final int MAX_VIRTUAL_SURFACE_DIM = 4096;
+    /** Thermal-safe VirtualDisplay pixel cap (cuts ~58-61% GPU fill-rate vs 4K oversampling). */
+    public static final int MAX_THERMAL_VIRTUAL_SURFACE_DIM = 2560;
     /** Lower bound for VirtualDisplay density (dpi). */
     public static final int MIN_VIRTUAL_DENSITY_DPI = 160;
     /** Upper bound for VirtualDisplay density (dpi) to match high-DPI flagship displays (e.g. 450–640). */
@@ -70,12 +72,32 @@ public final class DaemonRecoveryPolicy {
     public static final long MIN_FRAME_INTERVAL_NS_30FPS = 31_000_000L;
     /** 60fps compositor cadence interval used during interaction and active video playback. */
     public static final long MIN_FRAME_INTERVAL_NS_60FPS = 14_000_000L;
+    /** Eco-cruise VFR swap cadence (~20.8fps) for hands-off 3D map navigation after extended inactivity. */
+    public static final long MIN_FRAME_INTERVAL_NS_CRUISE_LOW_20FPS = 48_000_000L;
+    /** Deep-idle VFR swap cadence (~8.3fps) when neither user input nor display content is changing. */
+    public static final long MIN_FRAME_INTERVAL_NS_IDLE_8FPS = 120_000_000L;
     /** Idle window after user input before adaptive cruise lowers navigation cadence to 30fps. */
     public static final long ADAPTIVE_HIGH_FPS_WINDOW_NS = 6_000_000_000L;
+    /** Inactivity window (20s) before adaptive VFR steps down from cruise 30fps to deep-idle 8fps. */
+    public static final long ADAPTIVE_IDLE_VFR_WINDOW_NS = 20_000_000_000L;
+    /** Extended inactivity window (30s) before adaptive VFR steps live 3D navigation down to ~20fps eco-cruise. */
+    public static final long ADAPTIVE_DEEP_CRUISE_WINDOW_NS = 30_000_000_000L;
+    /** Content quiet window (1.5s without new virtual-display frames) required for deep-idle VFR. */
+    public static final long ADAPTIVE_CONTENT_QUIET_WINDOW_NS = 1_500_000_000L;
+    /** Maximum stale non-IDR output frames dropped per live MediaCodec drain to bound latency. */
+    public static final int VIDEO_STALE_DRAIN_MAX_SKIP = 3;
+    /** Consecutive dropped stale non-IDR frames that trigger a proactive IDR refresh. */
+    public static final int VIDEO_STALE_IDR_RECOVERY_THRESHOLD = 4;
+    /** Minimum interval between automatic Bluetooth ACL connect triggers (30s). */
+    public static final long AUTO_CONNECT_ACL_DEBOUNCE_MS = 30_000L;
+    /** Delay after encrypted video streaming begins before dispatching auto-resume MEDIA_PLAY. */
+    public static final long AUTO_RESUME_MUSIC_DELAY_MS = 1_500L;
     /** TCP SO_SNDBUF for CarPlay encrypted video transport (sized for smooth burst absorption). */
     public static final int VIDEO_TCP_SEND_BUFFER_BYTES = 512 * 1024;
     /** Keyframe interval (seconds) over lossless CarPlay TCP transport to minimize IDR size spikes. */
     public static final int VIDEO_IFRAME_INTERVAL_SEC = 10;
+    /** Shorter keyframe interval (seconds) for cluster altScreen (type=111) so static/card mode recovers promptly. */
+    public static final int CLUSTER_IFRAME_INTERVAL_SEC = 2;
     /** Android BluetoothDevice transport/type constants mirrored here so domain stays pure Java. */
     public static final int BT_TRANSPORT_AUTO = 0;
     public static final int BT_TRANSPORT_BREDR = 1;
@@ -202,9 +224,42 @@ public final class DaemonRecoveryPolicy {
             int cardHeight,
             int baseDpi,
             int hostDensityDpi) {
+        return computeDensityMatchedSurface(
+            cardWidth, cardHeight, baseDpi, hostDensityDpi, MAX_VIRTUAL_SURFACE_DIM, false);
+    }
+
+    /**
+     * Computes a VirtualDisplay pixel surface matched to {@code hostDensityDpi} with an explicit
+     * upper pixel cap {@code maxDimCap} to curb GPU fill-rate and thermal throttling.
+     */
+    public static VirtualSurfaceSpec computeDensityMatchedSurface(
+            int cardWidth,
+            int cardHeight,
+            int baseDpi,
+            int hostDensityDpi,
+            int maxDimCap) {
+        return computeDensityMatchedSurface(
+            cardWidth, cardHeight, baseDpi, hostDensityDpi, maxDimCap, false);
+    }
+
+    /**
+     * Computes a VirtualDisplay pixel surface matched to {@code hostDensityDpi} with an explicit
+     * upper pixel cap {@code maxDimCap}. When {@code scaleDpiWhenCapped} is {@code true} and the
+     * surface exceeds {@code maxDimCap}, {@code densityDpi} is scaled down proportionally so the
+     * logical shortest width stays at or above the {@code sw600dp} large-screen threshold.
+     */
+    public static VirtualSurfaceSpec computeDensityMatchedSurface(
+            int cardWidth,
+            int cardHeight,
+            int baseDpi,
+            int hostDensityDpi,
+            int maxDimCap,
+            boolean scaleDpiWhenCapped) {
         int safeCardW = Math.max(240, cardWidth) & ~1;
         int safeCardH = Math.max(240, cardHeight) & ~1;
         int safeBaseDpi = Math.max(MIN_VIRTUAL_DENSITY_DPI, Math.min(MAX_VIRTUAL_DENSITY_DPI, baseDpi));
+        int effectiveCap = Math.max(Math.max(safeCardW, safeCardH),
+            Math.min(MAX_VIRTUAL_SURFACE_DIM, maxDimCap > 0 ? maxDimCap : MAX_VIRTUAL_SURFACE_DIM));
         if (hostDensityDpi < MIN_VIRTUAL_DENSITY_DPI
                 || hostDensityDpi > MAX_VIRTUAL_DENSITY_DPI
                 || hostDensityDpi == safeBaseDpi) {
@@ -213,17 +268,35 @@ public final class DaemonRecoveryPolicy {
         float ratio = (float) hostDensityDpi / (float) safeBaseDpi;
         float desiredW = safeCardW * ratio;
         float desiredH = safeCardH * ratio;
+        int effectiveDpi = hostDensityDpi;
         float maxDim = Math.max(desiredW, desiredH);
-        if (maxDim > MAX_VIRTUAL_SURFACE_DIM) {
-            float cap = (float) MAX_VIRTUAL_SURFACE_DIM / maxDim;
-            desiredW *= cap;
-            desiredH *= cap;
+        if (maxDim > effectiveCap) {
+            float cap = (float) effectiveCap / maxDim;
+            if (scaleDpiWhenCapped) {
+                int scaledDpi = (int) Math.floor(hostDensityDpi * (double) cap);
+                effectiveDpi = Math.max(
+                    Math.min(safeBaseDpi, hostDensityDpi),
+                    Math.min(hostDensityDpi,
+                        Math.max(MIN_VIRTUAL_DENSITY_DPI, Math.min(MAX_VIRTUAL_DENSITY_DPI, scaledDpi))));
+                float finalRatio = (float) effectiveDpi / (float) safeBaseDpi;
+                desiredW = safeCardW * finalRatio;
+                desiredH = safeCardH * finalRatio;
+                float recomputedMax = Math.max(desiredW, desiredH);
+                if (recomputedMax > effectiveCap) {
+                    float clamp = (float) effectiveCap / recomputedMax;
+                    desiredW *= clamp;
+                    desiredH *= clamp;
+                }
+            } else {
+                desiredW *= cap;
+                desiredH *= cap;
+            }
         }
         int outW = Math.max(240, Math.round(desiredW)) & ~1;
         int outH = Math.max(240, Math.round(desiredH)) & ~1;
         float sx = (float) outW / (float) safeCardW;
         float sy = (float) outH / (float) safeCardH;
-        return new VirtualSurfaceSpec(outW, outH, hostDensityDpi, sx, sy);
+        return new VirtualSurfaceSpec(outW, outH, effectiveDpi, sx, sy);
     }
 
     /**
@@ -270,6 +343,85 @@ public final class DaemonRecoveryPolicy {
         }
         return computeVirtualSurfaceSpecForPackage(
             pkg, cardWidth, cardHeight, requestedDpi, hostDensityDpi, carLargeMode);
+    }
+
+    /**
+     * Thermal-aware session-locked surface spec capped at {@link #MAX_THERMAL_VIRTUAL_SURFACE_DIM}
+     * (2560px) on fresh creation with proportional {@code densityDpi} scaling so high-DPI devices
+     * cut GPU fill-rate while preserving {@code sw >= 600dp} landscape layout. Live session
+     * switches lock {@code lockedDisplayDpi} up to {@link #MAX_VIRTUAL_SURFACE_DIM} so both split
+     * and fullscreen cards keep {@code sw >= 600dp} with zero {@code CONFIG_DENSITY} restarts.
+     */
+    public static VirtualSurfaceSpec computeThermalCappedSessionSurfaceSpec(
+            String pkg,
+            int cardWidth,
+            int cardHeight,
+            int requestedDpi,
+            int hostDensityDpi,
+            boolean carLargeMode,
+            int lockedDisplayDpi) {
+        return computeThermalCappedSessionSurfaceSpec(
+            pkg, cardWidth, cardHeight, requestedDpi, hostDensityDpi, carLargeMode, lockedDisplayDpi,
+            false, false);
+    }
+
+    public static VirtualSurfaceSpec computeThermalCappedSessionSurfaceSpec(
+            String pkg,
+            int cardWidth,
+            int cardHeight,
+            int requestedDpi,
+            int hostDensityDpi,
+            boolean carLargeMode,
+            int lockedDisplayDpi,
+            boolean preserveHostDensity) {
+        return computeThermalCappedSessionSurfaceSpec(
+            pkg, cardWidth, cardHeight, requestedDpi, hostDensityDpi, carLargeMode, lockedDisplayDpi,
+            preserveHostDensity, false);
+    }
+
+    /**
+     * Resolves the VirtualDisplay pixel geometry and DPI balancing anti-nav-drop host DPI matching,
+     * 2560px thermal capping, and optional 1:1 native car-mode sizing (e.g. Amap UCar / Baidu HiCar).
+     */
+    public static VirtualSurfaceSpec computeThermalCappedSessionSurfaceSpec(
+            String pkg,
+            int cardWidth,
+            int cardHeight,
+            int requestedDpi,
+            int hostDensityDpi,
+            boolean carLargeMode,
+            int lockedDisplayDpi,
+            boolean preserveHostDensity,
+            boolean useNativeCarMode) {
+        if (useNativeCarMode) {
+            return computeVirtualSurfaceSpec(cardWidth, cardHeight, requestedDpi, hostDensityDpi, true);
+        }
+        if (lockedDisplayDpi >= MIN_VIRTUAL_DENSITY_DPI
+                && lockedDisplayDpi <= MAX_VIRTUAL_DENSITY_DPI) {
+            return computeDensityMatchedSurface(
+                cardWidth, cardHeight, requestedDpi, lockedDisplayDpi, MAX_VIRTUAL_SURFACE_DIM, false);
+        }
+        if (!CarDisplayLayout.isNativeAutoHeadunitPackage(pkg)) {
+            if (preserveHostDensity) {
+                return computeDensityMatchedSurface(
+                    cardWidth, cardHeight, requestedDpi, hostDensityDpi, MAX_VIRTUAL_SURFACE_DIM, false);
+            }
+            return computeDensityMatchedSurface(
+                cardWidth, cardHeight, requestedDpi, hostDensityDpi, MAX_THERMAL_VIRTUAL_SURFACE_DIM, true);
+        }
+        return computeVirtualSurfaceSpec(cardWidth, cardHeight, requestedDpi, hostDensityDpi, carLargeMode);
+    }
+
+    /**
+     * Returns true when a {@code TX_INSPECT_DISPLAY_TOP_ACTIVITY} summary proves {@code pkg} is
+     * currently foregrounded on physical Display #0, preventing unlock recovery from pulling it back.
+     */
+    public static boolean isPackageRunningOnPhysicalDisplay0(String inspectSummary, String pkg) {
+        if (inspectSummary == null || pkg == null) return false;
+        String cleanPkg = pkg.trim();
+        if (cleanPkg.isEmpty()) return false;
+        boolean onDisp0 = inspectSummary.contains("taskDisp=0 ") || inspectSummary.endsWith("taskDisp=0");
+        return onDisp0 && inspectSummary.contains("top=" + cleanPkg + "/");
     }
 
     /**
@@ -419,6 +571,122 @@ public final class DaemonRecoveryPolicy {
         return MIN_FRAME_INTERVAL_NS_60FPS;
     }
 
+    /**
+     * Three-tier adaptive VFR swap cadence: 60fps active -> 30fps cruise -> ~8fps deep-idle when
+     * both user interaction and virtual-display content have been quiet (never throttles video).
+     */
+    public static long resolveCompositorFrameIntervalNs(
+            boolean highFpsMode,
+            boolean adaptiveCruiseFps,
+            long sinceInteractionNs,
+            long sinceContentChangeNs,
+            boolean activeVideoPlayback) {
+        if (activeVideoPlayback) {
+            return highFpsMode ? MIN_FRAME_INTERVAL_NS_60FPS : MIN_FRAME_INTERVAL_NS_30FPS;
+        }
+        if (adaptiveCruiseFps
+                && sinceInteractionNs >= ADAPTIVE_IDLE_VFR_WINDOW_NS
+                && sinceContentChangeNs >= ADAPTIVE_CONTENT_QUIET_WINDOW_NS) {
+            return MIN_FRAME_INTERVAL_NS_IDLE_8FPS;
+        }
+        return resolveCompositorFrameIntervalNs(
+            highFpsMode, adaptiveCruiseFps, sinceInteractionNs, false);
+    }
+
+    /**
+     * Thermal-aware 4-tier adaptive VFR swap cadence: 60fps active -> 30fps cruise -> ~20fps
+     * eco-cruise when hands-off for 30s+ (even when 3D map apps continuously redraw frames) ->
+     * ~8fps deep-idle when content itself is quiet. Never throttles active video playback.
+     */
+    public static long resolveThermalCompositorFrameIntervalNs(
+            boolean highFpsMode,
+            boolean adaptiveCruiseFps,
+            long sinceInteractionNs,
+            long sinceContentChangeNs,
+            boolean activeVideoPlayback) {
+        long base = resolveCompositorFrameIntervalNs(
+            highFpsMode, adaptiveCruiseFps, sinceInteractionNs, sinceContentChangeNs, activeVideoPlayback);
+        if (!activeVideoPlayback
+                && adaptiveCruiseFps
+                && base < MIN_FRAME_INTERVAL_NS_IDLE_8FPS
+                && sinceInteractionNs >= ADAPTIVE_DEEP_CRUISE_WINDOW_NS) {
+            return MIN_FRAME_INTERVAL_NS_CRUISE_LOW_20FPS;
+        }
+        return base;
+    }
+
+    /** Returns a compact human-readable VFR tier label for logging (e.g. {@code ACTIVE/60fps}). */
+    public static String describeCompositorVfrTier(long intervalNs) {
+        if (intervalNs >= MIN_FRAME_INTERVAL_NS_IDLE_8FPS) {
+            return "IDLE/8fps";
+        }
+        if (intervalNs >= MIN_FRAME_INTERVAL_NS_CRUISE_LOW_20FPS) {
+            return "CRUISE_ECO/20fps";
+        }
+        if (intervalNs >= MIN_FRAME_INTERVAL_NS_30FPS) {
+            return "CRUISE/30fps";
+        }
+        return "ACTIVE/60fps";
+    }
+
+    /**
+     * Returns true only when the daemon IBinder is alive AND has completed a valid {@code TX_PING}
+     * handshake returning a non-negative UID (e.g. 2000/0) and positive protocol version.
+     * Prevents stale/failed {@code UID -1 (v0)} binders from deadlocking Wireless ADB activation.
+     */
+    public static boolean isValidDaemonHandshake(boolean binderAlive, int daemonUid, int daemonProtocolVersion) {
+        return binderAlive && daemonUid >= 0 && daemonProtocolVersion > 0;
+    }
+
+    /**
+     * Returns true when a running daemon can reliably execute zero-Wi-Fi Binder self-upgrade.
+     * Daemons on protocol v19..v23 (v0.7.6–v0.8.9) hit a ProcessBuilder.Redirect.DISCARD
+     * NoSuchFieldError inside runShellCmd and would exit without respawning; route those
+     * through Wireless ADB / Shizuku upgrade instead.
+     */
+    public static boolean supportsReliableDaemonSelfUpgrade(int daemonProtocolVersion) {
+        return daemonProtocolVersion >= 8
+            && !(daemonProtocolVersion >= 19 && daemonProtocolVersion <= 23);
+    }
+
+    /** Returns true when enough consecutive stale non-IDR frames were skipped to warrant an IDR. */
+    public static boolean shouldRequestIdrAfterStaleDrop(int consecutiveDroppedNonIdr) {
+        return consecutiveDroppedNonIdr >= VIDEO_STALE_IDR_RECOVERY_THRESHOLD;
+    }
+
+    /**
+     * Returns true when one or more intermediate non-IDR frames were dropped during an encoder drain
+     * and the latest retained frame is not an IDR keyframe, requiring non-IDR output to be gated
+     * until a fresh live sync frame restores the H.264/HEVC decoder reference chain.
+     */
+    public static boolean shouldGateNonIdrUntilSyncAfterDrop(
+            int skippedNonIdrThisPoll,
+            boolean retainedIsKeyFrame) {
+        return skippedNonIdrThisPoll > 0 && !retainedIsKeyFrame;
+    }
+
+    /** Returns true when a Classic Bluetooth ACL_CONNECTED event should trigger auto-connect. */
+    public static boolean shouldTriggerAutoConnectOnAcl(
+            boolean autoConnectEnabled,
+            boolean classicAllowed,
+            boolean matchedSelected,
+            boolean sessionBusy,
+            long lastManualDisconnectMs,
+            long lastAutoTriggerMs,
+            long nowMs) {
+        if (!autoConnectEnabled || !classicAllowed || !matchedSelected || sessionBusy) {
+            return false;
+        }
+        if (isAutoConnectCoolingDown(lastManualDisconnectMs, nowMs)) {
+            return false;
+        }
+        if (lastAutoTriggerMs > 0L && nowMs >= lastAutoTriggerMs
+                && (nowMs - lastAutoTriggerMs) < AUTO_CONNECT_ACL_DEBOUNCE_MS) {
+            return false;
+        }
+        return true;
+    }
+
     /** Returns true when a disconnect reason reflects explicit user action rather than link failure. */
     public static boolean isManualDisconnectReason(String reason) {
         if (reason == null) return false;
@@ -481,6 +749,34 @@ public final class DaemonRecoveryPolicy {
         return !physicalScreenOff;
     }
 
+    /**
+     * Validates stdout/stderr from {@code cmd display power-off/power-reset 0} fallback invocations.
+     * On some OEM ROMs (e.g. Samsung One UI 9.0 / Android 17), {@code cmd display} lacks those
+     * subcommands yet still prints usage/help text and exits with status 0.
+     */
+    public static boolean isDisplayPowerShellOutputValid(String rawOutput) {
+        if (rawOutput == null) {
+            return false;
+        }
+        String trimmed = rawOutput.trim();
+        if (trimmed.isEmpty()) {
+            return true;
+        }
+        if (trimmed.length() > 120) {
+            return false;
+        }
+        String lower = trimmed.toLowerCase(java.util.Locale.US);
+        return !lower.contains("unknown command")
+            && !lower.contains("display manager")
+            && !lower.contains("usage")
+            && !lower.contains("error")
+            && !lower.contains("exception")
+            && !lower.contains("invalid")
+            && !lower.contains("not found")
+            && !lower.contains("denied")
+            && !lower.contains("failed");
+    }
+
     /** Remaining auto-connect cooldown in whole rounded-up seconds, or {@code 0} when expired. */
     public static long remainingAutoConnectCooldownSec(long lastManualDisconnectMs, long nowMs) {
         if (!isAutoConnectCoolingDown(lastManualDisconnectMs, nowMs)) {
@@ -488,5 +784,32 @@ public final class DaemonRecoveryPolicy {
         }
         long remMs = MANUAL_DISCONNECT_COOLDOWN_MS - (nowMs - lastManualDisconnectMs);
         return (remMs + 999L) / 1000L;
+    }
+
+    /**
+     * Returns true when a closed RTSP control session should fall back to pre-RECORD Stream SETUP.
+     * Skips the fallback if the user canceled, the failure was not {@code RTSP_CONTROL_CLOSED}, or
+     * a real session had already been established and ran for at least 15 seconds (e.g. ignition off).
+     */
+    public static boolean shouldRetryPreRecordFallback(
+            String attemptResult, boolean canceled, boolean sessionEstablished, long attemptElapsedMs) {
+        if (canceled || !"RTSP_CONTROL_CLOSED".equals(attemptResult)) {
+            return false;
+        }
+        return !(sessionEstablished && attemptElapsedMs >= 15_000L);
+    }
+
+    /**
+     * Computes bounded exponential backoff delay (ms) before reopening a peer-closed secondary
+     * cluster map stream ({@code type=111}) while the main screen remains active.
+     * Returns {@code 3000ms -> 6000ms -> 12000ms}, or {@code -1L} once 3 consecutive attempts
+     * have been exhausted so a head unit that declines alt-screen is never spammed.
+     */
+    public static long computeAltScreenReconnectDelayMs(int consecutiveAttempts) {
+        int n = Math.max(0, consecutiveAttempts);
+        if (n >= 3) {
+            return -1L;
+        }
+        return 3_000L << n;
     }
 }

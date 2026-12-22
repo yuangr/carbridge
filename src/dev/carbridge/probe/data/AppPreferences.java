@@ -40,8 +40,10 @@ public final class AppPreferences {
     private static final String PREF_PRESERVE_BT_AUDIO = "preserve_bt_audio_hfp";
     private static final String PREF_CARPLAY_WIFI_AUDIO = "carplay_wifi_audio";
     private static final String PREF_MIRROR_SCALE_MODE = "mirror_scale_mode";
-    private static final String PREF_BMW_WIFI_SSID = "bmw_wifi_ssid";
-    private static final String PREF_BMW_WIFI_PASS = "bmw_wifi_pass";
+    private static final String PREF_VEHICLE_WIFI_SSID = "vehicle_wifi_ssid";
+    private static final String PREF_VEHICLE_WIFI_PASS = "vehicle_wifi_pass";
+    private static final String LEGACY_PREF_BMW_WIFI_SSID = "bmw_wifi_ssid";
+    private static final String LEGACY_PREF_BMW_WIFI_PASS = "bmw_wifi_pass";
     private static final String PREF_LAST_DISPLAY_W = "last_negotiated_display_w";
     private static final String PREF_LAST_DISPLAY_H = "last_negotiated_display_h";
     private static final String PREF_VEHICLE_GNSS_INJECTION = "vehicle_gnss_injection_v1";
@@ -49,16 +51,24 @@ public final class AppPreferences {
     private static final String PREF_DEVELOPER_MODE = "developer_mode_enabled";
     private static final String PREF_HIGH_FPS_MODE_V2 = "smooth_60fps_v2";
     private static final String PREF_ADAPTIVE_CRUISE_FPS = "carplay_adaptive_cruise_fps";
+    private static final String PREF_AUTO_CONNECT_BT = "carplay_auto_connect_bt_v1";
+    private static final String PREF_AUTO_RESUME_MUSIC = "carplay_auto_resume_music_v1";
+    private static final String PREF_LAST_MEDIA_PACKAGE = "carplay_last_media_pkg_v1";
     private static final String PREF_PREFER_HEVC = "prefer_hevc_v1";
     private static final String PREF_CLUSTER_MAP_ALT_SCREEN = "cluster_map_alt_screen_v1";
+    private static final String PREF_CLUSTER_NAV_CARD_ONLY = "cluster_nav_card_only";
+    private static final String PREF_ALT_SCREEN_STRIP_SPS_PPS = "cluster_alt_strip_sps_pps_v2";
     private static final String PREF_INDEPENDENT_NAV_AUDIO = "independent_nav_audio_v1";
-    private static final String PREF_CAR_MIC_UPLINK = "car_mic_uplink_v1";
+    private static final String PREF_CAR_MIC_UPLINK = "car_mic_uplink_v2";
     private static final String PREF_TELEPHONY_CALL_BRIDGE = "carplay_telephony_call_bridge_v1";
+    private static final String PREF_VOIP_CALL_BRIDGE = "carplay_voip_call_bridge_v1";
     private static final String PREF_SPLIT_SCREEN_ENABLED = "carplay_split_screen_enabled";
     private static final String PREF_AUTO_LAUNCH_SPLIT = "carplay_auto_launch_split_apps";
     private static final String PREF_CAR_FONT_SCALE = "carplay_font_scale";
     private static final String PREF_PRIMARY_CARD_ZOOM = "carplay_primary_card_zoom";
     private static final String PREF_DISPLAY_SCALE_MODE = "carplay_display_scale_mode_v1";
+    private static final String PREF_PRESERVE_HOST_DENSITY = "carplay_preserve_host_density_v1";
+    private static final String PREF_AMAP_UCAR_MODE = "carplay_amap_ucar_mode_v1";
     private static final String PREF_UPDATE_DISMISSED_VERSION = "update_dismissed_version_v1";
     private static final String PREF_UPDATE_LAST_CHECK_MS = "update_last_check_ms_v1";
     private static final String PREF_REMOTE_HEADUNIT_PROFILES_JSON = "remote_headunit_profiles_json_v1";
@@ -313,8 +323,8 @@ public final class AppPreferences {
         if (ctx == null || ssid == null || ssid.trim().isEmpty()) return;
         try {
             prefs(ctx).edit()
-                .putString(PREF_BMW_WIFI_SSID, ssid.trim())
-                .putString(PREF_BMW_WIFI_PASS, pass == null ? "" : pass)
+                .putString(PREF_VEHICLE_WIFI_SSID, ssid.trim())
+                .putString(PREF_VEHICLE_WIFI_PASS, pass == null ? "" : pass)
                 .apply();
         } catch (Exception ignored) {}
     }
@@ -322,7 +332,10 @@ public final class AppPreferences {
     public static String loadBmwWifiSsid(Context ctx) {
         if (ctx == null) return "";
         try {
-            String v = prefs(ctx).getString(PREF_BMW_WIFI_SSID, "");
+            String v = prefs(ctx).getString(PREF_VEHICLE_WIFI_SSID, "");
+            if (v == null || v.isEmpty()) {
+                v = prefs(ctx).getString(LEGACY_PREF_BMW_WIFI_SSID, "");
+            }
             return v != null ? v : "";
         } catch (Exception ignored) {
             return "";
@@ -332,7 +345,10 @@ public final class AppPreferences {
     public static String loadBmwWifiPass(Context ctx) {
         if (ctx == null) return "";
         try {
-            String v = prefs(ctx).getString(PREF_BMW_WIFI_PASS, "");
+            String v = prefs(ctx).getString(PREF_VEHICLE_WIFI_PASS, "");
+            if (v == null || v.isEmpty()) {
+                v = prefs(ctx).getString(LEGACY_PREF_BMW_WIFI_PASS, "");
+            }
             return v != null ? v : "";
         } catch (Exception ignored) {
             return "";
@@ -667,6 +683,61 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static boolean loadAltScreenStripSpsPps(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_ALT_SCREEN_STRIP_SPS_PPS, false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static void saveAltScreenStripSpsPps(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_ALT_SCREEN_STRIP_SPS_PPS, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
+    public static String loadLastMediaPackage(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            String v = prefs(ctx).getString(PREF_LAST_MEDIA_PACKAGE, "");
+            return v != null ? v.trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static void saveLastMediaPackage(Context ctx, String pkg) {
+        if (ctx == null || pkg == null || pkg.trim().isEmpty()) return;
+        try {
+            String trimmed = pkg.trim();
+            String cur = prefs(ctx).getString(PREF_LAST_MEDIA_PACKAGE, "");
+            if (!trimmed.equals(cur)) {
+                prefs(ctx).edit().putString(PREF_LAST_MEDIA_PACKAGE, trimmed).apply();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean loadClusterNavCardOnly(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return prefs(ctx).getBoolean(PREF_CLUSTER_NAV_CARD_ONLY, true);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public static void saveClusterNavCardOnly(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_CLUSTER_NAV_CARD_ONLY, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
     public static boolean loadIndependentNavAudio(Context ctx) {
         if (ctx == null) return false;
         try {
@@ -685,11 +756,11 @@ public final class AppPreferences {
     }
 
     public static boolean loadCarMicUplink(Context ctx) {
-        if (ctx == null) return true;
+        if (ctx == null) return false;
         try {
-            return prefs(ctx).getBoolean(PREF_CAR_MIC_UPLINK, true);
+            return prefs(ctx).getBoolean(PREF_CAR_MIC_UPLINK, false);
         } catch (Exception ignored) {
-            return true;
+            return false;
         }
     }
 
@@ -718,6 +789,23 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static boolean loadVoipCallBridge(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return prefs(ctx).getBoolean(PREF_VOIP_CALL_BRIDGE, true);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public static void saveVoipCallBridge(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_VOIP_CALL_BRIDGE, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
     public static int loadDisplayScaleMode(Context ctx) {
         if (ctx == null) return CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE;
         try {
@@ -741,6 +829,72 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static boolean loadPreserveHostDensity(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return prefs(ctx).getBoolean(PREF_PRESERVE_HOST_DENSITY, true);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public static void savePreserveHostDensity(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_PRESERVE_HOST_DENSITY, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean loadAmapUcarMode(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_AMAP_UCAR_MODE, false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static void saveAmapUcarMode(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_AMAP_UCAR_MODE, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean loadAutoConnectOnBt(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_AUTO_CONNECT_BT, false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static void saveAutoConnectOnBt(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_AUTO_CONNECT_BT, enabled).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean loadAutoResumeMusic(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_AUTO_RESUME_MUSIC, false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static void saveAutoResumeMusic(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_AUTO_RESUME_MUSIC, enabled).apply();
+        } catch (Exception ignored) {}
+    }
+
     public static void syncRuntimeOptions(Context ctx) {
         if (ctx == null) return;
         RemoteProfileUpdater.loadCachedProfiles(ctx);
@@ -748,6 +902,8 @@ public final class AppPreferences {
         StreamSetupProbe.setSkipDisableBluetooth(loadPreserveBtAudio(ctx));
         StreamSetupProbe.setCarPlayWifiAudioEnabled(loadCarPlayWifiAudio(ctx));
         CarDisplayController.setDisplayScaleMode(loadDisplayScaleMode(ctx));
+        CarDisplayController.setPreserveHostDensity(loadPreserveHostDensity(ctx));
+        CarDisplayController.setAmapUcarModeEnabled(loadAmapUcarMode(ctx));
         StreamSetupProbe.setMainSafeAreaListener(CarDisplayController::setMainSafeArea);
         boolean hiFps = loadHighFpsMode(ctx);
         MediaCodecVideoSource.setHighFpsMode(hiFps);
@@ -755,19 +911,37 @@ public final class AppPreferences {
         CarDisplayGlCompositor.setAdaptiveCruiseFps(loadAdaptiveCruiseFps(ctx));
         RtspRunState.preferHevcEnabled = loadPreferHevc(ctx) && MediaCodecVideoSource.hasHardwareHevcEncoder();
         RtspRunState.clusterMapAltScreenEnabled = loadClusterMapAltScreen(ctx);
+        RtspRunState.altScreenStripSpsPps = loadAltScreenStripSpsPps(ctx);
+        boolean cardOnly = loadClusterNavCardOnly(ctx);
+        RtspRunState.clusterNavCardOnly = cardOnly;
+        CarDisplayController.setClusterCardOnlyMode(cardOnly);
         RtspRunState.independentNavAudioEnabled = loadIndependentNavAudio(ctx);
         RtspRunState.carMicUplinkEnabled = loadCarMicUplink(ctx);
         RtspRunState.telephonyCallBridgeEnabled = loadTelephonyCallBridge(ctx);
+        RtspRunState.voipCallBridgeEnabled = loadVoipCallBridge(ctx);
         StreamSetupProbe.setNightModeListener(CarDisplayController::setCarNightMode);
         StreamSetupProbe.setConsumerKeyListener(CarDisplayController::dispatchConsumerAction);
         StreamSetupProbe.setVoiceAssistListener(CarDisplayController::dispatchVoiceAssist);
         StreamSetupProbe.setCarMicCaptureHandler(CarMicVoiceBridge::startCapture);
         StreamSetupProbe.setCarTelephonyHandler(CarPlayTelephonyBridge::startBridge);
+        StreamSetupProbe.setTelephonyMediaResumeHandler(new StreamSetupProbe.TelephonyMediaResumeHandler() {
+            @Override
+            public boolean wasMediaPlayingRecently() {
+                return CarDisplayController.wasMediaPlayingRecentlyForTelephony();
+            }
+
+            @Override
+            public void scheduleResumeAfterTelephony(dev.carbridge.probe.domain.ProbeSession.Log log) {
+                CarDisplayController.scheduleResumeMediaAfterTelephony(log);
+            }
+        });
         StreamSetupProbe.setClusterSafeAreaListener(CarDisplayController::setClusterConfig);
         StreamSetupProbe.setNowPlayingSupplier(CarDisplayController::queryCurrentNowPlayingInfo);
+        StreamSetupProbe.setVfrTierSupplier(CarDisplayGlCompositor::getCurrentVfrTierLabel);
         StreamSetupProbe.setRouteGuidanceSupplier(() -> Iap2RouteGuidanceHelper.selectFresherSnapshot(
             AmapAutoNavTracker.queryCurrentSnapshot(),
             AmapLinkNavTracker.queryCurrentSnapshot(),
+            CarMediaNotificationListener.queryNavNotificationSnapshot(),
             SystemClock.elapsedRealtime()));
     }
 }

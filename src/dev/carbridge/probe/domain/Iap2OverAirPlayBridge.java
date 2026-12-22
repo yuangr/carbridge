@@ -6,8 +6,10 @@ package dev.carbridge.probe.domain;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -29,6 +31,10 @@ public final class Iap2OverAirPlayBridge {
     public static final int MAX_FT_EVENT_LOGS = 48;
     public static final int MAX_LOCATION_TELEMETRY_LOGS = 48;
     public static final int MAX_DETECTION_ECHOES = 4;
+    public static final long ROUTE_GUIDANCE_HEARTBEAT_MS = 10_000L;
+    private static final int PRIMARY_MANEUVER_SLOT = 0;
+    private static final int SECONDARY_MANEUVER_SLOT = 1;
+    private static final int LANE_GUIDANCE_SLOT = 0;
 
     private final String effectivePairingId;
     private final Iap2Inspector linkParser = new Iap2Inspector(true);
@@ -68,6 +74,12 @@ public final class Iap2OverAirPlayBridge {
     private boolean locationFirstWheelLogged = false;
     private boolean routeGuidanceSubscribed = false;
     private boolean routeGuidanceInitialPending = false;
+    private boolean routeGuidancePublishedActive = false;
+    private boolean routeGuidancePublishedLanes = false;
+    private long lastRouteGuidanceSentMs = 0L;
+    private Map<Integer, Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps> peerRouteGuidanceCaps =
+        Collections.emptyMap();
+    private java.util.Set<Integer> peerDeclaredReceiveMsgIds = null;
     private int routeGuidanceComponentId = 1;
     private boolean routeGuidanceReqSourceName = true;
     private boolean routeGuidanceReqSupportsRg = true;
@@ -81,7 +93,6 @@ public final class Iap2OverAirPlayBridge {
     private int currentManeuverIndex = 0;
     private int secondaryManeuverIndex = -1;
     private int currentLaneGuidanceIndex = -1;
-    private int nextLaneIndexCounter = 0;
     private int remoteCtrlSession = 1;
     private int remoteFileTransferSession = 0;
     private int lastPeerSeq = 0;
@@ -323,39 +334,88 @@ public final class Iap2OverAirPlayBridge {
     }
 
     /**
+     * Gates {@code 0x5204} lane-guidance frames and {@code 0x5201} lane TLVs against both peer
+     * {@code 0x001E} {@code laneGuidanceCapacity} and {@code 0x1D01 0x0007} received-message allowlists.
+     */
+    public static boolean shouldAllowLaneGuidance(
+            Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps compCaps,
+            java.util.Set<Integer> declaredReceiveIds) {
+        if (compCaps != null && compCaps.laneGuidanceCapacity == 0) {
+            return false;
+        }
+        boolean msg5204Declared = declaredReceiveIds != null
+            && declaredReceiveIds.contains(Iap2RouteGuidanceHelper.MSG_ROUTE_GUIDANCE_LANE_GUIDANCE_UPDATE);
+        if (compCaps != null && compCaps.laneGuidanceCapacity > 0) {
+            return declaredReceiveIds == null || msg5204Declared;
+        }
+        if (declaredReceiveIds != null) {
+            return msg5204Declared;
+        }
+        return compCaps == null;
+    }
+
+    /**
      * Enqueues iAP2 RouteGuidance messages ({@code 0x5202} before {@code 0x5201} on maneuver change)
      * when the head unit has subscribed via {@code 0x5200} and guidance state has changed.
      */
     public synchronized boolean pushRouteGuidanceUpdate(
             Iap2RouteGuidanceHelper.RouteGuidanceSnapshot rawSnap,
             ProbeSession.Log log) {
+        return pushRouteGuidanceUpdate(rawSnap, log, System.currentTimeMillis());
+    }
+
+    /**
+     * Enqueues iAP2 RouteGuidance messages using fixed maneuver slots ({@code 0}=primary,
+     * {@code 1}=secondary) and fixed lane slot ({@code 0}), suppressing fabricated initial
+     * {@code state=0} packets, enforcing peer {@code 0x001E} limits, and sending a 10s heartbeat.
+     */
+    public synchronized boolean pushRouteGuidanceUpdate(
+            Iap2RouteGuidanceHelper.RouteGuidanceSnapshot rawSnap,
+            ProbeSession.Log log,
+            long nowMs) {
         if (!routeGuidanceSubscribed) {
             return false;
         }
         Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap = rawSnap != null
             ? rawSnap : Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle();
         String updateFp = snap.updateFingerprint();
-        if (!routeGuidanceInitialPending && updateFp.equals(lastRouteGuidanceUpdateFp)) {
+        if (!snap.isActiveRoute() && !routeGuidancePublishedActive) {
+            routeGuidanceInitialPending = false;
+            lastRouteGuidanceUpdateFp = updateFp;
+            return false;
+        }
+        boolean heartbeatDue = snap.isActiveRoute()
+            && routeGuidancePublishedActive
+            && lastRouteGuidanceSentMs > 0L
+            && (nowMs - lastRouteGuidanceSentMs) >= ROUTE_GUIDANCE_HEARTBEAT_MS;
+        if (!routeGuidanceInitialPending && !heartbeatDue && updateFp.equals(lastRouteGuidanceUpdateFp)) {
             return false;
         }
 
         final ProbeSession.Log effLog = log != null ? log : (stage, detail) -> {};
         int compId = routeGuidanceComponentId > 0 ? routeGuidanceComponentId : 1;
+        Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps compCaps = peerRouteGuidanceCaps.get(compId);
         boolean sentManeuver = false;
         int sentCtrlLen = 0;
         int sentSeq = 0;
 
         if (snap.hasManeuver()) {
-            String maneuverFp = snap.maneuverFingerprint();
-            boolean needPrimaryManeuver = routeGuidanceInitialPending
-                || !maneuverFp.equals(lastRouteGuidanceManeuverFp);
+            boolean allowPrimaryManeuver = compCaps == null
+                || compCaps.maneuverCapacity < 0 || compCaps.maneuverCapacity >= 1;
+            boolean allowSecondaryManeuver = compCaps == null
+                || compCaps.maneuverCapacity < 0 || compCaps.maneuverCapacity >= 2;
+            boolean allowLanes = shouldAllowLaneGuidance(compCaps, peerDeclaredReceiveMsgIds);
 
-            boolean hasSecondary = snap.hasSecondaryManeuver();
+            String maneuverFp = snap.maneuverFingerprint();
+            boolean needPrimaryManeuver = allowPrimaryManeuver
+                && (routeGuidanceInitialPending || !maneuverFp.equals(lastRouteGuidanceManeuverFp));
+
+            boolean hasSecondary = allowSecondaryManeuver && snap.hasSecondaryManeuver();
             String secFp = snap.secondaryManeuverFingerprint();
             boolean needSecondaryManeuver = hasSecondary
                 && (routeGuidanceInitialPending || !secFp.equals(lastSecondaryManeuverFp));
 
-            boolean hasLanes = snap.hasLaneGuidance();
+            boolean hasLanes = allowLanes && snap.hasLaneGuidance();
             String laneFp = snap.laneFingerprint();
             boolean needLanes = hasLanes
                 && (routeGuidanceInitialPending || !laneFp.equals(lastLaneGuidanceFp));
@@ -370,110 +430,111 @@ public final class Iap2OverAirPlayBridge {
                 return false;
             }
 
+            int effPrimaryIdx = allowPrimaryManeuver ? PRIMARY_MANEUVER_SLOT : -1;
             if (needPrimaryManeuver) {
-                int nextIdx = (lastRouteGuidanceManeuverFp == null)
-                    ? 0
-                    : ((currentManeuverIndex + 1) % 60000);
                 byte[] manPayload = Iap2RouteGuidanceHelper.buildManeuverUpdateControlPayload(
-                    compId, nextIdx, snap);
+                    compId, PRIMARY_MANEUVER_SLOT, snap, compCaps);
                 int manSeq = nextOutSeq();
                 byte[] manFrame = IdentityProbe.wrapControlPayload(
                     manSeq, lastPeerSeq, remoteCtrlSession, manPayload);
                 if (!enqueueControlFrame(manFrame, lastControlStripMode, effLog)) {
                     return false;
                 }
-                currentManeuverIndex = nextIdx;
                 lastRouteGuidanceManeuverFp = maneuverFp;
                 sentManeuver = true;
+            } else if (!allowPrimaryManeuver) {
+                lastRouteGuidanceManeuverFp = null;
             }
+            currentManeuverIndex = effPrimaryIdx;
 
-            int effSecondaryIdx = -1;
+            int effSecondaryIdx = hasSecondary ? SECONDARY_MANEUVER_SLOT : -1;
             if (hasSecondary) {
                 if (needSecondaryManeuver) {
-                    int nextSecIdx = ((currentManeuverIndex + 1) % 60000);
-                    if (secondaryManeuverIndex >= 0 && secondaryManeuverIndex != currentManeuverIndex) {
-                        nextSecIdx = ((Math.max(currentManeuverIndex, secondaryManeuverIndex) + 1) % 60000);
-                    }
                     byte[] secPayload = Iap2RouteGuidanceHelper.buildSecondaryManeuverUpdateControlPayload(
-                        compId, nextSecIdx, snap.secondaryManeuver);
+                        compId, SECONDARY_MANEUVER_SLOT, snap.secondaryManeuver, compCaps);
                     int secSeq = nextOutSeq();
                     byte[] secFrame = IdentityProbe.wrapControlPayload(
                         secSeq, lastPeerSeq, remoteCtrlSession, secPayload);
                     if (!enqueueControlFrame(secFrame, lastControlStripMode, effLog)) {
                         return false;
                     }
-                    secondaryManeuverIndex = nextSecIdx;
                     lastSecondaryManeuverFp = secFp;
                 }
-                effSecondaryIdx = secondaryManeuverIndex;
+                secondaryManeuverIndex = effSecondaryIdx;
             } else {
                 secondaryManeuverIndex = -1;
                 lastSecondaryManeuverFp = null;
             }
 
-            int effLaneIdx = -1;
+            int effLaneIdx = hasLanes ? LANE_GUIDANCE_SLOT : -1;
             if (hasLanes) {
                 if (needLanes) {
-                    int nextLaneIdx = nextLaneIndexCounter % 60000;
-                    nextLaneIndexCounter = (nextLaneIndexCounter + 1) % 60000;
                     byte[] lanePayload = Iap2RouteGuidanceHelper.buildLaneGuidanceUpdateControlPayload(
-                        compId, nextLaneIdx, snap.lanes, "");
+                        compId, LANE_GUIDANCE_SLOT, snap.lanes, "");
                     int laneSeq = nextOutSeq();
                     byte[] laneFrame = IdentityProbe.wrapControlPayload(
                         laneSeq, lastPeerSeq, remoteCtrlSession, lanePayload);
                     if (!enqueueControlFrame(laneFrame, lastControlStripMode, effLog)) {
                         return false;
                     }
-                    currentLaneGuidanceIndex = nextLaneIdx;
                     lastLaneGuidanceFp = laneFp;
                 }
-                effLaneIdx = currentLaneGuidanceIndex;
+                currentLaneGuidanceIndex = effLaneIdx;
             } else {
                 currentLaneGuidanceIndex = -1;
                 lastLaneGuidanceFp = null;
             }
 
+            boolean clearLanes = routeGuidancePublishedLanes && effLaneIdx < 0;
             byte[] rgPayload = Iap2RouteGuidanceHelper.buildRouteGuidanceUpdateControlPayload(
-                compId, currentManeuverIndex, effSecondaryIdx, effLaneIdx, snap,
-                routeGuidanceReqSourceName, routeGuidanceReqSupportsRg);
+                compId, effPrimaryIdx, effSecondaryIdx, effLaneIdx, snap,
+                routeGuidanceReqSourceName, routeGuidanceReqSupportsRg, clearLanes, compCaps);
             int rgSeq = nextOutSeq();
             byte[] rgFrame = IdentityProbe.wrapControlPayload(
                 rgSeq, lastPeerSeq, remoteCtrlSession, rgPayload);
             if (!enqueueControlFrame(rgFrame, lastControlStripMode, effLog)) {
                 return false;
             }
+            routeGuidancePublishedActive = snap.isActiveRoute();
+            routeGuidancePublishedLanes = (effLaneIdx >= 0);
             sentCtrlLen = rgPayload.length;
             sentSeq = rgSeq;
         } else {
+            boolean clearLanes = routeGuidancePublishedLanes;
+            byte[] rgPayload = Iap2RouteGuidanceHelper.buildRouteGuidanceUpdateControlPayload(
+                compId, -1, -1, -1, snap,
+                routeGuidanceReqSourceName, routeGuidanceReqSupportsRg, clearLanes, compCaps);
+            int rgSeq = nextOutSeq();
+            byte[] rgFrame = IdentityProbe.wrapControlPayload(
+                rgSeq, lastPeerSeq, remoteCtrlSession, rgPayload);
+            if (!enqueueControlFrame(rgFrame, lastControlStripMode, effLog)) {
+                return false;
+            }
             lastRouteGuidanceManeuverFp = null;
+            currentManeuverIndex = 0;
             secondaryManeuverIndex = -1;
             lastSecondaryManeuverFp = null;
             currentLaneGuidanceIndex = -1;
             lastLaneGuidanceFp = null;
-            byte[] rgPayload = Iap2RouteGuidanceHelper.buildRouteGuidanceUpdateControlPayload(
-                compId, 0, -1, -1, snap,
-                routeGuidanceReqSourceName, routeGuidanceReqSupportsRg);
-            int rgSeq = nextOutSeq();
-            byte[] rgFrame = IdentityProbe.wrapControlPayload(
-                rgSeq, lastPeerSeq, remoteCtrlSession, rgPayload);
-            if (!enqueueControlFrame(rgFrame, lastControlStripMode, effLog)) {
-                return false;
-            }
+            routeGuidancePublishedActive = snap.isActiveRoute();
+            routeGuidancePublishedLanes = false;
             sentCtrlLen = rgPayload.length;
             sentSeq = rgSeq;
         }
 
+        lastRouteGuidanceSentMs = nowMs;
         lastRouteGuidanceUpdateFp = updateFp;
         routeGuidanceInitialPending = false;
         if (routeGuidanceLogCount < MAX_ROUTE_GUIDANCE_LOGS) {
             routeGuidanceLogCount++;
             effLog.event("AIRPLAY_IAP2_ROUTE_GUIDANCE_SENT", String.format(Locale.ROOT,
-                "seq=%d ack=%d comp=%d state=%d mState=%d mType=%d mIdx=%d secIdx=%d laneIdx=%d laneCount=%d sentManeuver=%s "
-                    + "segDisM=%d remDisM=%d remTimeS=%d curLen=%d nextLen=%d ctrlLen=%d",
+                "seq=%d ack=%d comp=%d state=%d mState=%d mType=%d mIdx=%d secIdx=%d laneIdx=%d laneCount=%d sentManeuver=%s hb=%s "
+                    + "segDisM=%d remDisM=%d remTimeS=%d eta=%d dstLen=%d curLen=%d nextLen=%d ctrlLen=%d",
                 sentSeq, lastPeerSeq, compId, snap.routeState, snap.maneuverState,
                 snap.maneuverType, currentManeuverIndex, secondaryManeuverIndex,
-                currentLaneGuidanceIndex, snap.lanes.size(), sentManeuver,
+                currentLaneGuidanceIndex, snap.lanes.size(), sentManeuver, heartbeatDue,
                 snap.segRemainDisM, snap.routeRemainDisM, snap.routeRemainTimeSec,
+                snap.etaEpochSec, snap.destinationName.length(),
                 snap.currentRoadName.length(), snap.afterRoadName.length(), sentCtrlLen));
         }
         return true;
@@ -556,6 +617,11 @@ public final class Iap2OverAirPlayBridge {
                     fileTransferSession.cancelActive();
                     routeGuidanceSubscribed = false;
                     routeGuidanceInitialPending = false;
+                    routeGuidancePublishedActive = false;
+                    routeGuidancePublishedLanes = false;
+                    lastRouteGuidanceSentMs = 0L;
+                    peerRouteGuidanceCaps = Collections.emptyMap();
+                    peerDeclaredReceiveMsgIds = null;
                     routeGuidanceComponentId = 1;
                     routeGuidanceReqSourceName = true;
                     routeGuidanceReqSupportsRg = true;
@@ -566,7 +632,6 @@ public final class Iap2OverAirPlayBridge {
                     currentManeuverIndex = 0;
                     secondaryManeuverIndex = -1;
                     currentLaneGuidanceIndex = -1;
-                    nextLaneIndexCounter = 0;
                     remoteCtrlSession = 1;
                     remoteFileTransferSession = 0;
                     nowPlayingWantsArtwork = true;
@@ -731,6 +796,32 @@ public final class Iap2OverAirPlayBridge {
                     peerLocationSelectorMask =
                         Iap2VehicleLocationHelper.parseLocationSelectorMaskFromIdentification(data, offset, size);
                 }
+                peerRouteGuidanceCaps = idInspector.routeGuidanceCaps();
+                if (peerRouteGuidanceCaps.isEmpty() && effId == 0x1D01) {
+                    peerRouteGuidanceCaps =
+                        Iap2RouteGuidanceHelper.parseRouteGuidanceCapsFromIdentification(data, offset, size);
+                }
+                if (!peerRouteGuidanceCaps.isEmpty()) {
+                    for (Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps caps : peerRouteGuidanceCaps.values()) {
+                        logBounded(effLog, "AIRPLAY_IAP2_RG_CAPS", caps.sanitizedSummary());
+                    }
+                }
+                if (idInspector.hasDeclaredReceiveMessageIds()) {
+                    peerDeclaredReceiveMsgIds = idInspector.declaredReceiveMessageIds();
+                } else if (effId == 0x1D01) {
+                    peerDeclaredReceiveMsgIds =
+                        Iap2RouteGuidanceHelper.parseDeclaredReceiveMessageIdsFromIdentification(data, offset, size);
+                }
+                if (peerDeclaredReceiveMsgIds != null) {
+                    logBounded(effLog, "AIRPLAY_IAP2_RG_MSG_CAPS",
+                        "count=" + peerDeclaredReceiveMsgIds.size()
+                            + " has5201=" + peerDeclaredReceiveMsgIds.contains(
+                                Iap2RouteGuidanceHelper.MSG_ROUTE_GUIDANCE_UPDATE)
+                            + " has5202=" + peerDeclaredReceiveMsgIds.contains(
+                                Iap2RouteGuidanceHelper.MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE)
+                            + " has5204=" + peerDeclaredReceiveMsgIds.contains(
+                                Iap2RouteGuidanceHelper.MSG_ROUTE_GUIDANCE_LANE_GUIDANCE_UPDATE));
+                }
                 int seq1 = nextOutSeq();
                 int seq2 = nextOutSeq();
                 if (enqueueControlFrame(IdentityProbe.accept(seq1, lastPeerSeq, remoteCtrlSession), stripToControl, effLog)) {
@@ -826,6 +917,9 @@ public final class Iap2OverAirPlayBridge {
                 Iap2RouteGuidanceHelper.parseRouteGuidanceStart(data, offset, size);
             routeGuidanceSubscribed = true;
             routeGuidanceInitialPending = true;
+            routeGuidancePublishedActive = false;
+            routeGuidancePublishedLanes = false;
+            lastRouteGuidanceSentMs = 0L;
             lastControlStripMode = stripToControl;
             routeGuidanceComponentId = sub.componentId;
             routeGuidanceReqSourceName = sub.requestSourceName;
@@ -837,12 +931,14 @@ public final class Iap2OverAirPlayBridge {
             currentManeuverIndex = 0;
             secondaryManeuverIndex = -1;
             currentLaneGuidanceIndex = -1;
-            nextLaneIndexCounter = 0;
             logBounded(effLog, "AIRPLAY_IAP2_ROUTE_GUIDANCE_START",
                 Iap2MediaHidHelper.summarizeRouteGuidanceStart(data, offset, size));
         } else if (msgId == Iap2MediaHidHelper.MSG_STOP_ROUTE_GUIDANCE_UPDATES) {
             routeGuidanceSubscribed = false;
             routeGuidanceInitialPending = false;
+            routeGuidancePublishedActive = false;
+            routeGuidancePublishedLanes = false;
+            lastRouteGuidanceSentMs = 0L;
             lastRouteGuidanceUpdateFp = null;
             lastRouteGuidanceManeuverFp = null;
             lastSecondaryManeuverFp = null;
@@ -850,7 +946,6 @@ public final class Iap2OverAirPlayBridge {
             currentManeuverIndex = 0;
             secondaryManeuverIndex = -1;
             currentLaneGuidanceIndex = -1;
-            nextLaneIndexCounter = 0;
             logBounded(effLog, "AIRPLAY_IAP2_ROUTE_GUIDANCE_STOP", "size=" + size);
         }
 

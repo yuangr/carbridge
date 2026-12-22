@@ -232,6 +232,42 @@ final class AirplayPlistBuilders {
         root.put("keepAliveSendStatsAsBody", Boolean.TRUE);
         if (enabledFeatures != null && !enabledFeatures.isEmpty()) {
             root.put("features", new ArrayList<>(enabledFeatures));
+            for (String feat : enabledFeatures) {
+                if ("altScreen".equalsIgnoreCase(feat)) {
+                    root.put("altScreenURLs", defaultBmwInstrumentClusterUrls());
+                    break;
+                }
+            }
+        }
+        return BinaryPlistWriter.write(root);
+    }
+
+    /** Returns the canonical BMW instrument cluster URLs (root path required when HUD is absent/inactive). */
+    public static List<String> defaultBmwInstrumentClusterUrls() {
+        return new ArrayList<>(java.util.Arrays.asList(
+            "maps:/car/instrumentcluster",
+            "maps:/car/instrumentcluster/map"));
+    }
+
+    /**
+     * Builds the post-SETUP {@code GET /info} binary plist body carrying {@code qualifier: ["txtAirPlay"]}
+     * and, when negotiated on an authenticated session, {@code altScreenURLs} and {@code uiContextURLs}
+     * so receivers such as BMW MGU22 store the supported instrument cluster and UI context URLs.
+     */
+    public static byte[] buildPostSetupInfoQualifierPlist(boolean advertiseAltScreenUrls) {
+        return buildPostSetupInfoQualifierPlist(advertiseAltScreenUrls, false);
+    }
+
+    public static byte[] buildPostSetupInfoQualifierPlist(
+            boolean advertiseAltScreenUrls, boolean advertiseUiContextUrls) {
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("qualifier", Collections.singletonList("txtAirPlay"));
+        if (advertiseAltScreenUrls) {
+            root.put("altScreenURLs", defaultBmwInstrumentClusterUrls());
+        }
+        if (advertiseUiContextUrls) {
+            root.put("uiContextURLs", new ArrayList<>(java.util.Arrays.asList(
+                "maps:", "mobilephone:", "nowplaying:")));
         }
         return BinaryPlistWriter.write(root);
     }
@@ -488,6 +524,11 @@ final class AirplayPlistBuilders {
     }
 
     public static byte[] buildModesChangedPlist(boolean takeScreen, boolean takeAudio, boolean phoneCallActive) {
+        return buildModesChangedPlist(takeScreen, takeAudio, phoneCallActive, false);
+    }
+
+    public static byte[] buildModesChangedPlist(
+            boolean takeScreen, boolean takeAudio, boolean phoneCallActive, boolean turnByTurnActive) {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("type", "modesChanged");
 
@@ -515,7 +556,7 @@ final class AirplayPlistBuilders {
 
         Map<String, Object> turnByTurn = new LinkedHashMap<>();
         turnByTurn.put("appStateID", 3L);
-        turnByTurn.put("entity", 0L);
+        turnByTurn.put("entity", turnByTurnActive ? 1L : 0L);
         appStates.add(turnByTurn);
 
         Map<String, Object> speech = new LinkedHashMap<>();
@@ -529,6 +570,19 @@ final class AirplayPlistBuilders {
         return BinaryPlistWriter.write(root);
     }
 
+    /** Builds a scoped {@code modesChanged} notification toggling only {@code turnByTurn (appStateID=3)}. */
+    public static byte[] buildTurnByTurnModesChangedPlist(boolean turnByTurnActive) {
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("type", "modesChanged");
+        Map<String, Object> params = new LinkedHashMap<>();
+        Map<String, Object> turnByTurn = new LinkedHashMap<>();
+        turnByTurn.put("appStateID", 3L);
+        turnByTurn.put("entity", turnByTurnActive ? 1L : 0L);
+        params.put("appStates", Collections.singletonList(turnByTurn));
+        root.put("params", params);
+        return BinaryPlistWriter.write(root);
+    }
+
     public static byte[] buildChangeModesResponsePlist(boolean acceptScreen, boolean acceptAudio) {
         return buildChangeModesResponsePlist(
             acceptScreen ? 1L : 2L, acceptScreen ? 1L : 2L,
@@ -536,6 +590,17 @@ final class AirplayPlistBuilders {
     }
 
     public static byte[] buildChangeModesResponsePlist(long screenEntity, long screenPermEntity, long audioEntity, long audioPermEntity) {
+        return buildChangeModesResponsePlist(
+            screenEntity, screenPermEntity, audioEntity, audioPermEntity, false, false);
+    }
+
+    public static byte[] buildChangeModesResponsePlist(
+            long screenEntity,
+            long screenPermEntity,
+            long audioEntity,
+            long audioPermEntity,
+            boolean phoneCallActive,
+            boolean turnByTurnActive) {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("status", 0L);
 
@@ -557,12 +622,12 @@ final class AirplayPlistBuilders {
         List<Map<String, Object>> appStates = new ArrayList<>();
         Map<String, Object> phoneCall = new LinkedHashMap<>();
         phoneCall.put("appStateID", 2L);
-        phoneCall.put("entity", 0L);
+        phoneCall.put("entity", phoneCallActive ? 1L : 0L);
         appStates.add(phoneCall);
 
         Map<String, Object> turnByTurn = new LinkedHashMap<>();
         turnByTurn.put("appStateID", 3L);
-        turnByTurn.put("entity", 0L);
+        turnByTurn.put("entity", turnByTurnActive ? 1L : 0L);
         appStates.add(turnByTurn);
 
         Map<String, Object> speech = new LinkedHashMap<>();
@@ -653,7 +718,8 @@ final class AirplayPlistBuilders {
 
     /**
      * Builds a secondary cluster-map {@code altScreen} SETUP payload ({@code type=111}) targeting
-     * the secondary display UUID parsed from {@code /info}.
+     * the secondary display UUID parsed from {@code /info}, retaining {@code latencyMs=50} to match
+     * the verified BMW {@code MGU-48} {@code v0.7.8} cluster baseline ({@code len=160}).
      */
     public static byte[] buildCarPlayAltScreenStreamBinaryPlist(long streamConnectionId, String altDisplayUuid) {
         long connId = streamConnectionId != 0L ? streamConnectionId : 201L;

@@ -10,7 +10,7 @@ param(
     [string]$Mode = 'baseline',
     [switch]$OmitEchoConnId,
     [string]$JavaPath = 'C:\Program Files\Android\Android Studio\jbr',
-    [string]$StateDir = 'C:\Users\yuan_guangrong\.gemini\antigravity\brain\63d877dc-8d01-4f11-88dd-ca974349cd3f\scratch\win_test_platform'
+    [string]$StateDir = (Join-Path $env:TEMP 'carbridge-win-test-platform')
 )
 
 $ErrorActionPreference = 'Stop'

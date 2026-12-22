@@ -31,6 +31,7 @@ public final class CarPlayTelephonyProtocol {
     public static final int COMPRESSION_TYPE_OPUS = 8;
     public static final long DEFAULT_CONN_ID_OFFSET = 500L;
     public static final int DEFAULT_TELEPHONY_LATENCY_MS = 100;
+    public static final int TELEPHONY_SETUP_AUDIO_LATENCY_MS = 60;
 
     /** Computes target RTCP Sync playout latency in audio samples for the given sample rate. */
     public static int computeLatencySamples(int sampleRateHz) {
@@ -120,7 +121,7 @@ public final class CarPlayTelephonyProtocol {
         stream.put("spf", spec.format.samplesPerFrame);
         stream.put("sr", spec.format.sampleRateHz);
         stream.put("input", Boolean.TRUE);
-        stream.put("audioLatencyMs", 20);
+        stream.put("audioLatencyMs", TELEPHONY_SETUP_AUDIO_LATENCY_MS);
         stream.put("dataPort", Math.max(0, localDataPort));
         if (localControlPort > 0) {
             stream.put("controlPort", localControlPort);
@@ -205,6 +206,83 @@ public final class CarPlayTelephonyProtocol {
         return wire;
     }
 
+    /**
+     * Stateful ChaCha20-Poly1305 downlink telephony RTP encryptor reusing a single {@link Cipher}
+     * instance to avoid per-packet JCA provider lookups on the 20 ms real-time audio loop.
+     */
+    public static final class RtpEncryptor {
+        private final SecretKeySpec keySpec;
+        private Cipher reusableCipher;
+
+        public RtpEncryptor(byte[] outputKey) {
+            if (outputKey == null || outputKey.length != 32) {
+                throw new IllegalArgumentException("outputKey must be 32 bytes");
+            }
+            this.keySpec = new SecretKeySpec(outputKey.clone(), "ChaCha20");
+            this.reusableCipher = CarPlayAudioStreamer.createReusableCipherOrNull();
+        }
+
+        public byte[] encryptPacket(
+                int seq,
+                long rtpTimestamp,
+                long ssrc,
+                boolean marker,
+                byte[] payload,
+                long nonceCounter) throws GeneralSecurityException {
+            byte[] plain = payload != null ? payload : new byte[0];
+            byte[] rtpHeader = new byte[RTP_HEADER_BYTES];
+            rtpHeader[0] = (byte) 0x80; // V=2
+            rtpHeader[1] = (byte) ((marker ? 0x80 : 0x00) | (RTP_PT_TELEPHONY & 0x7F));
+            rtpHeader[2] = (byte) ((seq >>> 8) & 0xFF);
+            rtpHeader[3] = (byte) (seq & 0xFF);
+            rtpHeader[4] = (byte) ((rtpTimestamp >>> 24) & 0xFF);
+            rtpHeader[5] = (byte) ((rtpTimestamp >>> 16) & 0xFF);
+            rtpHeader[6] = (byte) ((rtpTimestamp >>> 8) & 0xFF);
+            rtpHeader[7] = (byte) (rtpTimestamp & 0xFF);
+            rtpHeader[8] = (byte) ((ssrc >>> 24) & 0xFF);
+            rtpHeader[9] = (byte) ((ssrc >>> 16) & 0xFF);
+            rtpHeader[10] = (byte) ((ssrc >>> 8) & 0xFF);
+            rtpHeader[11] = (byte) (ssrc & 0xFF);
+
+            byte[] nonce12 = new byte[12];
+            for (int i = 0; i < NONCE_TRAILER_BYTES; i++) {
+                nonce12[4 + i] = (byte) ((nonceCounter >>> (8 * i)) & 0xFF);
+            }
+            IvParameterSpec iv = new IvParameterSpec(nonce12);
+            Cipher cipher = reusableCipher;
+            boolean usingCached = (cipher != null);
+            if (cipher == null) {
+                cipher = Cipher.getInstance("ChaCha20-Poly1305");
+            }
+            try {
+                cipher.init(Cipher.ENCRYPT_MODE, keySpec, iv);
+            } catch (GeneralSecurityException | RuntimeException ex) {
+                if (!usingCached) {
+                    throw ex;
+                }
+                reusableCipher = null;
+                cipher = Cipher.getInstance("ChaCha20-Poly1305");
+                cipher.init(Cipher.ENCRYPT_MODE, keySpec, iv);
+            }
+            final byte[] ctWithTag;
+            try {
+                cipher.updateAAD(rtpHeader, 4, 8);
+                ctWithTag = cipher.doFinal(plain);
+            } catch (GeneralSecurityException | RuntimeException ex) {
+                if (usingCached) {
+                    reusableCipher = null;
+                }
+                throw ex;
+            }
+
+            byte[] wire = new byte[RTP_HEADER_BYTES + ctWithTag.length + NONCE_TRAILER_BYTES];
+            System.arraycopy(rtpHeader, 0, wire, 0, RTP_HEADER_BYTES);
+            System.arraycopy(ctWithTag, 0, wire, RTP_HEADER_BYTES, ctWithTag.length);
+            System.arraycopy(nonce12, 4, wire, RTP_HEADER_BYTES + ctWithTag.length, NONCE_TRAILER_BYTES);
+            return wire;
+        }
+    }
+
     /** Decrypts an inbound uplink telephony RTP packet using ChaCha20-Poly1305 AEAD. */
     public static byte[] decryptRtpPacket(byte[] inputKey, byte[] packet, int length) {
         if (inputKey == null || inputKey.length != 32 || packet == null || length <= 0) {
@@ -278,5 +356,48 @@ public final class CarPlayTelephonyProtocol {
         }
         String norm = manufacturer.trim().toLowerCase(java.util.Locale.ROOT);
         return !norm.contains("samsung");
+    }
+
+    /**
+     * Returns whether PSTN bridging should enter {@code AudioManager.MODE_CALL_REDIRECT} (mode 5)
+     * given both OEM manufacturer and Android API level.
+     *
+     * <p>On Android 14+ (API 34+), Samsung and AOSP devices support building PSTN uplink/downlink
+     * endpoints with explicit {@code USAGE_CALL_ASSISTANT} + {@code CALL_REDIRECT_PSTN} +
+     * {@code TYPE_TELEPHONY} + start-threshold prefill, where {@code MODE_CALL_REDIRECT} isolates
+     * the phone's physical mic via AudioPolicy without triggering {@code setMicrophoneMute(true)}.
+     */
+    public static boolean shouldUseCallRedirectModeForApi(String manufacturer, int sdkInt) {
+        if (sdkInt >= 34) {
+            return true;
+        }
+        return shouldUseCallRedirectMode(manufacturer);
+    }
+
+    /**
+     * Computes uplink start-threshold silence prefill length (in audio frames) bounded to buffer
+     * capacity and a 300ms startup budget so streaming {@code TYPE_TELEPHONY} tracks begin draining.
+     */
+    public static int computeUplinkPrimeFrames(
+            int sampleRateHz,
+            int startThresholdFrames,
+            int bufferFrames) {
+        int rate = Math.max(8000, sampleRateHz);
+        int minFrame = rate / 50;
+        int budget = (rate * 300) / 1000;
+        int minPrime = Math.max(minFrame, startThresholdFrames);
+        int cap = bufferFrames > 0 ? Math.min(bufferFrames, budget) : budget;
+        return Math.max(minFrame, Math.min(minPrime, cap));
+    }
+
+    /**
+     * Computes uplink {@code AudioTrack} buffer size in bytes (~240 ms PCM16 mono headroom) to
+     * absorb Wi-Fi jitter bursts and reduce {@code AudioOut_4D} underruns without altering route
+     * selection or {@link #computeUplinkPrimeFrames}.
+     */
+    public static int computeUplinkBufferBytes(int sampleRateHz, int minAudioTrackBufferBytes) {
+        int rate = Math.max(8000, sampleRateHz);
+        int targetBytes = (rate / 50) * 2 * 12;
+        return Math.max(Math.max(0, minAudioTrackBufferBytes), targetBytes);
     }
 }

@@ -61,7 +61,11 @@ public class BluetoothAdapter {
  public int getState(){return 12;} public boolean isDiscovering(){return false;}
  public boolean cancelDiscovery(){return true;}
  public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String n,java.util.UUID u){
-  if(!n.equals("CarBridge Probe"))throw new AssertionError();
+  if(!n.equals("CarBridge Probe") && !n.equals("Wireless CarPlay"))throw new AssertionError();
+  registrations++;server=new BluetoothServerSocket(peer);return server;
+ }
+ public BluetoothServerSocket listenUsingInsecureRfcommWithServiceRecord(String n,java.util.UUID u){
+  if(!n.equals("Wireless CarPlay"))throw new AssertionError();
   registrations++;server=new BluetoothServerSocket(peer);return server;
  }
 }
@@ -96,10 +100,10 @@ public class TransportTests {
   catch(java.io.IOException expected){check(adapter.server.closed);}
   BluetoothDevice other=new BluetoothDevice("00:11:22:33:00:00");
   int before=adapter.registrations;
-  BluetoothTransport mismatch=new BluetoothTransport((s,d)->{});
-  try{mismatch.connectBootstrap(adapter,other);throw new AssertionError();}
-  catch(java.io.IOException expected){check(adapter.registrations==before && other.channel==-1);}
-  finally{mismatch.close();}
+  BluetoothTransport multibrand=new BluetoothTransport((s,d)->{});
+  try{BluetoothSocket mb=multibrand.connectBootstrap(adapter,other);
+   check(adapter.registrations==before && other.channel==-1 && mb.connected && multibrand.isConnected());
+  }finally{multibrand.close();}
   adapter.peer=other;
   BluetoothTransport wrong=new BluetoothTransport((s,d)->{});
   try{wrong.listen(adapter,car,30000,true);throw new AssertionError();}

@@ -67,6 +67,11 @@ public interface VideoFrameSource {
      */
     default void requestKeyFrame() {}
 
+    /** Prepares the source so the very next {@link #keyFrameNalUnits()} call enforces a real IDR without invoking {@link #onStreamReset()}. */
+    default void prepareKeyFrameRefresh() {
+        requestKeyFrame();
+    }
+
     /** Notifies the source that the active stream is tearing down and a subsequent stream starts fresh. */
     default void onStreamReset() {}
 

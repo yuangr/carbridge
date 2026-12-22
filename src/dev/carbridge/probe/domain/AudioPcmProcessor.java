@@ -423,4 +423,41 @@ public final class AudioPcmProcessor {
             return 20.0 * Math.log10(Math.max(1e-9, rms));
         }
     }
+
+    /**
+     * Applies a linear gain and soft-knee peak limiter in-place to 16-bit little-endian PCM
+     * samples so downlink telephony audio preserves headroom and avoids hard +/-32768 clipping
+     * that amplifies cabin speaker-to-mic acoustic echo.
+     */
+    public static int applySoftLimiterPcm16Le(byte[] pcm, int lengthBytes, float gain) {
+        if (pcm == null || lengthBytes < 2) {
+            return 0;
+        }
+        int end = Math.min(pcm.length, lengthBytes) & ~1;
+        float safeGain = Float.isFinite(gain) && gain > 0f ? gain : 1.0f;
+        final float knee = 26000.0f;
+        final float ceiling = 31500.0f;
+        final float headroom = ceiling - knee;
+        int peak = 0;
+        for (int i = 0; i < end; i += 2) {
+            int raw = (short) ((pcm[i] & 0xFF) | ((pcm[i + 1] & 0xFF) << 8));
+            float scaled = raw * safeGain;
+            float abs = scaled < 0f ? -scaled : scaled;
+            if (abs > knee) {
+                float excess = abs - knee;
+                float compressed = knee + headroom * (excess / (excess + headroom));
+                scaled = scaled < 0f ? -compressed : compressed;
+            }
+            int out = Math.round(scaled);
+            if (out > 32767) out = 32767;
+            else if (out < -32768) out = -32768;
+            pcm[i] = (byte) (out & 0xFF);
+            pcm[i + 1] = (byte) ((out >> 8) & 0xFF);
+            int outAbs = out < 0 ? -out : out;
+            if (outAbs > peak) {
+                peak = outAbs;
+            }
+        }
+        return peak;
+    }
 }

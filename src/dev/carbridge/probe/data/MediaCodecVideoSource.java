@@ -102,6 +102,14 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     /** True only after {@code codec.start()} succeeded; a failed start must behave as "no encoder". */
     private boolean started;
     private int activeBitrateBps;
+    private volatile long droppedStaleFrames = 0L;
+    private int consecutiveStaleNonIdrDrops = 0;
+    private boolean awaitingSyncFrameAfterDrop;
+    private long lastSyncRecoveryRequestMs;
+
+    public long getDroppedStaleFrames() {
+        return droppedStaleFrames;
+    }
     private static final int MAX_LOOPBACK_Y_BYTES = 16 * 1024 * 1024;
 
     public static boolean hasHardwareHevcEncoder() {
@@ -209,7 +217,9 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
             String profileTier = configureEncoderWithFallback(wantVirtualDisplay || wantScreen || altScreenMode);
             int configuredBitRate = nominalBitrateBps();
             this.activeBitrateBps = configuredBitRate;
-            int configuredIFrameSec = DaemonRecoveryPolicy.VIDEO_IFRAME_INTERVAL_SEC;
+            int configuredIFrameSec = altScreenMode
+                ? DaemonRecoveryPolicy.CLUSTER_IFRAME_INTERVAL_SEC
+                : DaemonRecoveryPolicy.VIDEO_IFRAME_INTERVAL_SEC;
             inputSurface = codec.createInputSurface();
             if (android.os.Build.VERSION.SDK_INT >= 30 && inputSurface != null) {
                 try {
@@ -322,9 +332,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         } catch (Exception e) {
             started = false;
             event("MEDIACODEC_START_FAILED", "class=" + e.getClass().getSimpleName() + " codec=" + codecName + " fallback=synthetic");
-            try { if (inputSurface != null) inputSurface.release(); } catch (Exception ignored) {}
-            inputSurface = null;
-            try { codec.release(); } catch (Exception ignored) {}
+            release();
         }
     }
 
@@ -348,8 +356,10 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         boolean hiFps = !altScreenMode && highFpsMode;
         int fps = altScreenMode ? VideoBitrateAdapter.CLUSTER_FPS : (hiFps ? 60 : 30);
         int bitRate = nominalBitrateBps();
-        int iFrameSec = DaemonRecoveryPolicy.VIDEO_IFRAME_INTERVAL_SEC;
-        long repeatAfterUs = hiFps ? 1_500_000L : 2_000_000L;
+        int iFrameSec = altScreenMode
+            ? DaemonRecoveryPolicy.CLUSTER_IFRAME_INTERVAL_SEC
+            : DaemonRecoveryPolicy.VIDEO_IFRAME_INTERVAL_SEC;
+        long repeatAfterUs = altScreenMode ? 1_000_000L : (hiFps ? 1_500_000L : 2_000_000L);
         float maxFpsHeadroom = altScreenMode ? 26.0f : (hiFps ? 62.0f : 32.0f);
 
         MediaFormat format = MediaFormat.createVideoFormat(activeMime, width, height);
@@ -555,18 +565,29 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         }
         if (!firstKeyFrameDelivered && (avcc == null || !isKeyFrameAccessUnit(avcc))) {
             requestKeyFrame();
-            for (int retry = 0; retry < 2 && (avcc == null || !isKeyFrameAccessUnit(avcc)); retry++) {
-                byte[] next = encodeOneFrame();
+            requestImmediateLiveRepaint();
+            for (int retry = 0; retry < 8 && (avcc == null || !isKeyFrameAccessUnit(avcc)); retry++) {
+                byte[] next = encodeOneFrame(25_000L);
                 if (next != null && next.length > 0) avcc = next;
             }
-            if ((avcc == null || !isKeyFrameAccessUnit(avcc)) && cachedIdrAccessUnit != null) {
+            if (avcc != null && isKeyFrameAccessUnit(avcc)) {
+                awaitingSyncFrameAfterDrop = false;
+            } else if (cachedIdrAccessUnit != null) {
                 avcc = cachedIdrAccessUnit;
+                awaitingSyncFrameAfterDrop = true;
+                lastSyncRecoveryRequestMs = android.os.SystemClock.elapsedRealtime();
+                requestKeyFrame();
+                requestImmediateLiveRepaint();
             }
         }
         if (avcc == null || avcc.length == 0) {
             if (screenCaptureAttached || virtualDisplayAttached || clusterOutputAttached) {
                 if (!firstKeyFrameDelivered && cachedIdrAccessUnit != null) {
                     firstKeyFrameDelivered = true;
+                    awaitingSyncFrameAfterDrop = true;
+                    lastSyncRecoveryRequestMs = android.os.SystemClock.elapsedRealtime();
+                    requestKeyFrame();
+                    requestImmediateLiveRepaint();
                     return splitAvccNalUnits(cachedIdrAccessUnit);
                 }
                 return Collections.emptyList();
@@ -627,11 +648,18 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
             }
 
             byte[] accessUnit = null;
+            boolean accessUnitIsKeyFrame = false;
+            int staleSkippedThisPoll = 0;
             final int maxPolls = liveSurface ? 6 : 10;
             for (int poll = 0; poll < maxPolls; poll++) {
-                long timeoutUs = liveSurface
-                    ? (poll == 0 ? (codecConfig == null ? DEQUEUE_FIRST_TIMEOUT_US : firstPollTimeoutUs) : 0L)
-                    : ((poll == 0) ? DEQUEUE_FIRST_TIMEOUT_US : (framePosted ? firstPollTimeoutUs : 0L));
+                long timeoutUs;
+                if (accessUnit != null) {
+                    timeoutUs = 0L;
+                } else if (liveSurface) {
+                    timeoutUs = (poll == 0 ? (codecConfig == null ? DEQUEUE_FIRST_TIMEOUT_US : firstPollTimeoutUs) : 0L);
+                } else {
+                    timeoutUs = ((poll == 0) ? DEQUEUE_FIRST_TIMEOUT_US : (framePosted ? firstPollTimeoutUs : 0L));
+                }
                 int outputIndex = codec.dequeueOutputBuffer(info, timeoutUs);
                 if (outputIndex >= 0) {
                     ByteBuffer output = codec.getOutputBuffer(outputIndex);
@@ -651,18 +679,63 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                                 drainBuf = new byte[info.size + 32768];
                             }
                             output.get(drainBuf, 0, info.size);
-                            accessUnit = H264Bitstream.toAvccLengthPrefixed(drainBuf, 0, info.size);
-                            if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 || isKeyFrameAccessUnit(accessUnit)) {
-                                cachedIdrAccessUnit = accessUnit;
+                            byte[] candidate = H264Bitstream.toAvccLengthPrefixed(drainBuf, 0, info.size);
+                            boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                || isKeyFrameAccessUnit(candidate);
+                            if (isKey) {
+                                cachedIdrAccessUnit = candidate;
+                                awaitingSyncFrameAfterDrop = false;
                             }
+                            if (awaitingSyncFrameAfterDrop && !isKey) {
+                                droppedStaleFrames++;
+                                codec.releaseOutputBuffer(outputIndex, false);
+                                continue;
+                            }
+                            if (accessUnit != null) {
+                                staleSkippedThisPoll++;
+                                droppedStaleFrames++;
+                            }
+                            accessUnit = candidate;
+                            accessUnitIsKeyFrame = isKey;
                         }
                     }
                     codec.releaseOutputBuffer(outputIndex, false);
-                    if (accessUnit != null) break;
+                    if (accessUnit != null) {
+                        // Never skip an IDR, synthetic pattern frame, or blocking keyframe request;
+                        // for live non-blocking drains, peek ahead to drop stale queued P-frames.
+                        if (!liveSurface || accessUnitIsKeyFrame || firstPollTimeoutUs > 0L
+                                || staleSkippedThisPoll >= DaemonRecoveryPolicy.VIDEO_STALE_DRAIN_MAX_SKIP) {
+                            break;
+                        }
+                    }
                 } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     handleOutputFormatChanged();
                 } else if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!framePosted) break;
+                    if (accessUnit != null || !framePosted) break;
+                }
+            }
+            if (accessUnit != null) {
+                if (accessUnitIsKeyFrame) {
+                    consecutiveStaleNonIdrDrops = 0;
+                    awaitingSyncFrameAfterDrop = false;
+                } else if (DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(staleSkippedThisPoll, false)) {
+                    if (droppedStaleFrames == staleSkippedThisPoll || (droppedStaleFrames % 50L) < staleSkippedThisPoll) {
+                        event("VIDEO_STALE_FRAMES_DROPPED",
+                            "skipped=" + staleSkippedThisPoll + " totalDropped=" + droppedStaleFrames + " idrRequested=true");
+                    }
+                    awaitingSyncFrameAfterDrop = true;
+                    consecutiveStaleNonIdrDrops = 0;
+                    lastSyncRecoveryRequestMs = android.os.SystemClock.elapsedRealtime();
+                    requestKeyFrame();
+                    requestImmediateLiveRepaint();
+                    accessUnit = null;
+                }
+            } else if (awaitingSyncFrameAfterDrop) {
+                long nowElapsedMs = android.os.SystemClock.elapsedRealtime();
+                if (nowElapsedMs - lastSyncRecoveryRequestMs >= 400L) {
+                    lastSyncRecoveryRequestMs = nowElapsedMs;
+                    requestKeyFrame();
+                    requestImmediateLiveRepaint();
                 }
             }
             maybeLaunchFirstFrameLoopbackCheck();
@@ -678,12 +751,20 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap = Iap2RouteGuidanceHelper.selectFresherSnapshot(
             AmapAutoNavTracker.queryCurrentSnapshot(),
             AmapLinkNavTracker.queryCurrentSnapshot(),
+            CarMediaNotificationListener.queryNavNotificationSnapshot(),
             android.os.SystemClock.elapsedRealtime());
         String etaClock = (snap != null && snap.etaEpochSec > 0L)
             ? new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(new java.util.Date(snap.etaEpochSec * 1000L))
             : new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(new java.util.Date());
-        ClusterMapLayout.Layout layout = ClusterMapLayout.compute(width, height, 0, 0, width, height);
-        ClusterMapLayout.BannerModel model = ClusterMapLayout.fromSnapshot(snap, true, etaClock);
+        int[] safe = CarDisplayController.getPendingClusterSafeArea();
+        int sx = (safe != null && safe.length >= 4 && safe[2] > 0 && safe[3] > 0) ? safe[0] : 0;
+        int sy = (safe != null && safe.length >= 4 && safe[2] > 0 && safe[3] > 0) ? safe[1] : 0;
+        int sw = (safe != null && safe.length >= 4 && safe[2] > 0 && safe[3] > 0) ? safe[2] : width;
+        int sh = (safe != null && safe.length >= 4 && safe[2] > 0 && safe[3] > 0) ? safe[3] : height;
+        ClusterMapLayout.Layout layout = ClusterMapLayout.compute(width, height, sx, sy, sw, sh);
+        ClusterMapLayout.BannerModel model = ClusterMapLayout.fromSnapshot(
+            snap, true, etaClock,
+            ClusterMapLayout.clusterMapLabel(CarDisplayController.getLastPrimaryPackage()));
         CarDisplayGlCompositor.drawClusterHudBanner(canvas, layout, model, true);
     }
 
@@ -917,10 +998,78 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         }
     }
 
+    private void drainStaleOutputBuffersLocked() {
+        if (codec == null || released || !started) return;
+        for (int i = 0; i < 24; i++) {
+            int idx;
+            try {
+                idx = codec.dequeueOutputBuffer(info, 0L);
+            } catch (Exception e) {
+                break;
+            }
+            if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                handleOutputFormatChanged();
+            } else if (idx >= 0) {
+                try {
+                    ByteBuffer out = codec.getOutputBuffer(idx);
+                    if (out != null && info.size > 0) {
+                        out.position(info.offset);
+                        out.limit(info.offset + info.size);
+                        if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            byte[] cfgBytes = new byte[info.size];
+                            out.get(cfgBytes);
+                            byte[] parsed = extractConfigRecord(cfgBytes);
+                            if (parsed != null) {
+                                codecConfig = parsed;
+                                logAvcCReady("codecConfigBuffer");
+                            }
+                        } else if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                            if (drainBuf.length < info.size) {
+                                drainBuf = new byte[info.size + 32768];
+                            }
+                            out.get(drainBuf, 0, info.size);
+                            byte[] candidate = H264Bitstream.toAvccLengthPrefixed(drainBuf, 0, info.size);
+                            if (candidate != null && candidate.length > 0) {
+                                cachedIdrAccessUnit = candidate;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    try { codec.releaseOutputBuffer(idx, false); } catch (Exception ignored) {}
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    private void requestImmediateLiveRepaint() {
+        if (!altScreenMode && carCompositor != null) {
+            carCompositor.requestImmediateRepaint();
+        }
+    }
+
     @Override
-    public synchronized void onStreamReset() {
+    public synchronized void prepareKeyFrameRefresh() {
+        drainStaleOutputBuffersLocked();
+        pendingFirstAccessUnit = null;
+        awaitingSyncFrameAfterDrop = false;
+        consecutiveStaleNonIdrDrops = 0;
         firstKeyFrameDelivered = false;
         requestKeyFrame();
+        requestImmediateLiveRepaint();
+    }
+
+    @Override
+    public synchronized void onStreamReset() {
+        drainStaleOutputBuffersLocked();
+        pendingFirstAccessUnit = null;
+        awaitingSyncFrameAfterDrop = false;
+        consecutiveStaleNonIdrDrops = 0;
+        firstKeyFrameDelivered = false;
+        requestKeyFrame();
+        requestImmediateLiveRepaint();
     }
 
     @Override

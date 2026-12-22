@@ -161,6 +161,7 @@ for (SetupCandidate sc : candidates) {
                         Object features = respDict.get("enabledFeatures");
                         boolean hevcEchoed = false;
                         boolean altScreenEchoed = false;
+                        boolean uiContextEchoed = false;
                         if (features instanceof List) {
                             List<?> featList = (List<?>) features;
                             st.modernCarPlayFeaturesEnabled = !featList.isEmpty();
@@ -171,6 +172,8 @@ for (SetupCandidate sc : candidates) {
                                     hevcEchoed = true;
                                 } else if ("altScreen".equalsIgnoreCase(fStr)) {
                                     altScreenEchoed = true;
+                                } else if ("uiContext".equalsIgnoreCase(fStr)) {
+                                    uiContextEchoed = true;
                                 }
                             }
                         } else {
@@ -178,6 +181,7 @@ for (SetupCandidate sc : candidates) {
                         }
                         st.hevcFeatureNegotiated = hevcEchoed && (sc.desc != null && sc.desc.contains("Hevc"));
                         st.altScreenFeatureNegotiated = altScreenEchoed;
+                        st.uiContextFeatureNegotiated = uiContextEchoed;
 
                         // 从第一阶段 SETUP 响应解析数据推流端口 (支持 Combined 一阶段协商)
                         Long dataPort = InfoDescriptorParser.extractDataPortFromPlist(respDict);

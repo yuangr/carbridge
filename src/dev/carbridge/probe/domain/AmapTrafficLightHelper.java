@@ -26,7 +26,8 @@ public final class AmapTrafficLightHelper {
 
     /** Maximum validity window for a captured traffic-light reading without refresh. */
     public static final long MAX_SIGNAL_AGE_MS = 4_000L;
-    private static final long MAX_RANGE_METERS = 150L;
+    private static final long MAX_RANGE_METERS = 350L;
+    private static final double MAX_ENDPOINT_MATCH_DIST_SQ_M = 625.0; // 25m tolerance for GPS/link snap
 
     private static final Pattern NOTIF_SIGNAL_PATTERN = Pattern.compile(
         "(直行)?\\s*(红灯|绿灯|黄灯)\\s*(?:剩余|倒计时|约)?\\s*(\\d{1,3})\\s*(?:秒|s|S)");
@@ -109,13 +110,14 @@ public final class AmapTrafficLightHelper {
             }
             out.add(new LinkEndpoint(x, y, Math.max(0L, tail)));
         }
-        return tail == 0L ? out : Collections.emptyList();
+        long tolerance = Math.max(15L, segmentLengthM / 20L);
+        return Math.abs(tail) <= tolerance ? out : Collections.emptyList();
     }
 
     /**
      * Parses Amap {@code bizType == 113, type == 12} traffic-light payload.
      * Matches nearest upcoming light via {@code endpoints} when available, or falls back to
-     * single-light direct reading when {@code commonInfos} has an unambiguous upcoming signal.
+     * scanning {@code commonInfos} for the first valid upcoming countdown signal.
      */
     public static TrafficSignal parseType12TrafficLight(
             String type12DataJson,
@@ -149,60 +151,78 @@ public final class AmapTrafficLightHelper {
                 }
                 double scale = 111_320.0 * Math.cos(Math.toRadians(y));
                 LinkEndpoint matched = null;
-                int matchCount = 0;
+                double bestDistSq = Double.MAX_VALUE;
                 for (LinkEndpoint end : endpoints) {
                     double dx = (end.lon - x) * scale;
                     double dy = (end.lat - y) * 111_320.0;
-                    if (dx * dx + dy * dy <= 25.0) {
+                    double distSq = dx * dx + dy * dy;
+                    if (distSq <= MAX_ENDPOINT_MATCH_DIST_SQ_M && distSq < bestDistSq) {
                         matched = end;
-                        matchCount++;
+                        bestDistSq = distSq;
                     }
                 }
-                if (matchCount != 1 || matched == null) continue;
+                if (matched == null) continue;
                 long distToLight = segRemainDisM - matched.metersToTurn;
-                if (distToLight < 0L || distToLight > MAX_RANGE_METERS) continue;
+                if (distToLight < -15L || distToLight > MAX_RANGE_METERS) continue;
                 if (matched.metersToTurn < nearest) continue;
                 ambiguous = (matched.metersToTurn == nearest);
                 selectedLight = light;
                 nearest = matched.metersToTurn;
             }
-            if (ambiguous || selectedLight == null) {
-                return null;
+            if (!ambiguous && selectedLight != null) {
+                selectedMetersToTurn = nearest;
+            } else {
+                selectedLight = null;
             }
-            selectedMetersToTurn = nearest;
-        } else if (lights.size() == 1) {
-            selectedLight = lights.get(0);
-            selectedMetersToTurn = 0L;
-        } else {
-            return null;
         }
+        if (selectedLight != null) {
+            return extractSignalFromLight(selectedLight, selectedMetersToTurn, maneuverType, nowElapsedMs);
+        }
+        // Fallback: scan commonInfos in order when endpoints are absent or did not snap
+        for (String light : lights) {
+            TrafficSignal sig = extractSignalFromLight(light, 0L, maneuverType, nowElapsedMs);
+            if (sig != null) {
+                return sig;
+            }
+        }
+        return null;
+    }
 
-        String statesRaw = AmapLinkProtocol.extractJsonValueRaw(selectedLight, "statusInfos");
+    private static TrafficSignal extractSignalFromLight(
+            String lightJson,
+            long metersToTurn,
+            int maneuverType,
+            long nowElapsedMs) {
+        String statesRaw = AmapLinkProtocol.extractJsonValueRaw(lightJson, "statusInfos");
         if (statesRaw == null || !statesRaw.trim().startsWith("[")) {
             return null;
         }
         List<String> states = AmapLinkProtocol.splitTopLevelJsonObjects(statesRaw.trim(), 16);
         if (states.isEmpty()) return null;
 
-        int expectedAction = selectedMetersToTurn > 0L ? 8 : mapManeuverToMainAction(maneuverType);
-        TrafficSignal picked = null;
+        int expectedAction = metersToTurn > 0L ? 8 : mapManeuverToMainAction(maneuverType);
+        TrafficSignal exactMatch = null;
+        TrafficSignal fallbackMatch = null;
         for (String st : states) {
             int mainAction = AmapLinkProtocol.extractJsonInt(st, "mainAction", -1);
-            if (expectedAction > 0 && mainAction != expectedAction) continue;
             int showType = AmapLinkProtocol.extractJsonInt(st, "showType", -1);
-            if (showType != 2) continue;
+            if (showType != 2 && showType != 1 && showType > 0) continue;
             int status = AmapLinkProtocol.extractJsonInt(st, "status", -1);
             int color = mapStatusToColor(status);
             if (color == COLOR_NONE) continue;
             int sec = AmapLinkProtocol.extractJsonInt(st, "remainTime", -1);
             if (sec < 1 || sec > 300) continue;
-            if (picked != null) {
-                // Ambiguous duplicate status for same direction
-                return null;
+            TrafficSignal candidate = new TrafficSignal(color, sec, nowElapsedMs, metersToTurn > 0L);
+            if (expectedAction <= 0 || mainAction == expectedAction) {
+                if (exactMatch != null) {
+                    return null;
+                }
+                exactMatch = candidate;
+            } else if (fallbackMatch == null) {
+                fallbackMatch = candidate;
             }
-            picked = new TrafficSignal(color, sec, nowElapsedMs, selectedMetersToTurn > 0L);
         }
-        return picked;
+        return exactMatch != null ? exactMatch : fallbackMatch;
     }
 
     /**

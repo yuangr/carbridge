@@ -4,21 +4,68 @@
 package dev.carbridge.probe.domain;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /** Streaming structural validation only. Parameter values are skipped, never retained. */
 public final class IdentificationInspector {
     public static final int MAX_MESSAGE=8192,MAX_PARAMETERS=64;
-    private final byte[] header=new byte[6],tlv=new byte[4],subTlv=new byte[4];
+    public static final int IDENT_PARAM_MESSAGES_RECEIVED_FROM_DEVICE=0x0007;
+    private static final int MAX_RG_COMPONENTS=8;
+    private static final int MAX_DECLARED_RECEIVE_IDS=256;
+    private final byte[] header=new byte[6],tlv=new byte[4],subTlv=new byte[4],rgSubVal=new byte[2];
+    private final Map<Integer,Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps> routeGuidanceCaps=new LinkedHashMap<>();
+    private final java.util.Set<Integer> declaredReceiveMessageIds=new java.util.LinkedHashSet<>();
+    private boolean hasDeclaredReceiveMessageIds;
+    private int recvMsgHiByte=-1;
     private int received,declared=-1,messageId=-1,tlvBytes,remaining,parameters;
     private int currentParamId=-1,subTlvBytes,subRemaining,locationSelectorMask;
+    private int rgSubId=-1,rgSubValBytes;
+    private boolean rgCaptureSub,rgCorrupted;
+    private int rgCompId=-1,rgRoadMax=-1,rgDstMax=-1,rgAfterMax=-1,rgDescMax=-1,rgManCap=-1,rgLaneCap=-1;
     private String error;
     public int received(){return received;}
     public int declared(){return declared;}
     public int messageId(){return messageId;}
     public int parameters(){return parameters;}
     public int locationSelectorMask(){return locationSelectorMask;}
+    public Map<Integer,Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps> routeGuidanceCaps(){
+        return routeGuidanceCaps.isEmpty()?Collections.emptyMap():Collections.unmodifiableMap(new LinkedHashMap<>(routeGuidanceCaps));
+    }
+    public boolean hasDeclaredReceiveMessageIds(){return hasDeclaredReceiveMessageIds;}
+    public java.util.Set<Integer> declaredReceiveMessageIds(){
+        return declaredReceiveMessageIds.isEmpty()?Collections.emptySet():Collections.unmodifiableSet(new java.util.LinkedHashSet<>(declaredReceiveMessageIds));
+    }
     public String error(){return error;}
     public boolean complete(){return error==null && declared>=6 && received==declared && remaining==0 && tlvBytes==0;}
+    private void resetRgComponent(){
+        rgSubId=-1;rgSubValBytes=0;rgCaptureSub=false;rgCorrupted=false;
+        rgCompId=-1;rgRoadMax=-1;rgDstMax=-1;rgAfterMax=-1;rgDescMax=-1;rgManCap=-1;rgLaneCap=-1;
+        Arrays.fill(rgSubVal,(byte)0);
+    }
+    private void commitRgComponent(){
+        if(!rgCorrupted && rgCompId>=0 && routeGuidanceCaps.size()<MAX_RG_COMPONENTS){
+            routeGuidanceCaps.put(rgCompId,new Iap2RouteGuidanceHelper.RouteGuidanceComponentCaps(
+                rgCompId,rgRoadMax,rgDstMax,rgAfterMax,rgDescMax,rgManCap,rgLaneCap));
+        }
+        resetRgComponent();
+    }
+    private static boolean isRgNumericSubId(int id){
+        return id==0 || id==2 || id==3 || id==4 || id==5 || id==6 || id==8;
+    }
+    private void applyRgNumericSubValue(int id,int val){
+        switch(id){
+            case 0: rgCompId=val; break;
+            case 2: rgRoadMax=val; break;
+            case 3: rgDstMax=val; break;
+            case 4: rgAfterMax=val; break;
+            case 5: rgDescMax=val; break;
+            case 6: rgManCap=val; break;
+            case 8: rgLaneCap=val; break;
+            default: break;
+        }
+    }
     public void accept(byte[] bytes,int offset,int size,ProbeSession.Log log){
         if(offset<0 || size<0 || offset>bytes.length-size)throw new IllegalArgumentException("chunk bounds");
         for(int i=offset;i<offset+size && error==null;i++){
@@ -60,9 +107,58 @@ public final class IdentificationInspector {
                                 }
                             }
                         }
+                    }else if(currentParamId==Iap2RouteGuidanceHelper.IDENT_PARAM_ROUTE_GUIDANCE_COMPONENT){
+                        if(subRemaining>0){
+                            if(rgCaptureSub && rgSubValBytes<2){
+                                rgSubVal[rgSubValBytes++]=(byte)value;
+                            }
+                            subRemaining--;
+                            if(subRemaining==0 && rgCaptureSub){
+                                if(rgSubValBytes==2){
+                                    int u16=((rgSubVal[0]&255)<<8)|(rgSubVal[1]&255);
+                                    applyRgNumericSubValue(rgSubId,u16);
+                                }
+                                rgCaptureSub=false;rgSubId=-1;rgSubValBytes=0;Arrays.fill(rgSubVal,(byte)0);
+                            }
+                        }else{
+                            subTlv[subTlvBytes++]=(byte)value;
+                            if(subTlvBytes==4){
+                                int subLen=(subTlv[0]&255)*256+(subTlv[1]&255);
+                                int subId=(subTlv[2]&255)*256+(subTlv[3]&255);
+                                Arrays.fill(subTlv,(byte)0);subTlvBytes=0;
+                                if(subLen>=4 && subLen-4<=remaining-1){
+                                    subRemaining=subLen-4;
+                                    rgCaptureSub=(subLen==6 && isRgNumericSubId(subId));
+                                    rgSubId=rgCaptureSub?subId:-1;
+                                    rgSubValBytes=0;
+                                    Arrays.fill(rgSubVal,(byte)0);
+                                }else{
+                                    rgCorrupted=true;
+                                    currentParamId=-1;
+                                }
+                            }
+                        }
+                    }else if(currentParamId==IDENT_PARAM_MESSAGES_RECEIVED_FROM_DEVICE){
+                        if(recvMsgHiByte<0){
+                            recvMsgHiByte=value;
+                        }else{
+                            int msgIdVal=(recvMsgHiByte<<8)|value;
+                            recvMsgHiByte=-1;
+                            if(declaredReceiveMessageIds.size()<MAX_DECLARED_RECEIVE_IDS){
+                                declaredReceiveMessageIds.add(msgIdVal);
+                            }
+                        }
                     }
                     remaining--;
-                    if(remaining==0){currentParamId=-1;subTlvBytes=0;subRemaining=0;Arrays.fill(subTlv,(byte)0);}
+                    if(remaining==0){
+                        if(currentParamId==Iap2RouteGuidanceHelper.IDENT_PARAM_ROUTE_GUIDANCE_COMPONENT){
+                            commitRgComponent();
+                        }else if(rgCompId>=0 || rgCorrupted){
+                            resetRgComponent();
+                        }
+                        recvMsgHiByte=-1;
+                        currentParamId=-1;subTlvBytes=0;subRemaining=0;Arrays.fill(subTlv,(byte)0);
+                    }
                 }else{
                     tlv[tlvBytes++]=(byte)value;
                     if(tlvBytes==4){
@@ -73,7 +169,12 @@ public final class IdentificationInspector {
                         else{
                             remaining=length-4;
                             currentParamId=remaining>0?id:-1;
+                            if(id==IDENT_PARAM_MESSAGES_RECEIVED_FROM_DEVICE){
+                                hasDeclaredReceiveMessageIds=true;
+                                recvMsgHiByte=-1;
+                            }
                             subTlvBytes=0;subRemaining=0;Arrays.fill(subTlv,(byte)0);
+                            resetRgComponent();
                             log.event("IDENTITY_PARAMETER",String.format(java.util.Locale.ROOT,"id=0x%04X length=%d；不记录参数值",id,length));
                         }
                     }
@@ -82,5 +183,10 @@ public final class IdentificationInspector {
             }
         }
     }
-    public void clear(){Arrays.fill(header,(byte)0);Arrays.fill(tlv,(byte)0);Arrays.fill(subTlv,(byte)0);currentParamId=-1;subTlvBytes=0;subRemaining=0;locationSelectorMask=0;}
+    public void clear(){
+        Arrays.fill(header,(byte)0);Arrays.fill(tlv,(byte)0);Arrays.fill(subTlv,(byte)0);
+        currentParamId=-1;subTlvBytes=0;subRemaining=0;locationSelectorMask=0;
+        routeGuidanceCaps.clear();resetRgComponent();
+        declaredReceiveMessageIds.clear();hasDeclaredReceiveMessageIds=false;recvMsgHiByte=-1;
+    }
 }
