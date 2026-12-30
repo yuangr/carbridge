@@ -101,6 +101,15 @@ public final class DashboardTabView extends ScrollView {
     private final UiTheme.QuickTile vehicleTile;
     private final UiTheme.QuickTile modeTile;
 
+    // Collapsible last-session driving health card
+    private final LinearLayout lastHealthCard;
+    private final View lastHealthDot;
+    private final TextView lastHealthHeadline;
+    private final TextView lastHealthChevron;
+    private final LinearLayout lastHealthBody;
+    private final TextView lastHealthDetail;
+    private boolean lastHealthExpanded = false;
+
     // Subpages
     private final LinearLayout modePageBody;
     private final TextView envPageModeChip;
@@ -371,6 +380,55 @@ public final class DashboardTabView extends ScrollView {
         tilesRow.addView(modeTile.root, new LinearLayout.LayoutParams(0, -2, 1f));
 
         mainPage.addView(tilesRow);
+
+        // 5. Collapsible Last-Session Health Summary Card (hidden when no session recorded yet)
+        lastHealthCard = new LinearLayout(host);
+        lastHealthCard.setOrientation(LinearLayout.VERTICAL);
+        lastHealthCard.setBackground(theme.roundedBg(host, theme.card, Color.TRANSPARENT, 0, 18));
+        int lhPad = UiTheme.dp(host, 14);
+        lastHealthCard.setPadding(lhPad, lhPad, lhPad, lhPad);
+        lastHealthCard.setVisibility(View.GONE);
+
+        LinearLayout lhHead = new LinearLayout(host);
+        lhHead.setOrientation(LinearLayout.HORIZONTAL);
+        lhHead.setGravity(Gravity.CENTER_VERTICAL);
+        lastHealthDot = new View(host);
+        lastHealthDot.setBackground(theme.roundedBg(host, theme.success, Color.TRANSPARENT, 0, 99));
+        LinearLayout.LayoutParams lhdLp = new LinearLayout.LayoutParams(UiTheme.dp(host, 8), UiTheme.dp(host, 8));
+        lhdLp.rightMargin = UiTheme.dp(host, 8);
+        lhHead.addView(lastHealthDot, lhdLp);
+        lastHealthHeadline = theme.label(host, "最近驾驶 · 稳定", 13, theme.textPrimary, 600);
+        lhHead.addView(lastHealthHeadline, new LinearLayout.LayoutParams(0, -2, 1f));
+        lastHealthChevron = theme.label(host, "详情 ▾", 12, theme.textSecondary, 600);
+        lhHead.addView(lastHealthChevron);
+        lastHealthCard.addView(lhHead);
+
+        lastHealthBody = new LinearLayout(host);
+        lastHealthBody.setOrientation(LinearLayout.VERTICAL);
+        lastHealthBody.setPadding(0, UiTheme.dp(host, 10), 0, 0);
+        lastHealthBody.setVisibility(View.GONE);
+        lastHealthDetail = theme.label(host, "", 12, theme.textSecondary, 400);
+        lastHealthDetail.setLineSpacing(UiTheme.dp(host, 3), 1f);
+        lastHealthBody.addView(lastHealthDetail);
+        Button exportHealthBtn = theme.tonalButton(host, "导出诊断日志");
+        exportHealthBtn.setTextSize(12);
+        exportHealthBtn.setOnClickListener(v -> {
+            if (hostActions != null) hostActions.onExportDiagnosticLog();
+        });
+        LinearLayout.LayoutParams ehLp = new LinearLayout.LayoutParams(-2, UiTheme.dp(host, 36));
+        ehLp.topMargin = UiTheme.dp(host, 8);
+        lastHealthBody.addView(exportHealthBtn, ehLp);
+        lastHealthCard.addView(lastHealthBody);
+
+        lastHealthCard.setOnClickListener(v -> {
+            lastHealthExpanded = !lastHealthExpanded;
+            lastHealthBody.setVisibility(lastHealthExpanded ? View.VISIBLE : View.GONE);
+            lastHealthChevron.setText(lastHealthExpanded ? "收起 ▴" : "详情 ▾");
+        });
+
+        LinearLayout.LayoutParams lhCardLp = new LinearLayout.LayoutParams(-1, -2);
+        lhCardLp.topMargin = UiTheme.dp(host, 12);
+        mainPage.addView(lastHealthCard, lhCardLp);
 
         // ==================== PAGE 1: PROJECTION MODE SUBPAGE ====================
         modePage = new LinearLayout(host);
@@ -664,6 +722,27 @@ public final class DashboardTabView extends ScrollView {
             ? engine.formatDeviceTitle(sel)
             : (effProfile.brandName + " · 未配对"));
         modeTile.subtitleView.setText(vdEnabled ? "独立车机屏（推荐）" : "直接投屏（免配对）");
+
+        String healthRaw = AppPreferences.loadLastSessionHealthSummary(host);
+        dev.carbridge.probe.domain.SessionHealthSummary.CardDisplay healthCard =
+            dev.carbridge.probe.domain.SessionHealthSummary.parseForHomeCard(healthRaw);
+        if (healthCard == null) {
+            lastHealthCard.setVisibility(View.GONE);
+        } else {
+            lastHealthCard.setVisibility(View.VISIBLE);
+            lastHealthDot.setBackground(theme.roundedBg(
+                host, healthCard.healthy ? theme.success : theme.warn, Color.TRANSPARENT, 0, 99));
+            lastHealthHeadline.setText(healthCard.headline);
+            long healthTs = AppPreferences.loadLastSessionHealthTimeMs(host);
+            String timeSuffix = "";
+            if (healthTs > 0L) {
+                java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault());
+                timeSuffix = "\n记录时间：" + sdf.format(new java.util.Date(healthTs));
+            }
+            lastHealthDetail.setText(healthCard.detailLine + timeSuffix);
+            lastHealthBody.setVisibility(lastHealthExpanded ? View.VISIBLE : View.GONE);
+            lastHealthChevron.setText(lastHealthExpanded ? "收起 ▴" : "详情 ▾");
+        }
 
         // Render active 2nd-level subpages on demand
         if (currentPage == PAGE_MODE) {

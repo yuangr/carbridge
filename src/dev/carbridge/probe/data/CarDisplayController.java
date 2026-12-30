@@ -36,6 +36,8 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+
+import dev.carbridge.probe.domain.AppCatalog;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -52,12 +54,14 @@ import dev.carbridge.probe.domain.CarDisplayLayout;
 import dev.carbridge.probe.domain.CarPlayHidDecoder;
 import dev.carbridge.probe.domain.CarPlayTouchMapper;
 import dev.carbridge.probe.domain.ClusterMapLayout;
+import dev.carbridge.probe.domain.Iap2RouteGuidanceHelper;
 import dev.carbridge.probe.domain.Iap2MediaHidHelper;
 import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.IpcSecurityPolicy;
 import dev.carbridge.probe.domain.KnobFocusNavigator;
 import dev.carbridge.probe.domain.MapLockRecoveryPolicy;
 import dev.carbridge.probe.domain.ProbeSession;
+import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.StreamSetupProbe;
 
 /**
@@ -104,13 +108,19 @@ public final class CarDisplayController {
     private static final CarPlayTouchMapper.TouchStrokeTracker HARDKEY_TRACKER =
         new CarPlayTouchMapper.TouchStrokeTracker();
     private static final AtomicInteger HID_LOG_COUNT = new AtomicInteger(0);
+    private static final AtomicInteger KEY_LOG_COUNT = new AtomicInteger();
+    private static final AtomicInteger POWER_LOG_COUNT = new AtomicInteger();
     private static final Object SPLIT_LOCK = new Object();
     private static final Object DOCK_CACHE_LOCK = new Object();
     private static final Object APPS_CACHE_LOCK = new Object();
     private static final Object AUDIO_VOL_LOCK = new Object();
     private static final Object DAEMON_STATE_LOCK = new Object();
     private static IBinder.DeathRecipient activeDaemonDeathRecipient;
-    private static boolean audioVolumeLocked = false;
+    private static volatile boolean audioVolumeLocked = false;
+    private static boolean disconnectVolumeMuted;
+    private static boolean disconnectAudioPending;
+    private static boolean savedMusicMuted;
+    private static long volumeEpoch;
     private static int savedMusicVolume = -1;
     private static final long IPC_CACHE_TTL_MS = 30_000L;
     private static final long APPS_CACHE_TTL_MS = 300_000L;
@@ -136,13 +146,19 @@ public final class CarDisplayController {
     private static volatile Context appContext;
     private static volatile IBinder daemonBinder;
     private static volatile int daemonUid = -1;
+    private static volatile int daemonPid = -1;
+    private static volatile int daemonGeneration;
     private static volatile int daemonProtocolVersion = 0;
     private static volatile int daemonBuildRevision = 0;
     private static volatile int activeDisplayId = Display.INVALID_DISPLAY;
     private static volatile int secondaryDisplayId = Display.INVALID_DISPLAY;
+    private static volatile int appDisplayId = Display.INVALID_DISPLAY;
+    private static volatile boolean showingAppDisplay = false;
+    private static volatile String lastAppDisplayPackage;
     private static volatile CarDisplayLayout.Geometry activeGeometry;
     private static volatile CarDisplayLayout.SplitGeometry activeSplitGeometry;
     private static volatile DaemonRecoveryPolicy.VirtualSurfaceSpec activePrimarySurfaceSpec;
+    private static volatile DaemonRecoveryPolicy.VirtualSurfaceSpec activeAppSurfaceSpec;
     private static volatile CarDisplayGlCompositor activeCompositor;
     private static volatile int lastFocusedSlot = CarDisplayLayout.SLOT_PRIMARY;
     private static volatile boolean secondaryHasAppLaunched = false;
@@ -159,6 +175,7 @@ public final class CarDisplayController {
     private static final AtomicInteger SESSION_GENERATION = new AtomicInteger(0);
     private static volatile Surface mountedPrimarySurface;
     private static volatile Surface mountedSecondarySurface;
+    private static volatile Surface mountedAppSurface;
     private static volatile CarDisplayLayout.SplitGeometry mountedSplitGeometry;
     private static volatile CarDisplayGlCompositor mountedCompositor;
     private static volatile ProbeSession.Log mountedLog;
@@ -168,19 +185,39 @@ public final class CarDisplayController {
     private static volatile int pendingClusterSafeH = 0;
     private static volatile boolean pendingClusterShowEta = true;
     private static volatile String lastPrimaryPackage;
+    private static volatile String lastMapDisplayPackage;
     private static volatile String lastSecondaryPackage;
     private static volatile boolean primaryShowingHome = false;
-    private static volatile boolean clusterCardOnlyMode = true;
+    private static volatile boolean clusterCardOnlyMode = false;
+    private static volatile int clusterCropOffsetSteps = 0;
     private static volatile boolean activeDisplayCarModeStarted = false;
     private static volatile String activeDisplayCarModePkg = null;
     private static volatile int displayScaleMode = CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE;
     private static volatile boolean preserveHostDensity = true;
+    private static volatile int mapDisplayScaleTier = DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_BALANCED;
+    private static volatile long lastBackReturnedToMapMs = 0L;
     private static volatile boolean amapUcarModeEnabled = false;
+    private static volatile int landscapeMode;
     private static volatile int[] mainSafeArea = new int[] { 0, 0, 0, 0 };
     private static volatile Runnable videoSyncFrameRequester;
     private static final MapLockRecoveryPolicy MAP_LOCK_RECOVERY = new MapLockRecoveryPolicy();
     private static final AtomicBoolean SELF_UPGRADE_IN_FLIGHT = new AtomicBoolean(false);
     private static volatile long lastSelfUpgradeAttemptMs = 0L;
+
+    static {
+        StreamSetupProbe.setMainScreenBorrowListener(CarDisplayController::onMainScreenBorrowChanged);
+    }
+
+    /** Syncs head-unit main-screen borrow state to compositor output gating and lock recovery. */
+    public static void onMainScreenBorrowChanged(boolean borrowed) {
+        if (borrowed) {
+            MAP_LOCK_RECOVERY.cancelPendingRecovery();
+        }
+        CarDisplayGlCompositor comp = activeCompositor;
+        if (comp != null) {
+            comp.setMainOutputPaused(borrowed);
+        }
+    }
 
     public static void setPreserveHostDensity(boolean preserve) {
         preserveHostDensity = preserve;
@@ -190,12 +227,29 @@ public final class CarDisplayController {
         return preserveHostDensity;
     }
 
+    public static void setMapDisplayScaleTier(int tier) {
+        mapDisplayScaleTier = Math.max(DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_LARGE,
+            Math.min(DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_COMPACT, tier));
+    }
+
+    public static int getMapDisplayScaleTier() {
+        return mapDisplayScaleTier;
+    }
+
     public static void setAmapUcarModeEnabled(boolean enabled) {
         amapUcarModeEnabled = enabled;
     }
 
     public static boolean isAmapUcarModeEnabled() {
         return amapUcarModeEnabled;
+    }
+
+    public static void setLandscapeMode(int mode) {
+        landscapeMode = mode;
+    }
+
+    public static boolean isBilibiliForceStopLandscape() {
+        return landscapeMode == 2;
     }
 
     public static void setDisplayScaleMode(int mode) {
@@ -254,6 +308,14 @@ public final class CarDisplayController {
         if (!sessionMounted || !isVirtualDisplayActive()) {
             return;
         }
+        if (DaemonRecoveryPolicy.shouldSuppressMapLockRecovery(StreamSetupProbe.isMainScreenBorrowed())) {
+            MAP_LOCK_RECOVERY.cancelPendingRecovery();
+            ProbeSession.Log log = mountedLog;
+            if (log != null) {
+                log.event("MAP_LOCK_RECOVERY_SKIPPED", "reason=screen_borrowed");
+            }
+            return;
+        }
         long nowMs = SystemClock.elapsedRealtime();
         final int gen = MAP_LOCK_RECOVERY.onUserUnlocked(nowMs, isVirtualDisplayActive());
         if (gen <= 0) {
@@ -267,7 +329,11 @@ public final class CarDisplayController {
     }
 
     private static void executeLockRecoveryStep(int gen, int stepIdx) {
-        if (!sessionMounted || !isVirtualDisplayActive()) {
+        if (!sessionMounted || !isVirtualDisplayActive() || !StreamSetupProbe.isMainStreamSetupComplete()) {
+            return;
+        }
+        if (DaemonRecoveryPolicy.shouldSuppressMapLockRecovery(StreamSetupProbe.isMainScreenBorrowed())) {
+            MAP_LOCK_RECOVERY.cancelPendingRecovery();
             return;
         }
         MapLockRecoveryPolicy.RecoveryAction act =
@@ -325,6 +391,20 @@ public final class CarDisplayController {
         }
     }
 
+    /** Adjusts horizontal live cluster map car-marker offset in {@code 0.5%} increments ({@code ±25} steps). */
+    public static void setClusterCropOffsetSteps(int steps) {
+        int clamped = dev.carbridge.probe.domain.ClusterMapLayout.clampClusterCropOffsetSteps(steps);
+        clusterCropOffsetSteps = clamped;
+        CarDisplayGlCompositor comp = activeCompositor;
+        if (comp != null) {
+            comp.setClusterCropOffsetSteps(clamped);
+        }
+    }
+
+    public static int getClusterCropOffsetSteps() {
+        return clusterCropOffsetSteps;
+    }
+
     /** Updates secondary {@code type=111} cluster safeArea and {@code showETA} flags. */
     public static void setClusterConfig(int safeX, int safeY, int safeW, int safeH, boolean showEta) {
         pendingClusterSafeX = safeX;
@@ -345,6 +425,44 @@ public final class CarDisplayController {
         };
     }
 
+    /** Returns the effective map package backing the instrument cluster across dual virtual displays. */
+    private static String resolveEffectiveClusterMapPackage() {
+        if (showingAppDisplay && appDisplayId > 0 && ClusterMapLayout.isNavigationMapPackage(lastMapDisplayPackage)) {
+            return lastMapDisplayPackage;
+        }
+        if (!primaryShowingHome && ClusterMapLayout.isNavigationMapPackage(lastPrimaryPackage)) {
+            return lastPrimaryPackage;
+        }
+        return "";
+    }
+
+    private static float resolveActiveAmapFocalAnchorU(CarDisplayLayout.SplitGeometry geometry,
+            DaemonRecoveryPolicy.VirtualSurfaceSpec mapSurface) {
+        String mapPackage = resolveEffectiveClusterMapPackage();
+        if (geometry == null || mapSurface == null || !AppCatalog.isAmapPackage(mapPackage)) return 0.5f;
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snapshot = Iap2RouteGuidanceHelper.selectFresherSnapshot(
+            AmapAutoNavTracker.queryCurrentSnapshot(),
+            AmapLinkNavTracker.queryCurrentSnapshot(),
+            CarMediaNotificationListener.queryNavNotificationSnapshot(),
+            SystemClock.elapsedRealtime());
+        if (snapshot == null || !snapshot.isActiveRoute()) return 0.5f;
+        CarDisplayLayout.CardRect mapCard = geometry.activePrimaryCard();
+        if (mapCard == null) return 0.5f;
+        if (geometry.appDisplaySplit) {
+            mapCard = CarDisplayLayout.computeAppViewportInCard(mapCard, mapSurface.width, mapSurface.height);
+        }
+        return ClusterMapLayout.resolveMapFocalAnchorU(mapPackage, true, geometry.splitMode,
+            mapSurface.width, mapSurface.height, mapCard.width, mapCard.height);
+    }
+
+    /** Requests an immediate repaint of the GL-rendered Right Media Card (e.g. traffic light update). */
+    public static void invalidateMediaCard() {
+        CarDisplayGlCompositor comp = activeCompositor;
+        if (comp != null) {
+            comp.invalidateMediaCard();
+        }
+    }
+
     /** Attaches the secondary {@code type=111} cluster encoder input Surface to the live GL compositor. */
     public static boolean attachClusterOutputSurface(
             Surface surface,
@@ -355,17 +473,18 @@ public final class CarDisplayController {
         if (comp == null || surface == null || !surface.isValid()) {
             return false;
         }
+        String clusterMapPkg = resolveEffectiveClusterMapPackage();
+        boolean isMap = !clusterMapPkg.isEmpty();
         comp.syncClusterStateImmediate(
             clusterCardOnlyMode,
-            !primaryShowingHome && ClusterMapLayout.isNavigationMapPackage(lastPrimaryPackage),
-            primaryShowingHome ? "" : (lastPrimaryPackage != null ? lastPrimaryPackage : ""));
+            isMap,
+            clusterMapPkg);
         boolean ok = comp.attachClusterOutputSurface(
             surface, width, height,
             pendingClusterSafeX, pendingClusterSafeY,
             pendingClusterSafeW, pendingClusterSafeH,
             pendingClusterShowEta);
         if (log != null) {
-            boolean isMap = !primaryShowingHome && ClusterMapLayout.isNavigationMapPackage(lastPrimaryPackage);
             log.event("VDISPLAY_CLUSTER_OUTPUT_ATTACH",
                 "ok=" + ok + " size=" + width + "x" + height
                     + " safe=" + pendingClusterSafeW + "x" + pendingClusterSafeH
@@ -373,7 +492,8 @@ public final class CarDisplayController {
                     + " cardOnly=" + clusterCardOnlyMode
                     + " isMap=" + isMap
                     + " home=" + primaryShowingHome
-                    + " pkg=" + (lastPrimaryPackage != null ? lastPrimaryPackage : "none"));
+                    + " pkg=" + (lastPrimaryPackage != null ? lastPrimaryPackage : "none")
+                    + (isMap ? (" mapPkg=" + clusterMapPkg) : ""));
         }
         return ok;
     }
@@ -391,6 +511,14 @@ public final class CarDisplayController {
         CarDisplayGlCompositor comp = activeCompositor;
         if (comp != null) {
             comp.requestClusterRedraw();
+        }
+    }
+
+    /** Triggers a single cluster GL redraw without extending high-FPS boost or running GPU readback. */
+    public static void requestClusterKeyFrameRedraw() {
+        CarDisplayGlCompositor comp = activeCompositor;
+        if (comp != null) {
+            comp.requestClusterKeyFrameRedraw();
         }
     }
 
@@ -473,6 +601,11 @@ public final class CarDisplayController {
             wasMounted = sessionMounted;
             log = mountedLog;
             lastPkg = lastPrimaryPackage;
+            if (wasMounted && log != null) {
+                log.event("VDISPLAY_DAEMON_EXIT", "gen=" + daemonGeneration + " pid=" + daemonPid
+                    + " revision=" + daemonBuildRevision + " displayId=" + activeDisplayId
+                    + " appId=" + appDisplayId + " focusedSlot=" + lastFocusedSlot);
+            }
             daemonBinder = null;
             activeDaemonDeathRecipient = null;
             daemonUid = -1;
@@ -480,9 +613,13 @@ public final class CarDisplayController {
             daemonBuildRevision = 0;
             activeDisplayId = Display.INVALID_DISPLAY;
             secondaryDisplayId = Display.INVALID_DISPLAY;
+            appDisplayId = Display.INVALID_DISPLAY;
+            showingAppDisplay = false;
+            lastAppDisplayPackage = null;
             if (!wasMounted) {
                 activeSplitGeometry = null;
                 activePrimarySurfaceSpec = null;
+                activeAppSurfaceSpec = null;
                 activeCompositor = null;
             }
             physicalScreenOffCached = false;
@@ -551,20 +688,26 @@ public final class CarDisplayController {
      */
     public static boolean validateDaemonRegistrationToken(String providedToken) {
         synchronized (REG_TOKEN_LOCK) {
-            if (pendingDaemonRegToken == null) {
+            IpcSecurityPolicy.TokenValidationOutcome outcome =
+                IpcSecurityPolicy.evaluateRegistrationTokenWithTtl(
+                    pendingDaemonRegToken,
+                    providedToken,
+                    SystemClock.elapsedRealtime(),
+                    pendingDaemonRegTokenExpiryMs);
+            if (outcome == IpcSecurityPolicy.TokenValidationOutcome.ALLOW_MANUAL_NO_TOKEN) {
                 return true;
             }
-            if (SystemClock.elapsedRealtime() > pendingDaemonRegTokenExpiryMs) {
+            if (outcome == IpcSecurityPolicy.TokenValidationOutcome.VALID_MATCH) {
                 pendingDaemonRegToken = null;
                 pendingDaemonRegTokenExpiryMs = 0L;
                 return true;
             }
-            boolean ok = IpcSecurityPolicy.isValidRegistrationToken(pendingDaemonRegToken, providedToken, true);
-            if (ok) {
+            if (outcome == IpcSecurityPolicy.TokenValidationOutcome.REJECT_EXPIRED) {
                 pendingDaemonRegToken = null;
                 pendingDaemonRegTokenExpiryMs = 0L;
+                return false;
             }
-            return ok;
+            return false;
         }
     }
 
@@ -597,6 +740,8 @@ public final class CarDisplayController {
             }
             prevBinder = daemonBinder;
             prevRecipient = activeDaemonDeathRecipient;
+            if (prevBinder != binder) daemonGeneration++;
+            daemonPid = android.os.Binder.getCallingPid();
             daemonBinder = binder;
             activeDaemonDeathRecipient = newRecipient;
             daemonUid = hs[0];
@@ -797,6 +942,9 @@ public final class CarDisplayController {
                     daemonBuildRevision = 0;
                     activeDisplayId = Display.INVALID_DISPLAY;
                     secondaryDisplayId = Display.INVALID_DISPLAY;
+                    appDisplayId = Display.INVALID_DISPLAY;
+                    showingAppDisplay = false;
+                    lastAppDisplayPackage = null;
                 }
             }
             if (prevRecipient != null) {
@@ -1012,7 +1160,7 @@ public final class CarDisplayController {
                     if (log != null && (res == null || !res.daemonConnected)) {
                         log.event("VDISPLAY_RECOVERY_STEP_INFO",
                             "attempt=" + (attempt + 1)
-                                + " msg=" + (res != null ? res.message : "null"));
+                                + " result=" + (res != null ? "not_connected" : "no_result"));
                     }
                 }
                 if (isDaemonConnected()) {
@@ -1045,9 +1193,14 @@ public final class CarDisplayController {
             Surface secSurf = mountedSecondarySurface;
             CarDisplayGlCompositor compositor = mountedCompositor;
             ProbeSession.Log log = mountedLog;
-            CarDisplayLayout.CardRect primaryCard = splitGeo.activePrimaryCard();
-            String reattachTargetPkg = DaemonRecoveryPolicy.shouldPreserveExistingTask(lastPrimaryPackage)
-                ? lastPrimaryPackage
+            String pendingApp = lastPrimaryPackage;
+            boolean restoreApp = activeAppSurfaceSpec != null
+                && DaemonRecoveryPolicy.shouldPreserveExistingTask(pendingApp)
+                && !ClusterMapLayout.isNavigationMapPackage(pendingApp);
+            String mapPackage = restoreApp ? lastMapDisplayPackage : lastPrimaryPackage;
+            CarDisplayLayout.CardRect primaryCard = splitGeo.withAppDisplaySplit(false).activePrimaryCard();
+            String reattachTargetPkg = DaemonRecoveryPolicy.shouldPreserveExistingTask(mapPackage)
+                ? mapPackage
                 : resolveAutoSplitPrimaryPackage(splitGeo);
             boolean reattachNativeCar = CarDisplayLayout.shouldUseNativeCarMode(reattachTargetPkg, amapUcarModeEnabled);
             int reattachDpi = CarDisplayLayout.computeOptimalDpiForPackage(
@@ -1056,7 +1209,7 @@ public final class CarDisplayController {
             DaemonRecoveryPolicy.VirtualSurfaceSpec surfaceSpec = DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
                 reattachTargetPkg, primaryCard.width, primaryCard.height, reattachDpi, getHostDisplayDensityDpi(),
                 displayScaleMode == CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, lockedDpi,
-                preserveHostDensity, reattachNativeCar);
+                preserveHostDensity, reattachNativeCar, mapDisplayScaleTier);
             if (compositor != null) {
                 compositor.setPrimarySurfaceBufferSize(surfaceSpec.width, surfaceSpec.height);
             }
@@ -1091,16 +1244,37 @@ public final class CarDisplayController {
                 return;
             }
 
-            activeDisplayId = displayId;
-            secondaryDisplayId = Display.INVALID_DISPLAY;
+            synchronized (DAEMON_STATE_LOCK) {
+                if (!sessionMounted || SESSION_GENERATION.get() != gen || daemonBinder != b || !b.isBinderAlive()) return;
+                activeDisplayId = displayId;
+                secondaryDisplayId = Display.INVALID_DISPLAY;
+                appDisplayId = Display.INVALID_DISPLAY;
+            }
             activeDisplayCarModeStarted = false;
             activeDisplayCarModePkg = null;
             activeCompositor = compositor;
             activePrimarySurfaceSpec = surfaceSpec;
-            CarDisplayLayout.SplitGeometry effectiveGeo = splitGeo;
+            CarDisplayLayout.SplitGeometry effectiveGeo = splitGeo.withAppDisplaySplit(false);
             activeGeometry = new CarDisplayLayout.Geometry(
                 splitGeo.outW, splitGeo.outH, splitGeo.dockWidth,
                 primaryCard.width, primaryCard.height, splitGeo.dpi, splitGeo.dockRightNdc());
+
+            Surface appSurf = mountedAppSurface;
+            if (daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_DUAL_APP_DISPLAY
+                    && appSurf != null && appSurf.isValid()) {
+                DaemonRecoveryPolicy.VirtualSurfaceSpec appSpec = activeAppSurfaceSpec != null
+                    ? activeAppSurfaceSpec : DaemonRecoveryPolicy.sessionAppSpec(splitGeo,
+                        getHostDisplayDensityDpi(), AppPreferences.compactAppDisplay(appContext));
+                if (compositor != null) {
+                    compositor.setAppSurfaceBufferSize(appSpec.width, appSpec.height);
+                }
+                String[] appTier = new String[1];
+                int appDid = createAppDisplayOnDaemon(b, appSpec.width, appSpec.height, appSpec.dpi, appSurf, appTier);
+                if (appDid > 0) {
+                    appDisplayId = appDid;
+                    activeAppSurfaceSpec = appSpec;
+                }
+            }
 
             if (secSurf != null && secSurf.isValid() && splitGeo.supportsSplit() && splitGeo.splitSecondaryCard != null) {
                 CarDisplayLayout.CardRect secCard = splitGeo.splitSecondaryCard;
@@ -1118,13 +1292,14 @@ public final class CarDisplayController {
             mountedSplitGeometry = effectiveGeo;
             setDaemonFontScale(b, 0f);
             if (compositor != null) {
+                compositor.setMainOutputPaused(StreamSetupProbe.isMainScreenBorrowed());
                 compositor.setPrimaryZoom(getPrimaryCardZoom());
                 compositor.setNightMode(carNightMode);
                 compositor.invalidateDock();
                 compositor.invalidateMediaCard();
             }
 
-            String restoredPkg = lastPrimaryPackage;
+            String restoredPkg = mapPackage;
             boolean primaryRestored = false;
             if (DaemonRecoveryPolicy.shouldPreserveExistingTask(restoredPkg)) {
                 primaryRestored = launchPackageOnDisplayId(activeDisplayId, restoredPkg, log);
@@ -1138,10 +1313,16 @@ public final class CarDisplayController {
                     }
                 }
                 if (!primaryRestored) {
-                    launchCarHomeOnDisplay(log);
+                    primaryRestored = launchCarHomeOnDisplay(log);
                     restoredPkg = "home";
                 }
             }
+            boolean appRestored = restoreApp && appDisplayId > 0 && primaryRestored
+                && launchPackageOnDisplayId(appDisplayId, pendingApp, log);
+            if (appRestored && splitGeo.appDisplaySplit && canSplitApp(activeSplitGeometry, pendingApp)) {
+                applyDisplayMode(true, activeSplitGeometry.withSplitMode(true).withAppDisplaySplit(true));
+            }
+            if (!appRestored && primaryRestored) setShowingAppDisplay(false);
             if (secondaryDisplayId > 0) {
                 String secPkg = lastSecondaryPackage;
                 if (DaemonRecoveryPolicy.shouldPreserveExistingTask(secPkg)) {
@@ -1156,7 +1337,9 @@ public final class CarDisplayController {
                 Context ctx = appContext;
                 PowerManager pm = ctx != null ? (PowerManager) ctx.getSystemService(Context.POWER_SERVICE) : null;
                 boolean nonInteractive = pm != null && !pm.isInteractive();
-                if (nonInteractive || CarPlaySessionService.isPhysicalScreenOff()) {
+                if (CarPlaySessionService.usesTouchBlanking()) {
+                    if (nonInteractive) CarPlaySessionService.recoverTouchBlanking();
+                } else if (nonInteractive || CarPlaySessionService.isPhysicalScreenOff()) {
                     asleepWake = nonInteractive;
                     setHeadlessWakeLock(true);
                     setPhysicalScreenOff(true);
@@ -1190,14 +1373,24 @@ public final class CarDisplayController {
                 }
             } catch (Throwable ignored) {}
 
-            if (log != null) {
-                log.event("VDISPLAY_HOT_RECOVERED", String.format(Locale.ROOT,
-                    "displayId=%d secId=%d tier=%s surface=%dx%d@%ddpi restoredPkg=%s asleepWake=%s uid=%d",
-                    activeDisplayId, secondaryDisplayId, tier,
-                    surfaceSpec.width, surfaceSpec.height, surfaceSpec.dpi,
-                    restoredPkg != null ? restoredPkg : "home", asleepWake, daemonUid));
+            synchronized (DAEMON_STATE_LOCK) {
+                boolean valid = DaemonRecoveryPolicy.validReattach(
+                    sessionMounted && SESSION_GENERATION.get() == gen && daemonBinder == b,
+                    b.isBinderAlive(), daemonUid, daemonProtocolVersion, displayId, activeDisplayId,
+                    restoreApp, appDisplayId);
+                boolean targetRestored = !DaemonRecoveryPolicy.shouldPreserveExistingTask(mapPackage)
+                    || mapPackage.equals(restoredPkg);
+                recovered = valid && primaryRestored && targetRestored && (!restoreApp || appRestored)
+                    && (!splitGeo.appDisplaySplit || (showingAppDisplay && activeSplitGeometry != null
+                        && activeSplitGeometry.appDisplaySplit));
+                if (log != null) {
+                    log.event(recovered ? "VDISPLAY_HOT_RECOVERED" : "VDISPLAY_HOT_RECOVERY_FAILED",
+                        "gen=" + daemonGeneration + " pid=" + daemonPid + " displayId=" + activeDisplayId
+                        + " appId=" + appDisplayId + " restoredPkg=" + (appRestored ? pendingApp : restoredPkg)
+                        + " primaryRestored=" + primaryRestored + " appRestored=" + appRestored
+                        + " valid=" + valid + " asleepWake=" + asleepWake + " uid=" + daemonUid);
+                }
             }
-            recovered = true;
         }
         if (recovered) {
             notifyListeners();
@@ -1209,6 +1402,7 @@ public final class CarDisplayController {
     }
 
     public static void requestStopSession() {
+        muteMediaForDisconnect(mountedLog);
         Runnable cb = stopSessionCallback;
         if (cb != null) {
             MAIN.post(cb);
@@ -1280,6 +1474,9 @@ public final class CarDisplayController {
                     daemonBuildRevision = 0;
                     activeDisplayId = Display.INVALID_DISPLAY;
                     secondaryDisplayId = Display.INVALID_DISPLAY;
+                    appDisplayId = Display.INVALID_DISPLAY;
+                    showingAppDisplay = false;
+                    lastAppDisplayPackage = null;
                 }
             }
             if (prevRecipient != null) {
@@ -1326,6 +1523,12 @@ public final class CarDisplayController {
             CarDisplayLayout.CardRect primaryCard = splitGeo.activePrimaryCard();
             boolean rebindInPlace = sessionMounted && activeDisplayId > 0
                 && secondarySurface == null && secondaryDisplayId <= 0;
+            if (rebindInPlace && showingAppDisplay && activeSplitGeometry != null
+                    && canSplitApp(splitGeo, lastAppDisplayPackage)) {
+                boolean dual = activeSplitGeometry.appDisplaySplit;
+                splitGeo = splitGeo.withSplitMode(dual).withAppDisplaySplit(dual);
+                primaryCard = splitGeo.activePrimaryCard();
+            }
             String initialPkg = (rebindInPlace && DaemonRecoveryPolicy.shouldPreserveExistingTask(lastPrimaryPackage))
                 ? lastPrimaryPackage
                 : resolveAutoSplitPrimaryPackage(splitGeo);
@@ -1336,7 +1539,10 @@ public final class CarDisplayController {
             DaemonRecoveryPolicy.VirtualSurfaceSpec surfaceSpec = DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
                 initialPkg, primaryCard.width, primaryCard.height, initialDpi, getHostDisplayDensityDpi(),
                 displayScaleMode == CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, lockedDpi,
-                preserveHostDensity, initialNativeCar);
+                preserveHostDensity, initialNativeCar, mapDisplayScaleTier);
+            if (rebindInPlace && showingAppDisplay && activePrimarySurfaceSpec != null) {
+                surfaceSpec = activePrimarySurfaceSpec;
+            }
             if (compositor != null) {
                 compositor.setPrimarySurfaceBufferSize(surfaceSpec.width, surfaceSpec.height);
             }
@@ -1344,9 +1550,33 @@ public final class CarDisplayController {
                 DaemonRecoveryPolicy.VirtualSurfaceSpec curSpec = activePrimarySurfaceSpec;
                 if (curSpec == null || curSpec.width != surfaceSpec.width
                         || curSpec.height != surfaceSpec.height || curSpec.dpi != surfaceSpec.dpi) {
-                    resizePrimaryDisplayOnDaemon(b, surfaceSpec.width, surfaceSpec.height, surfaceSpec.dpi);
+                    if (!resizePrimaryDisplayOnDaemon(b, surfaceSpec.width, surfaceSpec.height, surfaceSpec.dpi)) {
+                        if (curSpec == null) return false;
+                        surfaceSpec = curSpec;
+                        if (compositor != null) compositor.setPrimarySurfaceBufferSize(curSpec.width, curSpec.height);
+                    }
                 }
                 if (setPrimaryDisplaySurfaceOnDaemon(b, primarySurface)) {
+                    Surface appSurface = compositor != null ? compositor.getAppDisplaySurface() : null;
+                    if (appDisplayId > 0) {
+                        boolean validAppSurface = appSurface != null && appSurface.isValid();
+                        if (validAppSurface && activeAppSurfaceSpec != null) {
+                            compositor.setAppSurfaceBufferSize(activeAppSurfaceSpec.width, activeAppSurfaceSpec.height);
+                        }
+                        if (validAppSurface && setAppDisplaySurfaceOnDaemon(b, appSurface)) {
+                            mountedAppSurface = appSurface;
+                        } else {
+                            if (log != null) log.event("VDISPLAY_APP_REBIND_FAILED", "appId=" + appDisplayId);
+                            showingAppDisplay = false;
+                            splitGeo = splitGeo.withAppDisplaySplit(false);
+                            primaryCard = splitGeo.activePrimaryCard();
+                            lastPrimaryPackage = lastMapDisplayPackage;
+                            mountedAppSurface = null;
+                            appDisplayId = Display.INVALID_DISPLAY;
+                            activeAppSurfaceSpec = null;
+                            lastAppDisplayPackage = null;
+                        }
+                    }
                     activeCompositor = compositor;
                     activePrimarySurfaceSpec = surfaceSpec;
                     activeSplitGeometry = splitGeo;
@@ -1354,6 +1584,7 @@ public final class CarDisplayController {
                         splitGeo.outW, splitGeo.outH, splitGeo.dockWidth,
                         primaryCard.width, primaryCard.height, surfaceSpec.dpi, splitGeo.dockRightNdc());
                     SESSION_GENERATION.incrementAndGet();
+                    CarMediaSessionTracker.startHandoff(appContext);
                     mountedPrimarySurface = primarySurface;
                     mountedSecondarySurface = null;
                     mountedSplitGeometry = splitGeo;
@@ -1361,14 +1592,24 @@ public final class CarDisplayController {
                     mountedLog = log;
                     setDaemonFontScale(b, 0f);
                     if (compositor != null) {
-                        compositor.setSplitMode(splitGeo.splitMode);
+                        compositor.setMainOutputPaused(StreamSetupProbe.isMainScreenBorrowed());
+                        applyDisplayMode(showingAppDisplay, splitGeo);
+                        if (!showingAppDisplay && ClusterMapLayout.isNavigationMapPackage(lastMapDisplayPackage)) {
+                            adaptPrimaryDisplaySurfaceForPackage(lastMapDisplayPackage,
+                                activeDisplayCarModeStarted, log);
+                        }
+                        if (primaryShowingHome && !showingAppDisplay) compositor.setHomeOverlayVisible(true);
                         compositor.setPrimaryZoom(getPrimaryCardZoom());
                         compositor.setNightMode(carNightMode);
                         compositor.setClusterCardOnlyMode(clusterCardOnlyMode);
-                        boolean rebindIsMap = !primaryShowingHome && ClusterMapLayout.isNavigationMapPackage(lastPrimaryPackage);
+                        compositor.setClusterCropOffsetSteps(clusterCropOffsetSteps);
+                        String rebindPkg = resolveEffectiveClusterMapPackage();
+                        boolean rebindIsMap = !rebindPkg.isEmpty();
                         compositor.setClusterPrimaryMapState(
-                            rebindIsMap, primaryShowingHome ? "" : (lastPrimaryPackage != null ? lastPrimaryPackage : ""));
-                        StreamSetupProbe.notifyPrimaryMapForeground(rebindIsMap);
+                            rebindIsMap, rebindPkg);
+                        StreamSetupProbe.notifyPrimaryPackageForeground(
+                            showingAppDisplay ? lastAppDisplayPackage : (rebindIsMap ? rebindPkg : ""),
+                            rebindIsMap);
                         compositor.invalidateDock();
                         compositor.invalidateMediaCard();
                     }
@@ -1416,6 +1657,34 @@ public final class CarDisplayController {
 
             activeDisplayId = displayId;
             activePrimarySurfaceSpec = surfaceSpec;
+            appDisplayId = Display.INVALID_DISPLAY;
+            activeAppSurfaceSpec = null;
+            showingAppDisplay = false;
+            lastAppDisplayPackage = null;
+            Surface appSurface = compositor != null ? compositor.getAppDisplaySurface() : null;
+            mountedAppSurface = appSurface;
+            if (daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_DUAL_APP_DISPLAY
+                    && appSurface != null && appSurface.isValid()) {
+                DaemonRecoveryPolicy.VirtualSurfaceSpec appSpec = DaemonRecoveryPolicy.sessionAppSpec(
+                    splitGeo, getHostDisplayDensityDpi(), AppPreferences.compactAppDisplay(appContext));
+                if (compositor != null) {
+                    compositor.setAppSurfaceBufferSize(appSpec.width, appSpec.height);
+                }
+                String[] appTier = new String[1];
+                int appDid = createAppDisplayOnDaemon(b, appSpec.width, appSpec.height, appSpec.dpi, appSurface, appTier);
+                if (appDid > 0) {
+                    appDisplayId = appDid;
+                    activeAppSurfaceSpec = appSpec;
+                    if (log != null) {
+                        log.event("VDISPLAY_APP_DISPLAY_CREATED", String.format(Locale.ROOT,
+                            "displayId=%d tier=%s virtual=%dx%d surface=%dx%d@%ddpi",
+                            appDisplayId, appTier[0] != null ? appTier[0] : "unknown",
+                            primaryCard.width, primaryCard.height,
+                            appSpec.width, appSpec.height, appSpec.dpi));
+                    }
+                }
+            }
+            scanAndPrewarmInstalledVideoAppsAsync(b, log);
             CarDisplayLayout.SplitGeometry effectiveGeo = splitGeo;
             activeGeometry = new CarDisplayLayout.Geometry(
                 splitGeo.outW, splitGeo.outH, splitGeo.dockWidth,
@@ -1441,12 +1710,20 @@ public final class CarDisplayController {
             activeSplitGeometry = effectiveGeo;
             SESSION_GENERATION.incrementAndGet();
             sessionMounted = true;
+            CarMediaSessionTracker.startHandoff(appContext);
+            mountedLog = log;
+            logSessionEvent("SESSION_CONFIG", "revision=" + daemonBuildRevision
+                + " pid=" + daemonPid + " gen=" + daemonGeneration
+                + " audioMode=" + AppPreferences.playbackMode(appContext)
+                + " avMs=" + AppPreferences.loadAvSyncVideoDelayMs(appContext)
+                + " nav=" + dev.carbridge.probe.domain.RtspRunState.independentNavAudioEnabled + " landscape=" + landscapeMode
+                + " fake=" + AppPreferences.loadFakeScreenOffMode(appContext));
             mountedPrimarySurface = primarySurface;
             mountedSecondarySurface = secondarySurface;
             mountedSplitGeometry = effectiveGeo;
             mountedCompositor = compositor;
-            mountedLog = log;
             lastPrimaryPackage = null;
+            lastMapDisplayPackage = null;
             lastSecondaryPackage = null;
             primaryShowingHome = false;
             activeDisplayCarModeStarted = false;
@@ -1462,8 +1739,8 @@ public final class CarDisplayController {
                     effectiveGeo.splitMode, secondaryDisplayId, displayScaleMode,
                     preserveHostDensity, amapUcarModeEnabled, sa[2], sa[3], sa[0], sa[1]));
                 log.event("DIAG_SESSION_SNAPSHOT", String.format(Locale.ROOT,
-                    "daemonProto=%d notifAccess=%s amapLink=(%s) scaleMode=%d",
-                    daemonProtocolVersion,
+                    "daemonProto=%d daemonBuildRevision=%d notifAccess=%s amapLink=(%s) scaleMode=%d",
+                    daemonProtocolVersion, daemonBuildRevision,
                     CarMediaSessionTracker.isNotificationAccessEnabled(appContext),
                     AmapLinkNavTracker.getDiagnosticSummary(),
                     displayScaleMode));
@@ -1473,6 +1750,7 @@ public final class CarDisplayController {
             // Never modify global system font_scale (restores any prior daemon scale to clean phone default).
             setDaemonFontScale(b, 0f);
             if (compositor != null) {
+                compositor.setMainOutputPaused(StreamSetupProbe.isMainScreenBorrowed());
                 compositor.setPrimaryZoom(getPrimaryCardZoom());
                 compositor.setNightMode(carNightMode);
             }
@@ -1501,6 +1779,19 @@ public final class CarDisplayController {
                 log.event("VDISPLAY_HOME_LAUNCHED",
                     "displayId=" + displayId + " secId=" + secondaryDisplayId + " ok=" + launchedPrimary);
             }
+            try {
+                Context ctx = appContext;
+                PowerManager pm = ctx != null ? (PowerManager) ctx.getSystemService(Context.POWER_SERVICE) : null;
+                android.app.KeyguardManager km = ctx != null
+                    ? (android.app.KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE) : null;
+                if ((pm != null && !pm.isInteractive()) || (km != null && km.isKeyguardLocked())) {
+                    if (CarPlaySessionService.usesTouchBlanking() && pm != null && !pm.isInteractive()) {
+                        CarPlaySessionService.recoverTouchBlanking();
+                    }
+                    MAIN.postDelayed(() -> requestVideoSyncFrame("locked_attach"), 250L);
+                    MAIN.postDelayed(() -> requestVideoSyncFrame("locked_attach_2"), 800L);
+                }
+            } catch (Throwable ignored) {}
         }
         warmWhitelistCacheAsync(appContext);
         notifyListeners();
@@ -1568,6 +1859,152 @@ public final class CarDisplayController {
         }
     }
 
+    private static int activePrimaryDisplayId() {
+        return (showingAppDisplay && appDisplayId > 0) ? appDisplayId : activeDisplayId;
+    }
+
+    private static boolean canSplitApp(CarDisplayLayout.SplitGeometry geometry, String pkg) {
+        return geometry != null && activeDisplayId > 0 && appDisplayId > 0 && secondaryDisplayId <= 0
+            && activeAppSurfaceSpec != null && activePrimarySurfaceSpec != null
+            && geometry.canPair(lastMapDisplayPackage, pkg);
+    }
+
+    private static void setShowingAppDisplay(boolean showApp) {
+        CarDisplayLayout.SplitGeometry geometry = activeSplitGeometry;
+        if (geometry == null) return;
+        if (showApp && geometry.supportsMediaApp(lastAppDisplayPackage)
+                && !(geometry.appDisplaySplit && canSplitApp(geometry, lastAppDisplayPackage))) {
+            geometry = geometry.withSplitMode(false);
+        } else if (!showApp || !canSplitApp(geometry, lastAppDisplayPackage)) {
+            geometry = geometry.withAppDisplaySplit(false);
+        }
+        applyDisplayMode(showApp, geometry);
+    }
+
+    private static void applyDisplayMode(boolean showApp, CarDisplayLayout.SplitGeometry geometry) {
+        ProbeSession.Log log = mountedLog;
+        CarDisplayGlCompositor compositor = activeCompositor;
+        if (geometry.appDisplaySplit && showApp) {
+            DaemonRecoveryPolicy.VirtualSurfaceSpec current = activePrimarySurfaceSpec;
+            DaemonRecoveryPolicy.VirtualSurfaceSpec fitted =
+                DaemonRecoveryPolicy.pairedMapSpec(geometry, current, mapDisplayScaleTier);
+            if (fitted != current) resizeMapSurface(daemonBinder, fitted, log);
+        }
+        showingAppDisplay = showApp && appDisplayId > 0;
+        activeSplitGeometry = geometry;
+        if (sessionMounted) mountedSplitGeometry = geometry;
+        lastFocusedSlot = geometry.appDisplaySplit ? CarDisplayLayout.SLOT_SECONDARY : CarDisplayLayout.SLOT_PRIMARY;
+        clearKnobFocusState();
+        if (compositor != null) compositor.setAppDisplaySplitMode(showingAppDisplay, geometry);
+        if (log != null) {
+            CarDisplayLayout.CardRect mapCard = geometry.activePrimaryCard();
+            CarDisplayLayout.CardRect appCard = geometry.appDisplaySplit
+                ? geometry.splitSecondaryCard : mapCard;
+            log.event("VDISPLAY_APP_SPLIT_MODE", String.format(Locale.ROOT,
+                "visible=%s split=%s appSplit=%s displayId=%d map=%dx%d app=%dx%d",
+                showingAppDisplay, geometry.splitMode, geometry.appDisplaySplit, appDisplayId,
+                mapCard.width, mapCard.height, appCard.width, appCard.height));
+            DaemonRecoveryPolicy.VirtualSurfaceSpec map = activePrimarySurfaceSpec;
+            DaemonRecoveryPolicy.VirtualSurfaceSpec app = activeAppSurfaceSpec;
+            if (geometry.appDisplaySplit && map != null && app != null) {
+                CarDisplayLayout.CardRect left = CarDisplayLayout.computeAppViewportInCard(mapCard, map.width, map.height);
+                CarDisplayLayout.CardRect right = CarDisplayLayout.computeAppViewportInCard(appCard, app.width, app.height);
+                log.event("VDISPLAY_PAIRED_VIEWPORT", "map=" + map.width + "x" + map.height + "@" + map.dpi
+                    + " app=" + app.width + "x" + app.height + "@" + app.dpi
+                    + " left=" + left.width + "x" + left.height + "+" + left.x + "+" + left.y
+                    + " right=" + right.width + "x" + right.height + "+" + right.x + "+" + right.y);
+            }
+        }
+    }
+
+    private static boolean resizeMapSurface(IBinder binder, DaemonRecoveryPolicy.VirtualSurfaceSpec target,
+            ProbeSession.Log log) {
+        int displayId = activeDisplayId;
+        if (displayId <= 0 || !resizePrimaryDisplayOnDaemon(binder, target.width, target.height, target.dpi)
+                || binder != daemonBinder || displayId != activeDisplayId) {
+            if (log != null) log.event("VDISPLAY_MAP_RESIZE_FAILED", "displayId=" + displayId
+                + " target=" + target.width + "x" + target.height + "@" + target.dpi);
+            return false;
+        }
+        CarDisplayGlCompositor compositor = activeCompositor;
+        if (compositor != null) compositor.setPrimarySurfaceBufferSize(target.width, target.height);
+        activePrimarySurfaceSpec = target;
+        return true;
+    }
+
+    private static int displayForSlot(CarDisplayLayout.SplitGeometry geometry, int slot) {
+        return geometry == null ? activePrimaryDisplayId()
+            : geometry.displayForSlot(slot, showingAppDisplay, activeDisplayId, appDisplayId, secondaryDisplayId);
+    }
+
+    private static int createAppDisplayOnDaemon(IBinder b, int w, int h, int dpi, Surface surf, String[] outTier) {
+        if (b == null || !b.pingBinder() || surf == null || !surf.isValid()) {
+            return Display.INVALID_DISPLAY;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            data.writeInt(w);
+            data.writeInt(h);
+            data.writeInt(dpi);
+            data.writeInt(1);
+            surf.writeToParcel(data, 0);
+            b.transact(CarDisplayProtocol.TX_CREATE_APP_DISPLAY, data, reply, 0);
+            reply.readException();
+            int did = reply.readInt();
+            String tier = reply.readString();
+            if (outTier != null && outTier.length > 0) {
+                outTier[0] = tier;
+            }
+            return did;
+        } catch (Throwable t) {
+            return Display.INVALID_DISPLAY;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private static boolean setAppDisplaySurfaceOnDaemon(IBinder b, Surface surf) {
+        if (b == null || !b.pingBinder() || surf == null || !surf.isValid()) return false;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            data.writeInt(1);
+            surf.writeToParcel(data, 0);
+            b.transact(CarDisplayProtocol.TX_SET_APP_DISPLAY_SURFACE, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private static boolean resizeAppDisplayOnDaemon(IBinder b, int width, int height, int dpi) {
+        if (b == null || !b.pingBinder()) return false;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            data.writeInt(width);
+            data.writeInt(height);
+            data.writeInt(dpi);
+            b.transact(CarDisplayProtocol.TX_RESIZE_APP_DISPLAY, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
     private static boolean resizePrimaryDisplayOnDaemon(IBinder b, int width, int height, int dpi) {
         if (b == null || !b.pingBinder()) return false;
         Parcel data = Parcel.obtain();
@@ -1598,33 +2035,58 @@ public final class CarDisplayController {
                 return false;
             }
             boolean nextSplit = !sg.splitMode;
-            CarDisplayLayout.SplitGeometry nextGeo = sg.withSplitMode(nextSplit);
+            if (nextSplit && showingAppDisplay && appDisplayId > 0 && secondaryDisplayId <= 0
+                    && sg.supportsMediaApp(lastAppDisplayPackage)
+                    && !ClusterMapLayout.isNavigationMapPackage(lastMapDisplayPackage)) {
+                String mediaPackage = lastAppDisplayPackage;
+                String mapPackage = sg.firstMapForApp(mediaPackage, loadInstalledWhitelistPackages(appContext));
+                if (mapPackage != null && launchPackageOnDisplayId(activeDisplayId, mapPackage, log)) {
+                    if (b != daemonBinder || !canSplitApp(sg, mediaPackage)) return false;
+                    lastPrimaryPackage = mediaPackage;
+                    showingAppDisplay = true;
+                    StreamSetupProbe.notifyPrimaryPackageForeground(mediaPackage, true);
+                }
+            }
+            boolean pairApp = showingAppDisplay && canSplitApp(sg, lastAppDisplayPackage);
+            CarDisplayLayout.SplitGeometry nextGeo = sg.withSplitMode(nextSplit)
+                .withAppDisplaySplit(pairApp && nextSplit);
             CarDisplayLayout.CardRect primaryCard = nextGeo.activePrimaryCard();
+            boolean shouldResizePrimary = DaemonRecoveryPolicy.shouldResizePrimaryMapOnSplitToggle(showingAppDisplay);
             boolean toggleNativeCar = CarDisplayLayout.shouldUseNativeCarMode(lastPrimaryPackage, amapUcarModeEnabled);
             int targetDpi = CarDisplayLayout.computeOptimalDpiForPackage(
                 lastPrimaryPackage, primaryCard.width, primaryCard.height, displayScaleMode, amapUcarModeEnabled);
-            int lockedDpi = activePrimarySurfaceSpec != null ? activePrimarySurfaceSpec.dpi : 0;
-            DaemonRecoveryPolicy.VirtualSurfaceSpec surfaceSpec = DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
-                lastPrimaryPackage, primaryCard.width, primaryCard.height, targetDpi, getHostDisplayDensityDpi(),
-                displayScaleMode == CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, lockedDpi,
-                preserveHostDensity, toggleNativeCar);
-            if (activeCompositor != null) {
-                activeCompositor.setPrimarySurfaceBufferSize(surfaceSpec.width, surfaceSpec.height);
+            DaemonRecoveryPolicy.VirtualSurfaceSpec previousSpec = activePrimarySurfaceSpec;
+            if (shouldResizePrimary) {
+                int lockedDpi = activePrimarySurfaceSpec != null ? activePrimarySurfaceSpec.dpi : 0;
+                DaemonRecoveryPolicy.VirtualSurfaceSpec target = DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                    lastPrimaryPackage, primaryCard.width, primaryCard.height, targetDpi, getHostDisplayDensityDpi(),
+                    displayScaleMode == CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, lockedDpi,
+                    preserveHostDensity, toggleNativeCar, mapDisplayScaleTier);
+                if (!resizeMapSurface(b, target, log)) return false;
             }
-            resizePrimaryDisplayOnDaemon(b, surfaceSpec.width, surfaceSpec.height, surfaceSpec.dpi);
-            activePrimarySurfaceSpec = surfaceSpec;
-            activeSplitGeometry = nextGeo;
-            mountedSplitGeometry = nextGeo;
+            if (appDisplayId > 0 && !sg.supportsAppSplit()) {
+                DaemonRecoveryPolicy.VirtualSurfaceSpec curApp = activeAppSurfaceSpec;
+                int lockedAppDpi = curApp != null ? curApp.dpi : 0;
+                DaemonRecoveryPolicy.VirtualSurfaceSpec appSpec = DaemonRecoveryPolicy.computeAppDisplaySurfaceSpec(
+                    primaryCard.width, primaryCard.height,
+                    CarDisplayLayout.computeLargeScreenDpi(primaryCard.height, 0),
+                    getHostDisplayDensityDpi(), lockedAppDpi);
+                if (curApp == null || curApp.width != appSpec.width
+                        || curApp.height != appSpec.height || curApp.dpi != appSpec.dpi) {
+                    if (activeCompositor != null) {
+                        activeCompositor.setAppSurfaceBufferSize(appSpec.width, appSpec.height);
+                    }
+                    if (resizeAppDisplayOnDaemon(b, appSpec.width, appSpec.height, appSpec.dpi)) {
+                        activeAppSurfaceSpec = appSpec;
+                    }
+                }
+            }
             activeGeometry = new CarDisplayLayout.Geometry(
                 nextGeo.outW, nextGeo.outH, nextGeo.dockWidth,
                 primaryCard.width, primaryCard.height, targetDpi, nextGeo.dockRightNdc());
-            if (!nextSplit) {
-                lastFocusedSlot = CarDisplayLayout.SLOT_PRIMARY;
-            }
-            if (activeCompositor != null) {
-                activeCompositor.setSplitMode(nextSplit);
-            }
-            if (activeDisplayCarModeStarted
+            applyDisplayMode(showingAppDisplay, nextGeo);
+            if (shouldResizePrimary
+                    && activeDisplayCarModeStarted
                     && CarDisplayLayout.shouldUseNativeCarMode(lastPrimaryPackage, amapUcarModeEnabled)
                     && daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_V5) {
                 launchCarModeAppOnDaemon(b, activeDisplayId, lastPrimaryPackage, nextSplit, false);
@@ -1633,14 +2095,67 @@ public final class CarDisplayController {
                 secondaryHasAppLaunched = launchCarMediaCardOnSecondary(log);
             }
             if (log != null) {
+                DaemonRecoveryPolicy.VirtualSurfaceSpec surfaceSpec = activePrimarySurfaceSpec;
+                String surfDesc = surfaceSpec != null
+                    ? (surfaceSpec.width + "x" + surfaceSpec.height + "@" + surfaceSpec.dpi + "dpi")
+                    : "unchanged";
                 log.event("VDISPLAY_SPLIT_TOGGLED",
                     "split=" + nextSplit + " primary=" + primaryCard.width + "x" + primaryCard.height
-                        + " surface=" + surfaceSpec.width + "x" + surfaceSpec.height + "@" + surfaceSpec.dpi + "dpi");
+                        + " surface=" + surfDesc + " primaryResized=" + (surfaceSpec != previousSpec)
+                        + " appSplit=" + nextGeo.appDisplaySplit);
             }
             MAIN.postDelayed(() -> requestVideoSyncFrame("split_toggle"), 120L);
         }
         notifyListeners();
         return true;
+    }
+
+    /** Restores Split Mode when switching back to a map app from a fullscreened appDisplay. */
+    private static void restoreSplitModeForMapReturn(ProbeSession.Log log) {
+        boolean changed = false;
+        synchronized (SPLIT_LOCK) {
+            IBinder b = daemonBinder;
+            CarDisplayLayout.SplitGeometry sg = activeSplitGeometry;
+            if (b == null || !b.pingBinder() || sg == null || !sg.supportsSplit()
+                    || sg.splitMode || activeDisplayId <= 0) {
+                return;
+            }
+            CarDisplayLayout.SplitGeometry nextGeo = sg.withSplitMode(true);
+            CarDisplayLayout.CardRect primaryCard = nextGeo.activePrimaryCard();
+            boolean useNativeCar = CarDisplayLayout.shouldUseNativeCarMode(lastMapDisplayPackage, amapUcarModeEnabled);
+            int targetDpi = CarDisplayLayout.computeOptimalDpiForPackage(
+                lastMapDisplayPackage, primaryCard.width, primaryCard.height, displayScaleMode, amapUcarModeEnabled);
+            int lockedDpi = activePrimarySurfaceSpec != null ? activePrimarySurfaceSpec.dpi : 0;
+            DaemonRecoveryPolicy.VirtualSurfaceSpec splitSpec = DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
+                lastMapDisplayPackage, primaryCard.width, primaryCard.height, targetDpi, getHostDisplayDensityDpi(),
+                displayScaleMode == CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, lockedDpi,
+                preserveHostDensity, useNativeCar, mapDisplayScaleTier);
+            DaemonRecoveryPolicy.VirtualSurfaceSpec cur = activePrimarySurfaceSpec;
+            boolean needsResize = cur == null || cur.width != splitSpec.width
+                || cur.height != splitSpec.height || cur.dpi != splitSpec.dpi;
+            if (needsResize && !resizeMapSurface(b, splitSpec, log)) return;
+            activeSplitGeometry = nextGeo;
+            mountedSplitGeometry = nextGeo;
+            activeGeometry = new CarDisplayLayout.Geometry(
+                nextGeo.outW, nextGeo.outH, nextGeo.dockWidth,
+                primaryCard.width, primaryCard.height, targetDpi, nextGeo.dockRightNdc());
+            if (activeCompositor != null) {
+                activeCompositor.setSplitMode(true);
+            }
+            if (secondaryDisplayId > 0 && !secondaryHasAppLaunched) {
+                secondaryHasAppLaunched = launchCarMediaCardOnSecondary(log);
+            }
+            if (log != null) {
+                log.event("VDISPLAY_SPLIT_RESTORED_FOR_MAP",
+                    "primary=" + primaryCard.width + "x" + primaryCard.height
+                        + " surface=" + splitSpec.width + "x" + splitSpec.height + "@" + splitSpec.dpi + "dpi"
+                        + " resized=" + needsResize);
+            }
+            changed = true;
+        }
+        if (changed) {
+            notifyListeners();
+        }
     }
 
     /** Ensures Split Mode is active and opens Left Map (plus Secondary App if a 2nd display exists). */
@@ -1681,6 +2196,9 @@ public final class CarDisplayController {
                 secondaryHasAppLaunched = true;
             } else {
                 lastFocusedSlot = CarDisplayLayout.SLOT_PRIMARY;
+                if (DaemonRecoveryPolicy.shouldRoutePackageToAppDisplay(pkg, appDisplayId)) {
+                    targetDid = appDisplayId;
+                }
             }
             if (activeCompositor != null) {
                 activeCompositor.invalidateDock();
@@ -1701,16 +2219,23 @@ public final class CarDisplayController {
         return ok;
     }
 
-    public static boolean setPhysicalScreenOff(boolean off) {
-        if (!off && !physicalScreenOffCached) {
-            return true;
+    static void restorePanelOnDetach() {
+        if (physicalScreenOffCached && daemonProtocolVersion >= 31) {
+            if (transactBoolean(CarDisplayProtocol.TX_SET_PHYSICAL_SCREEN_POWER, 2, true)) {
+                physicalScreenOffCached = false;
+            }
+        } else if (physicalScreenOffCached) {
+            setPhysicalScreenOff(false);
         }
+    }
+
+    public static boolean setPhysicalScreenOff(boolean off) {
         boolean prevCached = physicalScreenOffCached;
         boolean ok = transactBoolean(CarDisplayProtocol.TX_SET_PHYSICAL_SCREEN_POWER, off ? 0 : 1, true);
         if (off) {
             if (ok) physicalScreenOffCached = true;
         } else {
-            physicalScreenOffCached = false;
+            if (ok) physicalScreenOffCached = false;
         }
         if (prevCached != physicalScreenOffCached) {
             if (activeCompositor != null) {
@@ -1730,15 +2255,35 @@ public final class CarDisplayController {
         return transactBoolean(CarDisplayProtocol.TX_SET_HEADLESS_WAKE_LOCK, enable ? 1 : 0, true);
     }
 
-    public static int getLastSleepReason() {
-        if (daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_V3) {
+    public static int getLastSleepReason(long eventUptimeMs) {
+        if (daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_FRESH_SLEEP_REASON) {
             return dev.carbridge.probe.domain.HeadlessScreenState.SLEEP_REASON_UNKNOWN;
         }
-        return transactInt(CarDisplayProtocol.TX_GET_LAST_SLEEP_REASON,
-            dev.carbridge.probe.domain.HeadlessScreenState.SLEEP_REASON_UNKNOWN);
+        IBinder b = daemonBinder;
+        if (b == null || !b.pingBinder()) {
+            return dev.carbridge.probe.domain.HeadlessScreenState.SLEEP_REASON_UNKNOWN;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            data.writeLong(eventUptimeMs);
+            b.transact(CarDisplayProtocol.TX_GET_LAST_SLEEP_REASON, data, reply, 0);
+            reply.readException();
+            return reply.readInt();
+        } catch (Throwable ignored) {
+            return dev.carbridge.probe.domain.HeadlessScreenState.SLEEP_REASON_UNKNOWN;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
     }
 
     public static int wakeUpVirtualDisplay() {
+        if (CarPlaySessionService.usesTouchBlanking()
+                && daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_TOUCH_BLANKING) {
+            return CarDisplayProtocol.WAKE_MODE_SHARED_TOUCH_REQUIRED;
+        }
         if (daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_V3) {
             int mode = transactInt(CarDisplayProtocol.TX_WAKE_UP_VIRTUAL_DISPLAY,
                 CarDisplayProtocol.WAKE_MODE_FAILED);
@@ -1748,6 +2293,9 @@ public final class CarDisplayController {
                 }
                 return mode;
             }
+        }
+        if (CarPlaySessionService.usesTouchBlanking()) {
+            return CarDisplayProtocol.WAKE_MODE_SHARED_TOUCH_REQUIRED;
         }
         setPhysicalScreenOff(true);
         return wakeUpDevice() ? CarDisplayProtocol.WAKE_MODE_SHARED_GROUP0 : CarDisplayProtocol.WAKE_MODE_FAILED;
@@ -1987,6 +2535,11 @@ public final class CarDisplayController {
             data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
             data.writeInt(enabled ? 1 : 0);
             data.writeInt(sampleRateHz);
+            java.util.Set<String> voipSet = RtspRunState.enabledVoipPackages;
+            String[] voipArr = (voipSet != null && !voipSet.isEmpty())
+                ? voipSet.toArray(new String[0])
+                : new String[] { AppCatalog.PKG_WECHAT };
+            data.writeStringArray(voipArr);
             b.transact(CarDisplayProtocol.TX_CONFIGURE_VOIP_CALL_BRIDGE, data, reply, 0);
             reply.readException();
             boolean active = reply.readInt() != 0;
@@ -2006,8 +2559,14 @@ public final class CarDisplayController {
         }
     }
 
-    /** Sends WeChat call notification hints asynchronously so NotificationListener never blocks. */
+    /** Sends VoIP call notification hints asynchronously so NotificationListener never blocks. */
     public static void setWechatCallHintAsync(final boolean incoming, final boolean ongoing) {
+        setWechatCallHintAsync(incoming, ongoing, "");
+    }
+
+    /** Sends VoIP call notification hints plus the originating package name for UID-accurate prep. */
+    public static void setWechatCallHintAsync(
+            final boolean incoming, final boolean ongoing, final String hintPkg) {
         VOIP_HINT_EXEC.execute(() -> {
             IBinder b = daemonBinder;
             if (b == null || !b.pingBinder()
@@ -2020,6 +2579,7 @@ public final class CarDisplayController {
                 data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
                 data.writeInt(incoming ? 1 : 0);
                 data.writeInt(ongoing ? 1 : 0);
+                data.writeString(hintPkg != null ? hintPkg : "");
                 b.transact(CarDisplayProtocol.TX_SET_WECHAT_CALL_HINT, data, reply, 0);
                 reply.readException();
             } catch (Throwable ignored) {
@@ -2214,34 +2774,43 @@ public final class CarDisplayController {
         boolean hadActiveMediaRoute = sessionMounted || activeDisplayId > 0 || audioVolumeLocked;
         SESSION_GENERATION.incrementAndGet();
         sessionMounted = false;
+        CarMediaSessionTracker.stopHandoff();
         if (hadActiveMediaRoute) {
-            pauseActiveMediaForDisconnect(log);
-            silenceNonSessionAudioOnDisconnect(appContext);
-            waitForMusicInactive(appContext, 120L, 25L);
+            prepareMediaForDisconnect(log);
+            parkForegroundVideoAppBeforeDisconnect(log);
         }
         stopExclusiveAudioCapture();
-        restoreCarPlayVolume(log);
+        muteSpeakerAfterSubmixTeardown(log);
+        stopNavAudioCapture();
         setHeadlessWakeLock(false);
-        setPhysicalScreenOff(false);
+        restorePanelOnDetach();
         resetInputState();
         MAP_LOCK_RECOVERY.reset();
         lastAmapNavAutoPullMs = 0L;
+        lastBackReturnedToMapMs = 0L;
         mainSafeArea = new int[] { 0, 0, 0, 0 };
         int prevId = activeDisplayId;
         int prevSecId = secondaryDisplayId;
+        int prevAppId = appDisplayId;
         synchronized (SPLIT_LOCK) {
             activeDisplayId = Display.INVALID_DISPLAY;
             secondaryDisplayId = Display.INVALID_DISPLAY;
+            appDisplayId = Display.INVALID_DISPLAY;
+            showingAppDisplay = false;
+            lastAppDisplayPackage = null;
             activeGeometry = null;
             activeSplitGeometry = null;
             activePrimarySurfaceSpec = null;
+            activeAppSurfaceSpec = null;
             activeCompositor = null;
             mountedPrimarySurface = null;
             mountedSecondarySurface = null;
+            mountedAppSurface = null;
             mountedSplitGeometry = null;
             mountedCompositor = null;
             mountedLog = null;
             lastPrimaryPackage = null;
+            lastMapDisplayPackage = null;
             lastSecondaryPackage = null;
             primaryShowingHome = false;
             activeDisplayCarModeStarted = false;
@@ -2264,8 +2833,10 @@ public final class CarDisplayController {
             }
         }
         if (prevId > 0 && log != null) {
-            log.event("VDISPLAY_RELEASED", "displayId=" + prevId + " secDisplayId=" + prevSecId);
+            log.event("VDISPLAY_RELEASED", "displayId=" + prevId + " secDisplayId=" + prevSecId
+                + (prevAppId > 0 ? (" appDisplayId=" + prevAppId) : ""));
         }
+        restoreCarPlayVolume(log);
         notifyListeners();
     }
 
@@ -2321,10 +2892,16 @@ public final class CarDisplayController {
             int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
             int saved;
             synchronized (AUDIO_VOL_LOCK) {
+                boolean pendingRestore = !audioVolumeLocked && savedMusicVolume >= 0
+                    && (!disconnectVolumeMuted || am.isStreamMute(AudioManager.STREAM_MUSIC));
                 saved = DaemonRecoveryPolicy.resolvePreSubmixVolumeCapture(
-                    audioVolumeLocked, savedMusicVolume, cur, max);
+                    audioVolumeLocked || pendingRestore, savedMusicVolume, cur, max);
                 if (saved >= 0 && !audioVolumeLocked) {
                     savedMusicVolume = saved;
+                    if (!pendingRestore) savedMusicMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+                    disconnectVolumeMuted = false;
+                    disconnectAudioPending = false;
+                    volumeEpoch++;
                     audioVolumeLocked = true;
                 }
             }
@@ -2342,10 +2919,21 @@ public final class CarDisplayController {
 
     /** Clears an unused pre-CarPlay volume snapshot if {@code REMOTE_SUBMIX} failed to open. */
     public static void clearPreCarPlayVolumeSnapshot() {
+        boolean needsRestore;
         synchronized (AUDIO_VOL_LOCK) {
-            audioVolumeLocked = false;
-            savedMusicVolume = -1;
+            Context ctx = appContext;
+            AudioManager audio = ctx == null ? null : ctx.getSystemService(AudioManager.class);
+            needsRestore = audioVolumeLocked && audio != null && savedMusicVolume >= 0
+                && (savedMusicVolume != audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    || savedMusicMuted != audio.isStreamMute(AudioManager.STREAM_MUSIC));
+            if (!needsRestore) {
+                audioVolumeLocked = false;
+                savedMusicVolume = -1;
+                disconnectVolumeMuted = false;
+                disconnectAudioPending = false;
+            }
         }
+        if (needsRestore) restoreCarPlayVolume(mountedLog);
     }
 
     private static boolean isRemoteSubmixOutputActive(AudioManager am) {
@@ -2432,31 +3020,32 @@ public final class CarDisplayController {
                 return;
             }
             int prevSaved;
+            boolean wasMuted;
+            int after;
+            boolean afterMuted;
             synchronized (AUDIO_VOL_LOCK) {
+                if (disconnectAudioPending) return;
                 prevSaved = DaemonRecoveryPolicy.resolvePreSubmixVolumeCapture(
                     audioVolumeLocked, savedMusicVolume, cur, max);
                 if (prevSaved >= 0 && !audioVolumeLocked) {
                     savedMusicVolume = prevSaved;
+                    savedMusicMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+                    disconnectVolumeMuted = false;
+                    disconnectAudioPending = false;
+                    volumeEpoch++;
                     audioVolumeLocked = true;
                 }
-            }
-            boolean wasMuted = false;
-            try { wasMuted = am.isStreamMute(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
-            if (wasMuted) {
-                try { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0); } catch (Throwable ignored) {}
-            }
-            if (cur != max || wasMuted) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
-            }
-            int after = cur;
-            boolean afterMuted = false;
-            try { after = am.getStreamVolume(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
-            try { afterMuted = am.isStreamMute(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
-            if (after != max || afterMuted) {
-                try { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0); } catch (Throwable ignored) {}
-                try { am.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0); } catch (Throwable ignored) {}
-                try { after = am.getStreamVolume(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
-                try { afterMuted = am.isStreamMute(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
+                wasMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+                if (wasMuted) am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                if (cur != max || wasMuted) am.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
+                after = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                afterMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+                if (after != max || afterMuted) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
+                    after = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                    afterMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+                }
             }
             boolean btA2dpOn = false;
             try { btA2dpOn = am.isBluetoothA2dpOn(); } catch (Throwable ignored) {}
@@ -2473,16 +3062,20 @@ public final class CarDisplayController {
     /** Returns true if media playback was active right before a telephony handoff paused audio. */
     public static boolean wasMediaPlayingRecentlyForTelephony() {
         return CarMediaSessionTracker.isCurrentlyPlaying(appContext)
-            || CarMediaSessionTracker.wasRecentlyPlaying(25_000L);
+            || CarMediaSessionTracker.wasRecentlyPlaying(2_000L);
     }
 
     /** Schedules a bounded post-call media resume check once {@code type=102} audio is re-established. */
     public static void scheduleResumeMediaAfterTelephony(ProbeSession.Log log) {
         final Context ctx = appContext;
         if (ctx == null) return;
+        final int session = currentSessionGeneration();
+        final int call = CarPlayTelephonyBridge.currentCallEpoch();
         final ProbeSession.Log effLog = log != null ? log : mountedLog;
         MAIN.postDelayed(() -> HID_ACTION_EXECUTOR.execute(() -> {
-            if (!sessionMounted) return;
+            if (!sessionMounted || session != currentSessionGeneration()
+                    || call != CarPlayTelephonyBridge.currentCallEpoch()
+                    || !StreamSetupProbe.canResumeCallMedia()) return;
             try {
                 AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
                 if (am != null && am.getMode() != AudioManager.MODE_NORMAL) {
@@ -2492,7 +3085,7 @@ public final class CarDisplayController {
                     }
                     return;
                 }
-            } catch (Throwable ignored) {}
+            } catch (RuntimeException unavailable) { return; }
             if (CarMediaSessionTracker.isCurrentlyPlaying(ctx)) {
                 if (effLog != null) {
                     effLog.event("AUDIO_MEDIA_RESUME_AFTER_TELEPHONY", "status=already_playing");
@@ -2506,69 +3099,224 @@ public final class CarDisplayController {
         }), 900L);
     }
 
-    /** Restores the user's pre-CarPlay {@code STREAM_MUSIC} volume after audio route settles back to speaker. */
-    public static void restoreCarPlayVolume(ProbeSession.Log log) {
+    /**
+     * Synchronously lowers or mutes {@code STREAM_MUSIC} BEFORE tearing down {@code REMOTE_SUBMIX}
+     * so AudioFlinger never leaks a 15/15 full-scale burst to the phone speaker on call end or
+     * audio stream hot-swap.
+     */
+    public static void prepareVolumeForSubmixTeardown(boolean keepMutedForInSessionHandoff, ProbeSession.Log log) {
+        final Context ctx = appContext;
+        if (ctx == null) return;
         final int target;
         synchronized (AUDIO_VOL_LOCK) {
             if (!audioVolumeLocked) return;
+            target = keepMutedForInSessionHandoff ? 0 : Math.max(0, savedMusicVolume);
+        }
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max <= 0) return;
+            int clamped = Math.max(0, Math.min(max, target));
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
+            ProbeSession.Log effLog = log != null ? log : mountedLog;
+            if (effLog != null) {
+                effLog.event("AUDIO_VOLUME_PRE_TEARDOWN_LOWERED",
+                    "inSessionHandoff=" + keepMutedForInSessionHandoff + " target=" + clamped + " max=" + max);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static void muteMediaForDisconnect(ProbeSession.Log log) {
+        Context ctx = appContext;
+        AudioManager audio = ctx == null ? null : ctx.getSystemService(AudioManager.class);
+        if (audio == null) return;
+        synchronized (AUDIO_VOL_LOCK) {
+            if (!audioVolumeLocked || disconnectVolumeMuted) return;
+            boolean alreadyPending = disconnectAudioPending;
+            disconnectAudioPending = true;
+            try {
+                if (alreadyPending && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) return;
+                int safeTarget = Math.min(Math.max(0, savedMusicVolume),
+                    audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, safeTarget, 0);
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                disconnectVolumeMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+            } catch (RuntimeException unavailable) {
+                disconnectVolumeMuted = false;
+            }
+            if (!disconnectVolumeMuted) {
+                prepareVolumeForSubmixTeardown(true, log);
+                try {
+                    disconnectVolumeMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                } catch (RuntimeException unavailable) {
+                    disconnectVolumeMuted = false;
+                }
+            }
+            if (log != null) log.event("AUDIO_DISCONNECT_MUTED", "streamMute=" + disconnectVolumeMuted);
+        }
+    }
+
+    static void prepareMediaForDisconnect(ProbeSession.Log log) {
+        muteMediaForDisconnect(log);
+        pauseActiveMediaForDisconnect(log);
+        silenceNonSessionAudioOnDisconnect(appContext);
+        // Always wait briefly for async pause() to quiesce AudioFlinger before tearing down
+        // REMOTE_SUBMIX so media apps (e.g. Apple Music) cannot emit a brief speaker burst.
+        waitForMusicInactive(appContext, DaemonRecoveryPolicy.DISCONNECT_MEDIA_QUIET_WAIT_MS, 25L);
+    }
+
+    private static void parkForegroundVideoAppBeforeDisconnect(ProbeSession.Log log) {
+        final Context ctx = appContext;
+        final int dId = activePrimaryDisplayId();
+        final int appId = appDisplayId;
+        final String fgPkg = lastPrimaryPackage;
+        final String appPkg = lastAppDisplayPackage;
+        boolean musicActive = false;
+        if (ctx != null) {
+            try {
+                AudioManager am = ctx.getSystemService(AudioManager.class);
+                musicActive = am != null && am.isMusicActive();
+            } catch (Throwable ignored) {}
+        }
+        boolean shouldParkVideo = AppCatalog.isKnownVideoPackage(fgPkg)
+            || AppCatalog.isKnownVideoPackage(appPkg) || musicActive;
+        if ((dId <= 0 && appId <= 0) || !shouldParkVideo) {
+            return;
+        }
+        IBinder b = daemonBinder;
+        int parkDid = (appId > 0 && AppCatalog.isKnownVideoPackage(appPkg)) ? appId : dId;
+        if (b != null && b.pingBinder() && parkDid > 0) {
+            sendKeyLocked(b, parkDid, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HOME);
+            sendKeyLocked(b, parkDid, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HOME);
+            if (dId > 0 && dId != parkDid && musicActive) {
+                sendKeyLocked(b, dId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HOME);
+                sendKeyLocked(b, dId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HOME);
+            }
+        }
+        String selfPkg = ctx != null ? ctx.getPackageName() : "dev.carbridge.probe";
+        if (parkDid > 0) {
+            launchActivityOnDisplayId(parkDid, selfPkg, CarPlayHomeActivity.class.getName(), false, null);
+        }
+        if (log != null) {
+            log.event("VDISPLAY_VIDEO_PARKED_ON_DISCONNECT",
+                "pkg=" + (fgPkg != null ? fgPkg : "") + " musicActive=" + musicActive);
+        }
+        waitForMusicInactive(ctx, 450L, 25L);
+    }
+
+    /** Pauses the specified foreground video app strictly by package name (never global media key). */
+    public static void pauseForegroundVideoOnCarDisplay(String pkg) {
+        CarMediaSessionTracker.pauseSpecificPackageReliably(appContext, pkg);
+    }
+
+    private static void muteSpeakerAfterSubmixTeardown(ProbeSession.Log log) {
+        final Context ctx = appContext;
+        if (ctx == null) return;
+        AudioManager audio = null;
+        try {
+            audio = ctx.getSystemService(AudioManager.class);
+        } catch (Throwable ignored) {}
+        if (audio == null) return;
+        synchronized (AUDIO_VOL_LOCK) {
+            if (!disconnectAudioPending) return;
+            boolean muted = false;
+            boolean musicActive = false;
+            try {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                if (!muted) {
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+                    muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                }
+                disconnectVolumeMuted = muted;
+                musicActive = audio.isMusicActive();
+            } catch (RuntimeException unavailable) {
+                disconnectVolumeMuted = false;
+            }
+            if (log != null) {
+                log.event("AUDIO_DISCONNECT_SPEAKER_MUTED",
+                    "streamMute=" + muted + " musicActive=" + musicActive);
+            }
+        }
+    }
+
+    /** Restores the user's pre-CarPlay {@code STREAM_MUSIC} volume after audio route settles back to speaker. */
+    public static void restoreCarPlayVolume(ProbeSession.Log log) {
+        final int target;
+        final long epoch;
+        final boolean wasMuted;
+        final boolean guardDisconnect;
+        final long restoreStartedMs = SystemClock.elapsedRealtime();
+        synchronized (AUDIO_VOL_LOCK) {
+            if (!audioVolumeLocked) return;
+            epoch = volumeEpoch;
             target = savedMusicVolume;
+            wasMuted = savedMusicMuted;
+            guardDisconnect = disconnectAudioPending;
             audioVolumeLocked = false;
-            savedMusicVolume = -1;
         }
         final Context ctx = appContext;
         if (ctx == null || target < 0) return;
-        final AudioManager am;
-        final int max;
-        try {
-            am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return;
-            max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            if (max <= 0) return;
-        } catch (Throwable ignored) {
-            return;
-        }
-        final int clamped = Math.max(0, Math.min(max, target));
-        final ProbeSession.Log effLog = log != null ? log : mountedLog;
-        HID_ACTION_EXECUTOR.execute(() -> {
-            try {
-                Thread.sleep(DaemonRecoveryPolicy.AUDIO_ROUTE_SETTLE_DELAY_MS);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            }
-            synchronized (AUDIO_VOL_LOCK) {
-                if (audioVolumeLocked) return;
-            }
-            try {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
-                int actual = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                if (effLog != null) {
-                    effLog.event("AUDIO_VOLUME_RESTORED",
-                        "target=" + clamped + " actual=" + actual + " max=" + max);
+        final AudioManager audio = ctx.getSystemService(AudioManager.class);
+        if (audio == null) return;
+        final Runnable restore = new Runnable() {
+            private boolean loggedWait;
+            @Override public void run() {
+                synchronized (AUDIO_VOL_LOCK) {
+                    if (audioVolumeLocked || volumeEpoch != epoch) return;
+                    try {
+                        boolean muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                        if (loggedWait && disconnectVolumeMuted && !muted) {
+                            int safeTarget = Math.min(target,
+                                audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                            audio.setStreamVolume(AudioManager.STREAM_MUSIC, safeTarget, 0);
+                            savedMusicVolume = -1;
+                            disconnectVolumeMuted = false;
+                            disconnectAudioPending = false;
+                            if (log != null) log.event("AUDIO_VOLUME_RESTORED",
+                                "target=" + safeTarget + " actual="
+                                    + audio.getStreamVolume(AudioManager.STREAM_MUSIC) + " userUnmuted=true");
+                            return;
+                        }
+                        long waitedMs = SystemClock.elapsedRealtime() - restoreStartedMs;
+                        if (DaemonRecoveryPolicy.shouldWaitForMediaBeforeVolumeRestore(
+                                guardDisconnect, audio.isMusicActive(), waitedMs)) {
+                            if (!muted) {
+                                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                                disconnectVolumeMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                            }
+                            if (!loggedWait && log != null) {
+                                log.event("AUDIO_VOLUME_RESTORE_WAIT", "reason=media_active");
+                            }
+                            loggedWait = true;
+                            MAIN.postDelayed(this, 250L);
+                            return;
+                        }
+                        if (guardDisconnect && audio.isMusicActive() && log != null) {
+                            log.event("AUDIO_VOLUME_RESTORE_TIMEOUT", "waitedMs=" + waitedMs);
+                        }
+                        int volume = Math.min(target, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, volume, 0);
+                        if ((volume == 0 || wasMuted) != audio.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                                volume == 0 || wasMuted ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE, 0);
+                        }
+                        savedMusicVolume = -1;
+                        disconnectVolumeMuted = false;
+                        disconnectAudioPending = false;
+                        if (log != null) log.event("AUDIO_VOLUME_RESTORED",
+                            "target=" + volume + " actual=" + audio.getStreamVolume(AudioManager.STREAM_MUSIC));
+                    } catch (RuntimeException unavailable) {
+                        if (log != null) log.event("AUDIO_VOLUME_RESTORE_FAILED", "class=" + unavailable.getClass().getSimpleName());
+                    }
                 }
-            } catch (Throwable ignored) {}
-        });
-        MAIN.postDelayed(() -> {
-            synchronized (AUDIO_VOL_LOCK) {
-                if (audioVolumeLocked) return;
             }
-            if (sessionMounted) return;
-            try {
-                if (am.getStreamVolume(AudioManager.STREAM_MUSIC) != clamped) {
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
-                }
-            } catch (Throwable ignored) {}
-        }, DaemonRecoveryPolicy.AUDIO_VOLUME_REVERIFY_DELAY_MS);
-        MAIN.postDelayed(() -> {
-            synchronized (AUDIO_VOL_LOCK) {
-                if (audioVolumeLocked) return;
-            }
-            if (sessionMounted) return;
-            try {
-                if (am.getStreamVolume(AudioManager.STREAM_MUSIC) != clamped) {
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
-                }
-            } catch (Throwable ignored) {}
-        }, DaemonRecoveryPolicy.AUDIO_VOLUME_LATE_REVERIFY_DELAY_MS);
+        };
+        if (log != null) log.event("AUDIO_VOLUME_RESTORE_PENDING", "epoch=" + epoch
+            + " guarded=" + guardDisconnect + " target=" + target);
+        MAIN.postDelayed(restore, guardDisconnect
+            ? DaemonRecoveryPolicy.AUDIO_VOLUME_REVERIFY_DELAY_MS : DaemonRecoveryPolicy.AUDIO_ROUTE_SETTLE_DELAY_MS);
     }
 
     /** Dispatches an iAP2 {@code 0x6802} steering-wheel Consumer media action off the RTSP thread. */
@@ -2613,7 +3361,67 @@ public final class CarDisplayController {
         });
     }
 
-    /** Triggers the phone voice assistant from steering-wheel HID 0xCF or AirPlay requestSiri. */
+    private static boolean isLaunchableInstalled(Context ctx, String pkg) {
+        if (ctx == null || pkg == null || pkg.isEmpty()) return false;
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            return pm != null && pm.getLaunchIntentForPackage(pkg) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String resolveSupportedAmapVoiceUri(Context ctx, String pkg) {
+        if (ctx == null || pkg == null || pkg.isEmpty()) return null;
+        PackageManager pm = ctx.getPackageManager();
+        if (pm == null) return null;
+        String[] candidates = AppCatalog.PKG_AMAP_AUTO.equals(pkg)
+            ? new String[] { "amapauto://openFeature?featureName=VoiceSearch" }
+            : new String[] {
+                "amapuri://v2/voice?sourceApplication=CarBridge",
+                "amapuri://voice?sourceApplication=CarBridge",
+                "androidamap://voice?sourceApplication=CarBridge",
+                "amapuri://openFeature?featureName=VoiceSearch&sourceApplication=CarBridge"
+            };
+        for (String uriStr : candidates) {
+            if (!IpcSecurityPolicy.isSafeNavigationVoiceUri(uriStr)) continue;
+            try {
+                Intent probe = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(uriStr));
+                probe.setPackage(pkg);
+                if (pm.resolveActivity(probe, 0) != null) {
+                    return uriStr;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static boolean launchViewUriOnDaemon(
+            int displayId, String pkg, String uri, boolean amapAutoBroadcast) {
+        IBinder b = daemonBinder;
+        if (b == null || !b.pingBinder() || displayId <= 0 || pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            data.writeInt(displayId);
+            data.writeString(pkg);
+            data.writeString(uri != null ? uri : "");
+            data.writeInt(amapAutoBroadcast ? 1 : 0);
+            b.transact(CarDisplayProtocol.TX_LAUNCH_VIEW_URI_ON_DISPLAY, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    /** Triggers the phone voice assistant (system or Amap on VirtualDisplay) from HID 0xCF or requestSiri. */
     public static void dispatchVoiceAssist(int siriAction) {
         final Context ctx = appContext;
         if (ctx == null) return;
@@ -2624,19 +3432,47 @@ public final class CarDisplayController {
         lastVoiceAssistDispatchMs = nowMs;
         HID_ACTION_EXECUTOR.execute(() -> {
             boolean sent = false;
-            try {
-                if (isDaemonConnected()) {
-                    sent = dispatchSystemMediaKey(KeyEvent.KEYCODE_VOICE_ASSIST);
+            boolean fgOk = false;
+            boolean uriOk = false;
+            boolean a11yOk = false;
+            String route = CarDisplayLayout.resolveVoiceAssistRoute(
+                RtspRunState.voiceAssistEngineMode,
+                isLaunchableInstalled(ctx, AppCatalog.PKG_AMAP_PHONE),
+                isLaunchableInstalled(ctx, AppCatalog.PKG_AMAP_AUTO));
+            if ("amap_auto".equals(route) || "amap_phone".equals(route)) {
+                boolean isAuto = "amap_auto".equals(route);
+                String targetPkg = isAuto ? AppCatalog.PKG_AMAP_AUTO : AppCatalog.PKG_AMAP_PHONE;
+                if (isVirtualDisplaySessionMounted() && activeDisplayId > 0) {
+                    fgOk = launchPackageOnSlot(targetPkg, CarDisplayLayout.SLOT_PRIMARY, mountedLog);
+                    String voiceUri = resolveSupportedAmapVoiceUri(ctx, targetPkg);
+                    if (isDaemonConnected() && (isAuto || voiceUri != null)) {
+                        uriOk = launchViewUriOnDaemon(
+                            activeDisplayId, targetPkg, voiceUri != null ? voiceUri : "", isAuto);
+                    }
+                    if (!uriOk && fgOk) {
+                        try { Thread.sleep(350L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                        a11yOk = CarPlayAccessibilityService.tryClickVoiceAssistNodeOnDisplay(activeDisplayId);
+                    }
+                    // Keep voice focus on the car display when Amap opened; never misfire system assistant on top.
+                    sent = uriOk || a11yOk || fgOk;
                 }
-                if (!sent) {
-                    Intent voiceIntent = new Intent(Intent.ACTION_VOICE_COMMAND);
-                    voiceIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(voiceIntent);
-                    sent = true;
-                }
-            } catch (Throwable ignored) {}
+            }
+            if (!sent) {
+                try {
+                    if (isDaemonConnected()) {
+                        sent = dispatchSystemMediaKey(KeyEvent.KEYCODE_VOICE_ASSIST);
+                    }
+                    if (!sent) {
+                        Intent voiceIntent = new Intent(Intent.ACTION_VOICE_COMMAND);
+                        voiceIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(voiceIntent);
+                        sent = true;
+                    }
+                } catch (Throwable ignored) {}
+            }
             logSessionEvent("CARPLAY_VOICE_ASSIST_TRIGGERED",
-                "siriAction=" + siriAction + " sent=" + sent);
+                "siriAction=" + siriAction + " route=" + route
+                    + " fgOk=" + fgOk + " uriOk=" + uriOk + " a11yOk=" + a11yOk + " sent=" + sent);
         });
     }
 
@@ -2701,6 +3537,7 @@ public final class CarDisplayController {
             data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
             data.writeInt(sampleRate);
             data.writeInt(channels);
+            data.writeInt((RtspRunState.independentNavAudioEnabled && RtspRunState.strictAudioIsolationEnabled) ? 1 : 0);
             b.transact(CarDisplayProtocol.TX_START_AUDIO_CAPTURE, data, reply, 0);
             reply.readException();
             int hasPfd = reply.readInt();
@@ -2813,6 +3650,8 @@ public final class CarDisplayController {
         HARDKEY_TRACKER.reset();
         clearKnobFocusState();
         HID_LOG_COUNT.set(0);
+        KEY_LOG_COUNT.set(0);
+        POWER_LOG_COUNT.set(0);
         synchronized (TOUCH_LOCK) {
             touchActive = false;
             activeTouchDisplayId = Display.INVALID_DISPLAY;
@@ -2857,7 +3696,7 @@ public final class CarDisplayController {
     public static void setHomeOverlayVisible(boolean visible) {
         CarDisplayGlCompositor comp = activeCompositor;
         if (comp != null) {
-            comp.setHomeOverlayVisible(visible);
+            comp.setHomeOverlayVisible(visible || (primaryShowingHome && !showingAppDisplay));
         }
     }
 
@@ -2865,7 +3704,7 @@ public final class CarDisplayController {
         CarDisplayGlCompositor comp = activeCompositor;
         if (comp != null) {
             boolean next = !comp.isHomeOverlayVisible();
-            comp.setHomeOverlayVisible(next);
+            setHomeOverlayVisible(next);
             if (log != null) {
                 log.event("VDISPLAY_HOME_OVERLAY", "visible=" + next);
             }
@@ -2877,17 +3716,28 @@ public final class CarDisplayController {
     public static boolean launchCarHomeOnDisplay(ProbeSession.Log log) {
         Context ctx = appContext;
         String pkg = ctx != null ? ctx.getPackageName() : "dev.carbridge.probe";
+        if (AppCatalog.PKG_NETEASE_MUSIC.equals(lastPrimaryPackage)) {
+            adaptPrimaryDisplaySurfaceForPackage(pkg, false, log);
+        }
         int prevFocus = lastFocusedSlot;
         lastFocusedSlot = CarDisplayLayout.SLOT_PRIMARY;
         if (prevFocus != CarDisplayLayout.SLOT_PRIMARY && activeCompositor != null) {
             activeCompositor.invalidateDock();
         }
         primaryShowingHome = true;
+        lastPrimaryPackage = null;
+        lastMapDisplayPackage = null;
         CarDisplayGlCompositor comp = activeCompositor;
         if (comp != null) {
+            setShowingAppDisplay(false);
             comp.setClusterPrimaryMapState(false, "");
+            comp.setHomeOverlayVisible(true);
         }
-        StreamSetupProbe.notifyPrimaryMapForeground(false);
+        StreamSetupProbe.notifyPrimaryPackageForeground("", false);
+        if (comp != null) {
+            if (log != null) log.event("VDISPLAY_HOME_REQUESTED", "mode=gl displayId=" + activeDisplayId);
+            return true;
+        }
         return launchActivityOnDisplayId(activeDisplayId, pkg, CarPlayHomeActivity.class.getName(), false, log);
     }
 
@@ -2900,7 +3750,20 @@ public final class CarDisplayController {
         if (ctx == null || pkg == null || pkg.trim().isEmpty() || displayId <= 0) return false;
         String cleanPkg = pkg.trim();
 
+        if (displayId == activeDisplayId && DaemonRecoveryPolicy.shouldRoutePackageToAppDisplay(cleanPkg, appDisplayId)) {
+            displayId = appDisplayId;
+        }
+
         if (displayId == activeDisplayId) {
+            CarDisplayLayout.SplitGeometry sgCheck = activeSplitGeometry;
+            if (ClusterMapLayout.isNavigationMapPackage(cleanPkg)
+                    && DaemonRecoveryPolicy.shouldRestoreSplitWhenReturningToMap(
+                        showingAppDisplay,
+                        AppPreferences.loadSplitScreenEnabled(ctx),
+                        isSplitModeActive(),
+                        sgCheck != null && sgCheck.supportsSplit())) {
+                restoreSplitModeForMapReturn(log);
+            }
             boolean useNativeCarMode = CarDisplayLayout.shouldUseNativeCarMode(cleanPkg, amapUcarModeEnabled);
             adaptPrimaryDisplaySurfaceForPackage(cleanPkg, useNativeCarMode, log);
             if (useNativeCarMode
@@ -2915,16 +3778,19 @@ public final class CarDisplayController {
                             + " initial=" + isInitial + " ok=" + carOk);
                 }
                 if (carOk) {
+                    if (primaryShowingHome && activeCompositor != null) activeCompositor.setHomeOverlayVisible(false);
                     activeDisplayCarModeStarted = true;
                     activeDisplayCarModePkg = cleanPkg;
+                    setShowingAppDisplay(false);
                     lastPrimaryPackage = cleanPkg;
+                    lastMapDisplayPackage = cleanPkg;
                     primaryShowingHome = false;
                     boolean launchedIsMap = ClusterMapLayout.isNavigationMapPackage(cleanPkg);
                     CarDisplayGlCompositor comp = activeCompositor;
                     if (comp != null) {
                         comp.setClusterPrimaryMapState(launchedIsMap, cleanPkg);
                     }
-                    StreamSetupProbe.notifyPrimaryMapForeground(launchedIsMap);
+                    StreamSetupProbe.notifyPrimaryPackageForeground(cleanPkg, launchedIsMap);
                     MAIN.postDelayed(() -> requestVideoSyncFrame("app_switch"), 120L);
                     return true;
                 }
@@ -2942,13 +3808,33 @@ public final class CarDisplayController {
             }
         } catch (Throwable ignored) {}
         boolean ok = launchActivityOnDisplayId(displayId, cleanPkg, cls, true, log);
+        if (ok && primaryShowingHome && activeCompositor != null
+                && (displayId == activeDisplayId || displayId == appDisplayId)) {
+            activeCompositor.setHomeOverlayVisible(false);
+        }
         if (ok && dev.carbridge.probe.domain.AppCatalog.isAmapPackage(cleanPkg)) {
             AmapLinkNavTracker.onAmapAppLaunched(ctx);
         }
-        if (ok && displayId == activeDisplayId) {
+        if (ok && displayId == appDisplayId && appDisplayId > 0) {
+            primaryShowingHome = false;
+            if (DaemonRecoveryPolicy.shouldPreserveExistingTask(cleanPkg)) {
+                lastAppDisplayPackage = cleanPkg;
+                lastPrimaryPackage = cleanPkg;
+            }
+            setShowingAppDisplay(true);
+            String clusterMapPkg = resolveEffectiveClusterMapPackage();
+            boolean clusterHasMap = !clusterMapPkg.isEmpty();
+            CarDisplayGlCompositor comp = activeCompositor;
+            if (comp != null) {
+                comp.setClusterPrimaryMapState(clusterHasMap, clusterMapPkg);
+            }
+            StreamSetupProbe.notifyPrimaryPackageForeground(cleanPkg, clusterHasMap);
+        } else if (ok && displayId == activeDisplayId) {
+            setShowingAppDisplay(false);
             primaryShowingHome = false;
             if (DaemonRecoveryPolicy.shouldPreserveExistingTask(cleanPkg)) {
                 lastPrimaryPackage = cleanPkg;
+                lastMapDisplayPackage = cleanPkg;
             }
             boolean launchedIsMap = DaemonRecoveryPolicy.shouldPreserveExistingTask(cleanPkg)
                 && ClusterMapLayout.isNavigationMapPackage(cleanPkg);
@@ -2956,7 +3842,7 @@ public final class CarDisplayController {
             if (comp != null) {
                 comp.setClusterPrimaryMapState(launchedIsMap, cleanPkg);
             }
-            StreamSetupProbe.notifyPrimaryMapForeground(launchedIsMap);
+            StreamSetupProbe.notifyPrimaryPackageForeground(cleanPkg, launchedIsMap);
         } else if (ok && displayId == secondaryDisplayId && DaemonRecoveryPolicy.shouldPreserveExistingTask(cleanPkg)) {
             lastSecondaryPackage = cleanPkg;
         }
@@ -2998,7 +3884,7 @@ public final class CarDisplayController {
             if (b == null || !b.pingBinder() || sg == null || activeDisplayId <= 0) {
                 return;
             }
-            CarDisplayLayout.CardRect primaryCard = sg.activePrimaryCard();
+            CarDisplayLayout.CardRect primaryCard = sg.withAppDisplaySplit(false).activePrimaryCard();
             int targetDpi = allowCarModeDpi
                 ? CarDisplayLayout.computeOptimalDpiForPackage(
                     pkg, primaryCard.width, primaryCard.height, displayScaleMode, amapUcarModeEnabled)
@@ -3008,16 +3894,12 @@ public final class CarDisplayController {
             DaemonRecoveryPolicy.VirtualSurfaceSpec desiredSpec = DaemonRecoveryPolicy.computeThermalCappedSessionSurfaceSpec(
                 pkg, primaryCard.width, primaryCard.height, targetDpi, getHostDisplayDensityDpi(),
                 displayScaleMode == CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE, lockedDpi,
-                preserveHostDensity, allowCarModeDpi);
+                preserveHostDensity, allowCarModeDpi, mapDisplayScaleTier);
             if (cur != null && cur.width == desiredSpec.width
                     && cur.height == desiredSpec.height && cur.dpi == desiredSpec.dpi) {
                 return;
             }
-            if (activeCompositor != null) {
-                activeCompositor.setPrimarySurfaceBufferSize(desiredSpec.width, desiredSpec.height);
-            }
-            resizePrimaryDisplayOnDaemon(b, desiredSpec.width, desiredSpec.height, desiredSpec.dpi);
-            activePrimarySurfaceSpec = desiredSpec;
+            if (!resizeMapSurface(b, desiredSpec, log)) return;
             activeGeometry = new CarDisplayLayout.Geometry(
                 sg.outW, sg.outH, sg.dockWidth,
                 primaryCard.width, primaryCard.height, targetDpi, sg.dockRightNdc());
@@ -3034,6 +3916,8 @@ public final class CarDisplayController {
      * VirtualDisplay when active route guidance starts while a CarPlay session is mounted.
      */
     public static void onAmapNavigationBecameActive() {
+        if (activeSplitGeometry != null && activeSplitGeometry.appDisplaySplit
+                && CarDisplayLayout.PKG_AMAP_PHONE.equals(lastMapDisplayPackage)) return;
         if (amapUcarModeEnabled) {
             return;
         }
@@ -3050,7 +3934,9 @@ public final class CarDisplayController {
                 "pkg=" + CarDisplayLayout.PKG_AMAP_PHONE + " displayId=" + activeDisplayId);
         }
         MAIN.postDelayed(() -> HID_ACTION_EXECUTOR.execute(() -> {
-            if (!sessionMounted || activeDisplayId <= 0) {
+            if (!sessionMounted || activeDisplayId <= 0 || (activeSplitGeometry != null
+                    && activeSplitGeometry.appDisplaySplit
+                    && CarDisplayLayout.PKG_AMAP_PHONE.equals(lastMapDisplayPackage))) {
                 return;
             }
             launchPackageOnSlot(CarDisplayLayout.PKG_AMAP_PHONE, CarDisplayLayout.SLOT_PRIMARY, mountedLog);
@@ -3185,6 +4071,10 @@ public final class CarDisplayController {
             data.writeString(pkg);
             data.writeString(cls != null ? cls : "");
             data.writeInt(launcherFlags ? 1 : 0);
+            if (daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_BILIBILI_LANDSCAPE_MODE) {
+                data.writeInt(landscapeMode == 2 ? 1 : 0);
+                if (daemonProtocolVersion >= 31) data.writeInt(landscapeMode == 0 ? 1 : 0);
+            }
             b.transact(CarDisplayProtocol.TX_LAUNCH_ACTIVITY, data, reply, 0);
             reply.readException();
             boolean ok = reply.readInt() != 0;
@@ -3276,15 +4166,36 @@ public final class CarDisplayController {
         }
 
         if ("touch".equals(report.kind)) {
+            final boolean appInSecondary = showingAppDisplay && appDisplayId > 0 && sg != null
+                && sg.splitMode && sg.appDisplaySplit;
             final boolean isDockHit;
             final int dockSlotHit;
             final int targetSlotHit;
             final int mediaBtnHit;
             final float vxHit;
             final float vyHit;
+            float mapFocalAnchorU = 0.5f;
+            float mapFocalZoom = 1f;
             if (sg != null) {
+                float rawFocalAnchorU = activePrimarySurfaceSpec != null
+                    ? resolveActiveAmapFocalAnchorU(sg, activePrimarySurfaceSpec)
+                    : 0.5f;
+                mapFocalZoom = ClusterMapLayout.resolveMainMapFocalZoom(0.5f, getPrimaryCardZoom(), sg.splitMode);
+                mapFocalAnchorU = ClusterMapLayout.resolveMainMapZoomCenterU(rawFocalAnchorU, mapFocalZoom);
+                float touchZoom = appInSecondary ? 1f
+                    : Math.max(getPrimaryCardZoom(), mapFocalZoom);
+                float touchZoomCenterU = appInSecondary ? 0.5f : mapFocalAnchorU;
+                DaemonRecoveryPolicy.VirtualSurfaceSpec curAppSpec = activeAppSurfaceSpec;
+                if (showingAppDisplay && appDisplayId > 0 && curAppSpec != null) {
+                    CarDisplayLayout.CardRect pCard = sg.activePrimaryCard();
+                    CarDisplayLayout.CardRect vp = CarDisplayLayout.computeAppViewportInCard(
+                        pCard, curAppSpec.width, curAppSpec.height);
+                    if (vp != null && vp != pCard) {
+                        touchZoom = 1.0f;
+                    }
+                }
                 CarDisplayLayout.SplitTouchTarget st = CarDisplayLayout.mapCarTouchSplit(
-                    report.x, report.y, report.maxX, report.maxY, sg, getPrimaryCardZoom());
+                    report.x, report.y, report.maxX, report.maxY, sg, touchZoom, touchZoomCenterU);
                 isDockHit = st.isDock;
                 dockSlotHit = st.dockSlot;
                 targetSlotHit = st.displaySlot;
@@ -3292,7 +4203,7 @@ public final class CarDisplayController {
                 vyHit = st.virtualY;
                 boolean mediaStandby = activeCompositor == null || !activeCompositor.hasActiveMediaSession();
                 mediaBtnHit = (!isDockHit && targetSlotHit == CarDisplayLayout.SLOT_SECONDARY
-                        && secId <= 0 && sg.splitSecondaryCard != null)
+                        && secId <= 0 && !appInSecondary && sg.splitSecondaryCard != null)
                     ? CarDisplayLayout.mapRightMediaCardTouch(
                         vxHit, vyHit, sg.splitSecondaryCard.width, sg.splitSecondaryCard.height, mediaStandby)
                     : CarDisplayLayout.MEDIA_BTN_NONE;
@@ -3306,8 +4217,12 @@ public final class CarDisplayController {
                 vyHit = lt.virtualY;
                 mediaBtnHit = CarDisplayLayout.MEDIA_BTN_NONE;
             }
+            final float touchMapFocalAnchorU = mapFocalAnchorU;
+            final float touchMapFocalZoom = mapFocalZoom;
             HID_INPUT_EXECUTOR.execute(() -> dispatchTouchOnWorker(
-                report, b, primaryId, secId, isDockHit, dockSlotHit, targetSlotHit, mediaBtnHit, vxHit, vyHit, log));
+                report, b, primaryId, secId, sg, appInSecondary, touchMapFocalAnchorU, touchMapFocalZoom,
+                isDockHit, dockSlotHit,
+                targetSlotHit, mediaBtnHit, vxHit, vyHit, log));
             return;
         }
 
@@ -3321,6 +4236,10 @@ public final class CarDisplayController {
             IBinder b,
             int primaryId,
             int secId,
+            CarDisplayLayout.SplitGeometry inputGeometry,
+            boolean appInSecondary,
+            float mapFocalAnchorU,
+            float mapFocalZoom,
             boolean isDockHit,
             int dockSlotHit,
             int targetSlotHit,
@@ -3336,6 +4255,15 @@ public final class CarDisplayController {
             clearKnobFocusState();
         }
         synchronized (TOUCH_LOCK) {
+            if (inputGeometry != activeSplitGeometry) {
+                if (touchActive) {
+                    sendMotionLocked(b, activeTouchDisplayId, touchDownTimeMs,
+                        MotionEvent.ACTION_CANCEL, lastTouchX, lastTouchY);
+                    touchActive = false;
+                    activeTouchDisplayId = Display.INVALID_DISPLAY;
+                }
+                return;
+            }
             if (isDockHit) {
                 if (report.touchDown && !dockGestureActive) {
                     if (touchActive) {
@@ -3372,7 +4300,8 @@ public final class CarDisplayController {
                 return;
             }
 
-            if (!touchActive && targetSlotHit == CarDisplayLayout.SLOT_SECONDARY && secId <= 0) {
+            if (!touchActive && targetSlotHit == CarDisplayLayout.SLOT_SECONDARY
+                    && secId <= 0 && !appInSecondary) {
                 if (report.touchDown && !mediaCardGestureActive) {
                     mediaCardGestureActive = true;
                     pendingMediaCardBtn = mediaBtnHit;
@@ -3462,15 +4391,27 @@ public final class CarDisplayController {
                 return;
             }
 
-            int mappedDisplayId = (targetSlotHit == CarDisplayLayout.SLOT_SECONDARY && secId > 0)
-                ? secId : primaryId;
+            CarDisplayLayout.SplitGeometry current = activeSplitGeometry;
+            int mappedDisplayId = displayForSlot(current, targetSlotHit);
             float injectX = vxHit;
             float injectY = vyHit;
-            if (mappedDisplayId == primaryId) {
-                DaemonRecoveryPolicy.VirtualSurfaceSpec spec = activePrimarySurfaceSpec;
-                if (spec != null && spec.width > 0 && spec.height > 0) {
-                    injectX = Math.max(0f, Math.min(spec.width - 1f, vxHit * spec.scaleX));
-                    injectY = Math.max(0f, Math.min(spec.height - 1f, vyHit * spec.scaleY));
+            if (mappedDisplayId != secId && current != null) {
+                boolean appTarget = mappedDisplayId == appDisplayId && appDisplayId > 0;
+                DaemonRecoveryPolicy.VirtualSurfaceSpec spec = appTarget ? activeAppSurfaceSpec : activePrimarySurfaceSpec;
+                if (spec != null && (appTarget || appInSecondary)) {
+                    CarDisplayLayout.CardRect card = targetSlotHit == CarDisplayLayout.SLOT_SECONDARY
+                        ? current.splitSecondaryCard : current.activePrimaryCard();
+                    boolean mapSurfaceTarget = appInSecondary && mappedDisplayId == activeDisplayId;
+                    CarDisplayLayout.AppTouchPoint point = CarDisplayLayout.mapCardTouchToAppSurface(
+                        vxHit, vyHit, card, spec.width, spec.height, touchActive,
+                        mapSurfaceTarget ? mapFocalAnchorU : 0.5f,
+                        mapSurfaceTarget ? mapFocalZoom : 1f);
+                    if (!touchActive && report.touchDown && !point.insideViewport) return;
+                    injectX = point.surfaceX;
+                    injectY = point.surfaceY;
+                } else if (spec != null) {
+                    injectX = Math.min(spec.width - 1f, vxHit * spec.scaleX);
+                    injectY = Math.min(spec.height - 1f, vyHit * spec.scaleY);
                 }
             }
 
@@ -3481,7 +4422,8 @@ public final class CarDisplayController {
                     activeTouchDisplayId = mappedDisplayId;
                     lastTouchX = injectX;
                     lastTouchY = injectY;
-                    int nextFocus = (mappedDisplayId == secId)
+                    int nextFocus = (mappedDisplayId == secId
+                            || (appInSecondary && mappedDisplayId == appDisplayId))
                         ? CarDisplayLayout.SLOT_SECONDARY : CarDisplayLayout.SLOT_PRIMARY;
                     if (lastFocusedSlot != nextFocus) {
                         lastFocusedSlot = nextFocus;
@@ -3534,13 +4476,13 @@ public final class CarDisplayController {
             boolean focusChanged = false;
             for (CarPlayTouchMapper.HardKeyAction action : actions) {
                 if (action.type == CarPlayTouchMapper.HardKeyAction.Type.BACK) {
-                    comp.setHomeOverlayVisible(false);
+                    setHomeOverlayVisible(false);
                     logBounded(log, "kind=hardkey action=HOME_CLOSE");
                     return;
                 }
                 if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
                     int launchIdx = (curFocus >= 0 && curFocus < entries.size()) ? curFocus : 0;
-                    comp.setHomeOverlayVisible(false);
+                    setHomeOverlayVisible(false);
                     if (launchIdx < entries.size()) {
                         String pkg = entries.get(launchIdx).packageName;
                         HID_ACTION_EXECUTOR.execute(() -> launchPackageOnSlot(pkg, CarDisplayLayout.SLOT_PRIMARY, log));
@@ -3567,28 +4509,24 @@ public final class CarDisplayController {
             return;
         }
 
-        int focusedDisplayId = (lastFocusedSlot == CarDisplayLayout.SLOT_SECONDARY
-                && secId > 0 && isSplitModeActive())
-            ? secId : primaryId;
-        int focusedSlot = (focusedDisplayId == secId && secId > 0)
-            ? CarDisplayLayout.SLOT_SECONDARY : CarDisplayLayout.SLOT_PRIMARY;
+        CarDisplayLayout.SplitGeometry sg = activeSplitGeometry;
+        int focusedDisplayId = displayForSlot(sg, lastFocusedSlot);
+        if (focusedDisplayId <= 0) return;
+        int focusedSlot = lastFocusedSlot;
+        String fgPkg = focusedDisplayId == appDisplayId ? lastAppDisplayPackage
+            : focusedDisplayId == secId ? lastSecondaryPackage
+            : showingAppDisplay ? lastMapDisplayPackage : lastPrimaryPackage;
         int surfW = 0;
         int surfH = 0;
-        CarDisplayLayout.SplitGeometry sg = activeSplitGeometry;
-        if (focusedSlot == CarDisplayLayout.SLOT_SECONDARY) {
-            if (sg != null && sg.splitSecondaryCard != null) {
-                surfW = sg.splitSecondaryCard.width;
-                surfH = sg.splitSecondaryCard.height;
-            }
+        if (focusedDisplayId == secId && sg != null && sg.splitSecondaryCard != null) {
+            surfW = sg.splitSecondaryCard.width;
+            surfH = sg.splitSecondaryCard.height;
         } else {
-            DaemonRecoveryPolicy.VirtualSurfaceSpec spec = activePrimarySurfaceSpec;
-            if (spec != null && spec.width > 0 && spec.height > 0) {
+            DaemonRecoveryPolicy.VirtualSurfaceSpec spec = focusedDisplayId == appDisplayId
+                ? activeAppSurfaceSpec : activePrimarySurfaceSpec;
+            if (spec != null) {
                 surfW = spec.width;
                 surfH = spec.height;
-            } else if (sg != null) {
-                CarDisplayLayout.CardRect primaryCard = sg.activePrimaryCard();
-                surfW = primaryCard.width;
-                surfH = primaryCard.height;
             }
         }
         if (surfW <= 0 || surfH <= 0) {
@@ -3617,17 +4555,20 @@ public final class CarDisplayController {
                     logBounded(log, "kind=knob_focus action=DISMISS");
                     continue;
                 }
-                boolean okDown = sendKeyLocked(b, focusedDisplayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK);
-                boolean okUp = sendKeyLocked(b, focusedDisplayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK);
+                boolean ok = sendSmartBackLocked(b, focusedDisplayId);
                 logBounded(log, "kind=hardkey display=" + focusedDisplayId
-                    + " type=BACK keyCode=4 ok=" + (okDown && okUp));
+                    + " type=BACK smart=true ok=" + ok);
                 continue;
             }
 
             if (activeDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE) {
                 if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
                     final int chosenSlot = activeDockFocusSlot;
-                    clearKnobFocusState();
+                    if (chosenSlot == CarDisplayLayout.DOCK_SLOT_BACK) {
+                        lastDockFocusMs = nowMs;
+                    } else {
+                        clearKnobFocusState();
+                    }
                     if (chosenSlot == CarDisplayLayout.DOCK_SLOT_HOME && comp != null) {
                         comp.setHomeFocusIndex(0);
                         comp.setHomeOverlayVisible(true);
@@ -3697,6 +4638,7 @@ public final class CarDisplayController {
                         boolean uOk = sendMotionLocked(b, focusedDisplayId, downTs, MotionEvent.ACTION_UP, cx, cy);
                         clicked = dOk && uOk;
                     }
+                    if (clicked) clearKnobFocusState();
                     logBounded(log, "kind=knob_focus action=SELECT display=" + focusedDisplayId
                         + " x=" + Math.round(activeAppNode.centerX()) + " y=" + Math.round(activeAppNode.centerY())
                         + " ok=" + clicked);
@@ -3709,6 +4651,15 @@ public final class CarDisplayController {
                         || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_UP
                         || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_DOWN) {
                     int prevAppIdx = KNOB_FOCUS.getActiveIndex();
+                    if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN
+                            && prevAppIdx == KNOB_FOCUS.getNodeCount() - 1
+                            && !AppCatalog.isKnownNavPackage(fgPkg)) {
+                        clearKnobFocusState();
+                        if (!CarPlayAccessibilityService.scrollPage(focusedDisplayId, false)) {
+                            sendDragScrollFallbackLocked(b, focusedDisplayId, surfW / 2f, surfH / 2f, false, 1);
+                        }
+                        continue;
+                    }
                     if (KnobFocusNavigator.shouldExitToLeftDockOnScrollUp(prevAppIdx, action.type)) {
                         int returnSlot = (lastDockFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE)
                             ? lastDockFocusSlot : CarDisplayLayout.DOCK_SLOT_QUICK_1;
@@ -3809,9 +4760,62 @@ public final class CarDisplayController {
                 continue;
             }
 
+            KnobFocusNavigator.VideoKnobAction videoAction =
+                KnobFocusNavigator.resolveVideoPlaybackKnobAction(
+                    RtspRunState.videoKnobPlaybackControlEnabled && (sg == null || sg.allowsVideoKnob(focusedSlot)),
+                    StreamSetupProbe.isVideoPlayingInFront(),
+                    action.type);
+            if (videoAction == KnobFocusNavigator.VideoKnobAction.PLAY_PAUSE) {
+                final Context actCtx = appContext;
+                HID_ACTION_EXECUTOR.execute(() -> CarMediaSessionTracker.playPause(actCtx));
+                logBounded(log, "kind=video_knob action=PLAY_PAUSE");
+                continue;
+            }
+            if (videoAction == KnobFocusNavigator.VideoKnobAction.SEEK_FORWARD
+                    || videoAction == KnobFocusNavigator.VideoKnobAction.SEEK_BACKWARD) {
+                final int mag = Math.max(1, Math.min(4, action.magnitude));
+                final long deltaMs = (videoAction == KnobFocusNavigator.VideoKnobAction.SEEK_FORWARD ? 15_000L : -15_000L) * mag;
+                final Context actCtx = appContext;
+                HID_ACTION_EXECUTOR.execute(() -> CarMediaSessionTracker.seekRelativeMs(actCtx, deltaMs));
+                logBounded(log, "kind=video_knob action=" + videoAction.name() + " deltaMs=" + deltaMs);
+                continue;
+            }
+
             if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN
-                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT
+                    || action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN) {
+                if (surfW > 0 && surfH > 0) {
+                    float cx = surfW * 0.5f;
+                    float cy = surfH * 0.5f;
+                    boolean scrollUp = (action.type == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP);
+                    int mag = Math.max(1, Math.min(4, action.magnitude));
+                    if (AppCatalog.isKnownNavPackage(fgPkg)) {
+                        boolean zoomIn = !scrollUp;
+                        boolean ok = sendPinchLocked(b, focusedDisplayId, cx, cy, zoomIn, 180f + mag * 30f);
+                        if (!ok) {
+                            ok = sendScrollLocked(b, focusedDisplayId, cx, cy, (scrollUp ? 1.0f : -1.0f) * mag * 1.5f);
+                        }
+                        logBounded(log, "kind=rotary_map_zoom display=" + focusedDisplayId
+                            + " pkg=" + fgPkg + " zoomIn=" + zoomIn + " ok=" + ok);
+                    } else {
+                        // Touch-first Android ScrollView/RecyclerView (including CarPlayHomeActivity)
+                        // often ignores unhovered SOURCE_MOUSE ACTION_SCROLL; use smooth touch-drag
+                        // scroll as primary and fall back to mouse-wheel scroll if drag fails.
+                        boolean ok = CarPlayAccessibilityService.scrollPage(focusedDisplayId, scrollUp)
+                            || sendDragScrollFallbackLocked(b, focusedDisplayId, cx, cy, scrollUp, mag);
+                        if (!ok) {
+                            float vScroll = (scrollUp ? 1.0f : -1.0f) * mag * 1.5f;
+                            ok = sendScrollLocked(b, focusedDisplayId, cx, cy, vScroll);
+                        }
+                        logBounded(log, "kind=rotary_scroll display=" + focusedDisplayId
+                            + " home=" + primaryShowingHome
+                            + " pkg=" + (fgPkg != null ? fgPkg : "none")
+                            + " dir=" + (scrollUp ? "UP" : "DOWN") + " mode=drag ok=" + ok);
+                    }
+                    continue;
+                }
+            }
+
+            if (action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_LEFT
                     || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_UP
                     || action.type == CarPlayTouchMapper.HardKeyAction.Type.SWIPE_DOWN
                     || action.type == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
@@ -3847,13 +4851,13 @@ public final class CarDisplayController {
                 return;
             }
             IBinder b = daemonBinder;
-            int id = (lastFocusedSlot == CarDisplayLayout.SLOT_SECONDARY
-                    && secondaryDisplayId > 0 && isSplitModeActive())
-                ? secondaryDisplayId : activeDisplayId;
+            int id = displayForSlot(activeSplitGeometry, lastFocusedSlot);
             if (b != null && b.pingBinder() && id > 0) {
-                boolean okDown = sendKeyLocked(b, id, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK);
-                boolean okUp = sendKeyLocked(b, id, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK);
-                logBounded(log, "kind=dock action=BACK display=" + id + " ok=" + (okDown && okUp));
+                boolean ok = sendSmartBackLocked(b, id);
+                logBounded(log, "kind=dock action=BACK display=" + id + " smart=true ok=" + ok);
+                if (ok && id == activePrimaryDisplayId() && AppCatalog.isKnownVideoPackage(lastPrimaryPackage)) {
+                    inspectDisplayLayoutAsync(daemonBinder, id, lastPrimaryPackage, log);
+                }
             }
         }
     }
@@ -3922,6 +4926,12 @@ public final class CarDisplayController {
             boolean expanded = activeCompositor != null && activeCompositor.toggleLyricsExpanded();
             logBounded(log, "kind=media_card action=TOGGLE_LYRICS expanded=" + expanded);
         } else if (btn == CarDisplayLayout.MEDIA_BTN_PLAY_PAUSE) {
+            CarMediaSessionTracker.NowPlayingSnapshot snap = CarMediaSessionTracker.queryNowPlayingMetadataOnly(ctx);
+            boolean startingMusic = (snap == null || !snap.isPlaying);
+            if (startingMusic && AppCatalog.isKnownVideoPackage(lastPrimaryPackage)) {
+                CarMediaSessionTracker.noteUserRequestedMusicPlay(lastPrimaryPackage);
+                CarMediaSessionTracker.pauseSpecificPackageReliably(ctx, lastPrimaryPackage);
+            }
             String route = CarMediaSessionTracker.playPauseWithRoute(ctx);
             if (activeCompositor != null) activeCompositor.invalidateMediaCard();
             logBounded(log, "kind=media_card action=PLAY_PAUSE route=" + route);
@@ -4060,8 +5070,370 @@ public final class CarDisplayController {
         }
     }
 
+    /**
+     * Injects a harmless {@link KeyEvent#KEYCODE_UNKNOWN} pulse on the active VirtualDisplay so
+     * Android 13-16 does not sleep an independent display group after 10s of lock-screen idle.
+     */
+    public static void injectKeepAliveKeyOnDisplay() {
+        final IBinder b = daemonBinder;
+        final int dId = activeDisplayId;
+        if (b == null || dId <= 0 || !b.isBinderAlive()) return;
+        HID_ACTION_EXECUTOR.execute(() -> {
+            if (activeDisplayId != dId || !b.isBinderAlive()) return;
+            sendKeyLocked(b, dId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_UNKNOWN);
+            sendKeyLocked(b, dId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_UNKNOWN);
+        });
+    }
+
+    /** Dispatches {@code cmd media_session dispatch play} via UID-2000 daemon to resume music reliably. */
+    public static boolean dispatchDaemonMediaSessionPlay() {
+        IBinder b = daemonBinder;
+        if (b == null || !b.isBinderAlive()
+                || daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_V0835_MEDIA_BACK) {
+            return false;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            b.transact(CarDisplayProtocol.TX_DISPATCH_MEDIA_PLAY, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private static boolean sendSmartBackLocked(IBinder b, int displayId) {
+        if (b == null || displayId <= 0 || !b.isBinderAlive()) return false;
+        if (displayId == activeDisplayId && !primaryShowingHome
+                && DaemonRecoveryPolicy.shouldGuardBackPressOnActiveNav(
+                    ClusterMapLayout.isNavigationMapPackage(showingAppDisplay ? lastMapDisplayPackage : lastPrimaryPackage),
+                    StreamSetupProbe.isTurnByTurnActive(),
+                    lastBackReturnedToMapMs,
+                    SystemClock.elapsedRealtime())) {
+            ProbeSession.Log guardLog = mountedLog;
+            if (guardLog != null) {
+                guardLog.event("VDISPLAY_BACK_NAV_GUARDED", "pkg=" + lastPrimaryPackage);
+            }
+            return true;
+        }
+        if (daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_V0835_MEDIA_BACK) {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+                data.writeInt(displayId);
+                b.transact(CarDisplayProtocol.TX_INJECT_BACK_SMART, data, reply, 0);
+                reply.readException();
+                if (reply.readInt() != 0) {
+                    scheduleBackStateSync(displayId);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                reply.recycle();
+                data.recycle();
+            }
+        }
+        if ((activeSplitGeometry == null || !activeSplitGeometry.appDisplaySplit)
+                && CarPlayAccessibilityService.performGlobalBack()) {
+            scheduleBackStateSync(displayId);
+            return true;
+        }
+        boolean okDown = sendKeyLocked(b, displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK);
+        boolean okUp = sendKeyLocked(b, displayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK);
+        boolean sent = okDown && okUp;
+        if (sent) scheduleBackStateSync(displayId);
+        return sent;
+    }
+
+    private static void scheduleBackStateSync(int displayId) {
+        final int expectedGeneration = SESSION_GENERATION.get();
+        HID_ACTION_EXECUTOR.execute(() -> {
+            try { Thread.sleep(350L); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (expectedGeneration != SESSION_GENERATION.get() || !isVirtualDisplaySessionMounted()) return;
+            String diagnostic = inspectDisplayTopActivitySync(daemonBinder, displayId, "");
+            String topPackage = CarDisplayLayout.parseTopPackageFromDiag(diagnostic);
+            if (topPackage.isEmpty()) return;
+            ProbeSession.Log log = mountedLog;
+            synchronized (SPLIT_LOCK) {
+                if (displayId == secondaryDisplayId && secondaryDisplayId > 0) {
+                    lastSecondaryPackage = topPackage;
+                    if (log != null) log.event("VDISPLAY_BACK_STATE_SYNC",
+                        "display=secondary pkg=" + topPackage);
+                    return;
+                }
+                if (displayId == appDisplayId && appDisplayId > 0) {
+                    Context context = appContext;
+                    String self = context == null ? "dev.carbridge.probe" : context.getPackageName();
+                    boolean exitedApp = self.equals(topPackage)
+                        || topPackage.contains("launcher");
+                    if (exitedApp) {
+                        boolean hasMap = ClusterMapLayout.isNavigationMapPackage(lastMapDisplayPackage);
+                        if (hasMap) {
+                            if (AppPreferences.loadSplitScreenEnabled(context)) restoreSplitModeForMapReturn(log);
+                            adaptPrimaryDisplaySurfaceForPackage(lastMapDisplayPackage, activeDisplayCarModeStarted, log);
+                        }
+                        setShowingAppDisplay(false);
+                        lastAppDisplayPackage = null;
+                        String mapPkg = hasMap ? lastMapDisplayPackage : "";
+                        lastPrimaryPackage = lastMapDisplayPackage;
+                        primaryShowingHome = !hasMap;
+                        if (primaryShowingHome) setHomeOverlayVisible(true);
+                        CarDisplayGlCompositor compositor = activeCompositor;
+                        if (compositor != null) {
+                            compositor.setClusterPrimaryMapState(hasMap, mapPkg);
+                        }
+                        StreamSetupProbe.notifyPrimaryPackageForeground(mapPkg, hasMap);
+                        if (log != null) log.event("VDISPLAY_BACK_STATE_SYNC",
+                            "display=app returnedToMap=" + hasMap + " pkg=" + topPackage);
+                    } else {
+                        lastAppDisplayPackage = topPackage;
+                        lastPrimaryPackage = topPackage;
+                        setShowingAppDisplay(true);
+                        primaryShowingHome = false;
+                        String clusterMapPkg = resolveEffectiveClusterMapPackage();
+                        boolean clusterHasMap = !clusterMapPkg.isEmpty();
+                        CarDisplayGlCompositor compositor = activeCompositor;
+                        if (compositor != null) {
+                            compositor.setClusterPrimaryMapState(clusterHasMap, clusterMapPkg);
+                        }
+                        StreamSetupProbe.notifyPrimaryPackageForeground(topPackage, clusterHasMap);
+                        if (log != null) log.event("VDISPLAY_BACK_STATE_SYNC",
+                            "display=app pkg=" + topPackage);
+                    }
+                    return;
+                }
+                if (displayId != activeDisplayId) return;
+                if (showingAppDisplay && activeSplitGeometry != null && activeSplitGeometry.appDisplaySplit) {
+                    boolean mapVisible = ClusterMapLayout.isNavigationMapPackage(topPackage);
+                    lastMapDisplayPackage = mapVisible ? topPackage : null;
+                    if (!mapVisible) applyDisplayMode(true, activeSplitGeometry.withSplitMode(false));
+                    if (activeCompositor != null) activeCompositor.setClusterPrimaryMapState(mapVisible, topPackage);
+                    StreamSetupProbe.notifyPrimaryPackageForeground(lastAppDisplayPackage, mapVisible);
+                    return;
+                }
+                Context context = appContext;
+                String self = context == null ? "dev.carbridge.probe" : context.getPackageName();
+                if (self.equals(topPackage)) {
+                    primaryShowingHome = true;
+                    lastPrimaryPackage = null;
+                    lastMapDisplayPackage = null;
+                    lastBackReturnedToMapMs = 0L;
+                    StreamSetupProbe.notifyPrimaryPackageForeground("", false);
+                    CarDisplayGlCompositor compositor = activeCompositor;
+                    if (compositor != null) compositor.setClusterPrimaryMapState(false, "");
+                } else {
+                    String prevPrimaryPkg = lastPrimaryPackage;
+                    primaryShowingHome = false;
+                    lastPrimaryPackage = topPackage;
+                    boolean isMap = ClusterMapLayout.isNavigationMapPackage(topPackage);
+                    lastMapDisplayPackage = isMap ? topPackage : null;
+                    if (isMap && !topPackage.equals(prevPrimaryPkg)) {
+                        lastBackReturnedToMapMs = SystemClock.elapsedRealtime();
+                    } else if (!isMap) {
+                        lastBackReturnedToMapMs = 0L;
+                    }
+                    CarDisplayGlCompositor compositor = activeCompositor;
+                    if (compositor != null) compositor.setClusterPrimaryMapState(isMap, topPackage);
+                    StreamSetupProbe.notifyPrimaryPackageForeground(topPackage, isMap);
+                    boolean allowCarModeDpi = CarDisplayLayout.shouldUseNativeCarMode(topPackage, amapUcarModeEnabled);
+                    adaptPrimaryDisplaySurfaceForPackage(topPackage, allowCarModeDpi, log);
+                }
+                if (log != null) log.event("VDISPLAY_BACK_STATE_SYNC",
+                    "display=primary pkg=" + topPackage + " home=" + primaryShowingHome);
+            }
+            requestVideoSyncFrame("back_sync");
+        });
+    }
+
+    private static boolean sendScrollLocked(IBinder b, int displayId, float x, float y, float vScroll) {
+        if (daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_ROTARY_SCROLL_AND_AUTO_VIDEO) {
+            return false;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            data.writeInt(displayId);
+            data.writeFloat(x);
+            data.writeFloat(y);
+            data.writeFloat(vScroll);
+            b.transact(CarDisplayProtocol.TX_INJECT_SCROLL, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private static boolean sendPinchLocked(IBinder b, int displayId, float cx, float cy, boolean zoomIn, float spanPx) {
+        if (daemonProtocolVersion < CarDisplayProtocol.PROTOCOL_VERSION_ROTARY_SCROLL_AND_AUTO_VIDEO) {
+            return false;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+            data.writeInt(displayId);
+            data.writeFloat(cx);
+            data.writeFloat(cy);
+            data.writeInt(zoomIn ? 1 : 0);
+            data.writeFloat(spanPx);
+            b.transact(CarDisplayProtocol.TX_INJECT_PINCH, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private static boolean sendDragScrollFallbackLocked(
+            IBinder b, int displayId, float cx, float cy, boolean scrollUp, int magnitude) {
+        float travel = cy * (0.60f + Math.min(4, magnitude) * 0.025f);
+        float startY = cy + (scrollUp ? -travel * 0.5f : travel * 0.5f);
+        float endY = cy + (scrollUp ? travel * 0.5f : -travel * 0.5f);
+        long downTs = SystemClock.uptimeMillis();
+        boolean ok = sendMotionLocked(b, displayId, downTs, MotionEvent.ACTION_DOWN, cx, startY);
+        if (!ok) return false;
+        int steps = 10;
+        for (int i = 1; i <= steps; i++) {
+            try { Thread.sleep(18L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            float y = startY + (endY - startY) * ((float) i / (float) steps);
+            sendMotionLocked(b, displayId, downTs, MotionEvent.ACTION_MOVE, cx, y);
+        }
+        return sendMotionLocked(b, displayId, downTs, MotionEvent.ACTION_UP, cx, endY);
+    }
+
+    /**
+     * Scans installed user video apps via PackageManager (CATEGORY_VIDEO + video/* VIEW intents,
+     * excluding maps and pure audio MediaBrowserService apps), registers them into {@link AppCatalog},
+     * and prewarms non-destructive PlatformCompat overrides on the daemon so phone->car switching
+     * never kills live playback.
+     */
+    private static void scanAndPrewarmInstalledVideoAppsAsync(final IBinder b, final ProbeSession.Log log) {
+        final Context ctx = appContext;
+        if (ctx == null || b == null || !b.isBinderAlive()) return;
+        HID_ACTION_EXECUTOR.execute(() -> {
+            try {
+                PackageManager pm = ctx.getPackageManager();
+                if (pm == null) return;
+                LinkedHashSet<String> audioOnlyMediaServices = new LinkedHashSet<>();
+                try {
+                    Intent mbsIntent = new Intent("android.media.browse.MediaBrowserService");
+                    List<ResolveInfo> mbsList = pm.queryIntentServices(mbsIntent, 0);
+                    if (mbsList != null) {
+                        for (ResolveInfo ri : mbsList) {
+                            if (ri != null && ri.serviceInfo != null && ri.serviceInfo.packageName != null) {
+                                audioOnlyMediaServices.add(ri.serviceInfo.packageName);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+
+                LinkedHashSet<String> detected = new LinkedHashSet<>();
+                try {
+                    List<android.content.pm.ApplicationInfo> apps = pm.getInstalledApplications(0);
+                    if (apps != null) {
+                        for (android.content.pm.ApplicationInfo ai : apps) {
+                            if (ai == null || ai.packageName == null) continue;
+                            String pkg = ai.packageName;
+                            if (pkg.equals(ctx.getPackageName()) || AppCatalog.isKnownNavPackage(pkg)
+                                    || AppCatalog.isKnownMediaPackage(pkg)) {
+                                continue;
+                            }
+                            boolean isSystem = (ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                                && (ai.flags & android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+                            if (isSystem && !AppCatalog.isKnownVideoPackage(pkg)) continue;
+                            if (android.os.Build.VERSION.SDK_INT >= 26
+                                    && ai.category == android.content.pm.ApplicationInfo.CATEGORY_VIDEO
+                                    && !audioOnlyMediaServices.contains(pkg)) {
+                                detected.add(pkg);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+
+                try {
+                    Intent vidIntent = new Intent(Intent.ACTION_VIEW);
+                    vidIntent.setDataAndType(Uri.parse("content://carbridge/sample.mp4"), "video/*");
+                    List<ResolveInfo> vidActivities = pm.queryIntentActivities(vidIntent, 0);
+                    if (vidActivities != null) {
+                        for (ResolveInfo ri : vidActivities) {
+                            if (ri == null || ri.activityInfo == null || ri.activityInfo.packageName == null) continue;
+                            String pkg = ri.activityInfo.packageName;
+                            if (pkg.equals(ctx.getPackageName()) || AppCatalog.isKnownNavPackage(pkg)
+                                    || AppCatalog.isKnownMediaPackage(pkg) || audioOnlyMediaServices.contains(pkg)) {
+                                continue;
+                            }
+                            android.content.pm.ApplicationInfo ai = ri.activityInfo.applicationInfo;
+                            boolean isSystem = ai != null
+                                && (ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                                && (ai.flags & android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+                            if (!isSystem || AppCatalog.isKnownVideoPackage(pkg)) {
+                                detected.add(pkg);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+
+                if (daemonProtocolVersion >= CarDisplayProtocol.PROTOCOL_VERSION_ROTARY_SCROLL_AND_AUTO_VIDEO
+                        && b.isBinderAlive()) {
+                    Parcel qData = Parcel.obtain();
+                    Parcel qReply = Parcel.obtain();
+                    try {
+                        qData.writeInterfaceToken(CarDisplayProtocol.DESCRIPTOR);
+                        b.transact(CarDisplayProtocol.TX_QUERY_ACTIVE_VIDEO_PACKAGES, qData, qReply, 0);
+                        qReply.readException();
+                        String[] activeDecoders = qReply.createStringArray();
+                        if (activeDecoders != null) {
+                            for (String p : activeDecoders) {
+                                if (p != null && !p.isEmpty() && !AppCatalog.isKnownNavPackage(p)
+                                        && !AppCatalog.isKnownMediaPackage(p)) {
+                                    detected.add(p);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        qReply.recycle();
+                        qData.recycle();
+                    }
+                }
+
+                AppCatalog.registerDetectedVideoPackages(detected);
+                AppCatalog.registerDetectedAudioMediaPackages(audioOnlyMediaServices);
+                String[] allVideoPkgs = AppCatalog.getAllKnownVideoPackages();
+                if (log != null) {
+                    log.event("VDISPLAY_VIDEO_APPS_DETECTED",
+                        "detected=" + detected.size() + " audioMbs=" + audioOnlyMediaServices.size()
+                            + " totalKnown=" + allVideoPkgs.length);
+                }
+                // Video compat overrides are now applied on-demand only while a video app is launched
+                // onto the car display (and reset immediately when switching away) so phone-side
+                // fullscreen orientation is never affected by global prewarm.
+            } catch (Throwable ignored) {}
+        });
+    }
+
     private static void logBounded(ProbeSession.Log log, String detail) {
-        if (log != null && HID_LOG_COUNT.getAndIncrement() < MAX_HID_LOGS) {
+        AtomicInteger count = detail.contains("SCREEN_POWER") || detail.contains("action=BACK")
+            ? POWER_LOG_COUNT : detail.contains("focus") || detail.contains("rotary") ? KEY_LOG_COUNT : HID_LOG_COUNT;
+        if (log != null && count.getAndIncrement() < MAX_HID_LOGS) {
             log.event("VDISPLAY_HID_INJECT", detail);
         }
     }
@@ -4290,6 +5662,9 @@ public final class CarDisplayController {
         if (activeCompositor != null) {
             activeCompositor.invalidateDock();
             activeCompositor.invalidateHomeOverlay();
+        }
+        if (isVirtualDisplaySessionMounted()) {
+            requestVideoSyncFrame("dock_updated");
         }
         notifyListeners();
     }

@@ -58,6 +58,15 @@ public interface VideoFrameSource {
     }
 
     /**
+     * Silently dequeues and releases finished encoder output buffers while the head unit has
+     * temporarily borrowed the main screen (prevents encoder BufferQueue backpressure without
+     * allocating payloads or requesting IDR frames).
+     */
+    default int drainAndDiscardWhilePaused() {
+        return 0;
+    }
+
+    /**
      * Asks the encoder to emit an IDR for the next access unit.
      *
      * <p>Hardware encoders normally emit IDRs only at their configured interval; when the head unit
@@ -66,6 +75,13 @@ public interface VideoFrameSource {
      * The default implementation does nothing (the synthetic generator always produces IDRs).
      */
     default void requestKeyFrame() {}
+
+    /** Requests an encoder sync frame without extending cluster high-FPS boost or triggering GPU readback. */
+    default void requestKeyFrameQuiet() {
+        requestKeyFrame();
+    }
+
+    default boolean reattachClusterOutput() { return false; }
 
     /** Prepares the source so the very next {@link #keyFrameNalUnits()} call enforces a real IDR without invoking {@link #onStreamReset()}. */
     default void prepareKeyFrameRefresh() {

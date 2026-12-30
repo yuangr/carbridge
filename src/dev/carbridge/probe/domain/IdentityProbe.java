@@ -14,6 +14,7 @@ public final class IdentityProbe {
     public static final long WIFI_REQUEST_RETRANSMIT_MS=3000L;
     public static final int WIFI_REQUEST_MAX_RETRIES=2;
     public static final long WIFI_REQUEST_EXHAUSTED_MS=3000L;
+    public static volatile String activeSessionDeviceUuid=PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID;
     private static volatile int lastOutSequence=REQUEST_SEQUENCE;
     public static int lastOutSequence(){return lastOutSequence;}
     private static final PostSyncObserver.Timing SYSTEM=new PostSyncObserver.Timing(){
@@ -355,7 +356,9 @@ public final class IdentityProbe {
                                     challengeResponded[0]=true;
                                     log.event("CHALLENGE_RESPONSE_RECEIVED","message_id=0xAA03 length="+size+"；宝马MFi硬件芯片已签名，发送认证成功与无线CarPlay设备声明");
                                     outQueue.add(authSuccess(nextOutSeq[0]++,last[0],remoteSession));
-                                    outQueue.add(deviceUuid(nextOutSeq[0]++,last[0],remoteSession,"73F2B678-908E-4D8D-9DED-94B1696E9193"));
+                                    String effUuid=(activeSessionDeviceUuid!=null&&!activeSessionDeviceUuid.trim().isEmpty())
+                                        ?activeSessionDeviceUuid.trim():PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID;
+                                    outQueue.add(deviceUuid(nextOutSeq[0]++,last[0],remoteSession,effUuid));
                                     outQueue.add(deviceTransportType(nextOutSeq[0]++,last[0],remoteSession));
                                     outQueue.add(deviceLanguage(nextOutSeq[0]++,last[0],remoteSession));
                                     outQueue.add(deviceName(nextOutSeq[0]++,last[0],remoteSession,"iPhone"));

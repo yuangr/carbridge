@@ -233,6 +233,7 @@ public final class EventChannelListener {
             if (reqUuid != null && st.altDisplayUuid != null
                     && !st.altDisplayUuid.isEmpty()
                     && reqUuid.equalsIgnoreCase(st.altDisplayUuid)) {
+                if (st.altScreenClosedByStopUi.get() && !st.altScreenShowUiReceived.get()) return;
                 st.altScreenKeyFrameRequested.set(true);
                 if (st.altScreenShowUiReceived.get()) {
                     st.altScreenPaused.set(false);
@@ -264,8 +265,11 @@ public final class EventChannelListener {
             }
             triggerBurstIfVideoReady(targetHost, st, log, "forceKeyFrame");
         } else if ("requestUI".equals(typeObj)) {
-            log.event("RTSP_REQUEST_UI_RECEIVED", "车机中控屏用户已点击 CarPlay 图标！宣告接管主屏资源并触发授权后流协商");
+            st.cancelStartupAutoJump();
+            log.event("RTSP_REQUEST_UI_RECEIVED", "收到车机 requestUI，等待控制线程处理主屏授权和流协商");
+            st.videoStreamTornDownByTake.set(false);
             st.screenGrantRequested.set(true);
+            st.carRequestedUiOrGrant.set(true);
             Object paramsObj = eventDict.get("params");
             if (paramsObj instanceof Map) {
                 Object u = ((Map<?, ?>) paramsObj).get("url");
@@ -282,6 +286,25 @@ public final class EventChannelListener {
         } else if ("changeModes".equals(typeObj)) {
             long screenTt = resourceTransferType(eventDict, 1L);
             long audioTt = resourceTransferType(eventDict, 2L);
+            if (audioTt >= 0L) {
+                if (audioTt == 1L || audioTt == 3L) {
+                    if (!st.mainAudioBorrowedByCar.getAndSet(true)) {
+                        st.mainAudioBorrowedSinceMs = System.currentTimeMillis();
+                    }
+                } else if (audioTt == 2L || audioTt == 4L) {
+                    if (st.mainAudioBorrowedByCar.getAndSet(false)) {
+                        long borrowedForMs = st.mainAudioBorrowedSinceMs > 0L
+                            ? Math.max(0L, System.currentTimeMillis() - st.mainAudioBorrowedSinceMs)
+                            : 0L;
+                        st.mainAudioBorrowedSinceMs = 0L;
+                        st.mainAudioResyncRequested.set(true);
+                        if (borrowedForMs >= 3_000L
+                                && st.activeMainAudioStreamType == CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO) {
+                            st.mainAudioRebuildRequested.set(true);
+                        }
+                    }
+                }
+            }
             if (screenTt < 0L && audioTt >= 0L) {
                 log.event("RTSP_CHANGE_MODES_DIRECTION",
                     "车机 changeModes 方向: resource=mainAudio(2) transferType=" + audioTt
@@ -289,7 +312,8 @@ public final class EventChannelListener {
                            : audioTt == 2 ? " (车机释放音频 untake)"
                            : audioTt == 3 ? " (车机暂借音频 borrow)"
                            : audioTt == 4 ? " (车机归还音频 unborrow)"
-                           : " (音频模式变更)"));
+                           : " (音频模式变更)")
+                        + " borrowed=" + st.mainAudioBorrowedByCar.get());
                 return;
             }
             long transferType = screenTt >= 0L ? screenTt : firstTransferType(eventDict);
@@ -304,9 +328,12 @@ public final class EventChannelListener {
                    : transferType == 2 ? " (车机释放主屏资源 untake)"
                    : transferType == 4 ? " (车机归还/恢复状态 unborrow/recover)"
                    : " (未识别)"));
+            if (transferType == 1L || transferType == 3L) st.cancelStartupAutoJump();
             if (transferType == 1L) {
                 // 车机永久接管 (take)：取消未执行的 Controller 申报并让屏，调度流级 TEARDOWN 以便后续重入重建
-                st.screenBorrowed.set(false);
+                if (st.screenBorrowed.getAndSet(false)) {
+                    StreamSetupProbe.notifyMainScreenBorrowChanged(false);
+                }
                 st.pendingModesChanged.set(false);
                 st.pendingEventStreamSetup.set(false);
                 st.screenGrantRequested.set(false);
@@ -316,6 +343,7 @@ public final class EventChannelListener {
                     || st.activeVideoTcp.get() != null;
                 if (hasStream) {
                     st.pendingStreamTeardown.set(true);
+                    st.videoStreamTornDownByTake.set(true);
                 }
                 log.event("RTSP_CHANGE_MODES_RELEASED",
                     "车机发起 take 收回主屏；已应答 entity=2/permanentEntity=2 让屏，不再重申 Controller (teardownScheduled="
@@ -330,6 +358,7 @@ public final class EventChannelListener {
                     // (e.g. BMW reverse camera / PDC / native overlay): pause frame pumping instead
                     // of tearing down the stream so unborrow(4) resumes immediately with avcC + IDR.
                     st.screenBorrowed.set(true);
+                    StreamSetupProbe.notifyMainScreenBorrowChanged(true);
                     st.pendingUnborrowRefresh.set(false);
                     st.pendingModesChanged.set(false);
                     st.pendingEventStreamSetup.set(false);
@@ -351,10 +380,12 @@ public final class EventChannelListener {
                             + (interruptedRebuild ? " (preserveBorrowed=true)" : ""));
                 }
             } else {
+                st.carRequestedUiOrGrant.set(true);
                 if (st.videoSource != null) {
                     try { st.videoSource.requestKeyFrame(); } catch (Throwable ignored) {}
                 }
                 if (st.screenBorrowed.compareAndSet(true, false)) {
+                    StreamSetupProbe.notifyMainScreenBorrowChanged(false);
                     java.net.Socket liveTcp = st.activeVideoTcp.get();
                     boolean tcpAlive = liveTcp != null && !liveTcp.isClosed() && liveTcp.isConnected();
                     if (tcpAlive) {
@@ -367,12 +398,22 @@ public final class EventChannelListener {
                         log.event("RTSP_CHANGE_MODES_UNBORROW_REBUILD",
                             "收到车机归还主屏 (transferType=" + transferType + ")；原视频通道已关闭，重新声明 Controller 并重建 Stream SETUP /1");
                     }
+                } else if (st.videoStreamTornDownByTake.compareAndSet(true, false)
+                        && !st.videoPortConfirmed.get()
+                        && st.activeVideoTcp.get() == null
+                        && !st.pendingModesChanged.get()) {
+                    st.screenGrantRequested.set(true);
+                    st.pendingModesChanged.set(true);
+                    log.event("RTSP_CHANGE_MODES_RECOVER_REBUILD",
+                        "收到车机归还/释放主屏 (transferType=" + transferType
+                            + ") 且当前无活跃视频流（可能紧接 take 之后）；重新声明 Controller 并重建 Stream SETUP /1");
                 } else {
                     log.event("RTSP_CHANGE_MODES_RECEIVED", "收到车机模式释放/恢复通知 (transferType=" + transferType + ")；不重申抢屏，仅在推流就绪时刷新关键帧");
                     triggerBurstIfVideoReady(targetHost, st, log, "changeModes");
                 }
             }
         } else if ("changeUIContext".equals(typeObj)) {
+            st.carRequestedUiOrGrant.set(true);
             log.event("RTSP_CHANGE_UI_CONTEXT_RECEIVED", "车机已切换 CarPlay UI 上下文 (" + summarizeEventPayload(eventDict) + ")！仅连灌刷新 Codec Config 与 IDR，不回射 changeUIContext");
             if (!st.deferStreamSetupUntilEvent && !st.grantStreamSetupDone.get()) {
                 st.pendingModesChanged.set(true);
@@ -400,17 +441,28 @@ public final class EventChannelListener {
                 if (eventDict.get("url") != null) urlStr = String.valueOf(eventDict.get("url"));
                 if (eventDict.get("uuid") != null) uuidStr = String.valueOf(eventDict.get("uuid"));
             }
+            if (DaemonRecoveryPolicy.shouldIgnoreAltScreenEventUuid(st.altDisplayUuid, uuidStr)) {
+                log.event("RTSP_ALT_SCREEN_UUID_MISMATCH_IGNORED",
+                    "event=showUI uuid=" + uuidStr + " expected=" + st.altDisplayUuid);
+                return;
+            }
             if (urlStr != null && !urlStr.trim().isEmpty()) {
                 st.altShowUiOptions = ClusterMapLayout.parseShowUiOptions(urlStr);
             }
+            st.clusterScene.incrementAndGet();
             boolean wasPaused = st.altScreenPaused.getAndSet(false);
             st.altScreenShowUiReceived.set(true);
             st.altScreenKeyFrameRequested.set(true);
+            st.altScreenNavEverActive = false;
+            st.altScreenNavEndedSinceMs = 0L;
+            st.altScreenClosedByStopUi.set(false);
+            st.altScreenTornDownOnNavEnd.set(false);
             VideoFrameSource altSrc = st.altVideoSource;
             if (altSrc != null) {
                 try { altSrc.requestKeyFrame(); } catch (Throwable ignored) {}
             }
             if (!st.altScreenActive.get() || st.altScreenTeardownPending.get()) {
+                st.altScreenReSuggestPending.set(false);
                 st.altScreenReopenRequested.set(true);
             } else {
                 st.altScreenStopRequested.set(false);
@@ -438,22 +490,29 @@ public final class EventChannelListener {
                 if (eventDict.get("url") != null) urlStr = String.valueOf(eventDict.get("url"));
                 if (eventDict.get("uuid") != null) uuidStr = String.valueOf(eventDict.get("uuid"));
             }
+            if (DaemonRecoveryPolicy.shouldIgnoreAltScreenEventUuid(st.altDisplayUuid, uuidStr)) {
+                log.event("RTSP_ALT_SCREEN_UUID_MISMATCH_IGNORED",
+                    "event=stopUI uuid=" + uuidStr + " expected=" + st.altDisplayUuid);
+                return;
+            }
             boolean activeNow = st.altScreenActive.get();
-            // Keep the existing type=111 stream & TCP socket alive across stopUI -> showUI
-            // (matching iOS CarPlay ScreenRestartBitstream and main-screen borrow/unborrow):
-            // pause frame emission, reset post-showUI IDR gate, and only rebuild on showUI if
-            // the peer actually closed the TCP socket while paused.
+            // Keep the type=111 cluster stream and TCP 6031 alive across stopUI (Media<->Map switch):
+            // BMW MGU emits showUI + forceKeyFrame (+3ms) on return and won't resend forceKeyFrame
             st.altScreenPaused.set(true);
+            st.clusterScene.incrementAndGet();
             st.altScreenIdrResetRequested.set(true);
             st.altScreenReopenRequested.set(false);
+            st.altScreenReSuggestPending.set(false);
             st.altScreenClosedByPeer.set(false);
             st.altScreenReconnectNotBeforeMs.set(0L);
             st.altScreenReconnectAttempts.set(0);
             st.altScreenKeyFrameRequested.set(false);
             st.altScreenShowUiReceived.set(false);
+            st.altScreenClosedByStopUi.set(true);
+            st.altScreenTornDownOnNavEnd.set(false);
             log.event("RTSP_ALT_SCREEN_STOP_UI",
-                "收到车机 stopUI：暂停仪表盘副屏地图推流并保持通道存活 (active=" + activeNow
-                    + " paused=true teardownScheduled=false"
+                "收到车机 stopUI：暂停仪表盘副屏地图推流并保持通道保活 (active=" + activeNow
+                    + " paused=true teardownScheduled=false keepAlive=true"
                     + " uuid=" + (uuidStr != null ? uuidStr : "none")
                     + " url=" + (urlStr != null ? urlStr : "none") + ")");
         } else if ("requestSiri".equals(typeObj)) {
@@ -535,6 +594,10 @@ public final class EventChannelListener {
         byte[] report = extractHidReportBytes(params);
         if (report == null && eventDict != null) {
             report = extractHidReportBytes(eventDict);
+        }
+        if (report != null && report.length > 0 && st != null) {
+            st.anyHidInputReceived = true;
+            st.videoSyncDelayBuffer.notifyUserTouch();
         }
         st.hidDecoder.onReport(pathTag, uuid, report, System.currentTimeMillis(), log, st.hidEventListener);
     }

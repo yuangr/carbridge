@@ -939,6 +939,21 @@ public final class H264VideoStreamer {
         return injectQueuedFrameFromSource(udpSock, tcpSock, host, port, width, height, source, log, cipher, false);
     }
 
+    public static int injectQueuedIdrFrameFromSource(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
+                                                     int width, int height, VideoFrameSource source,
+                                                     ProbeSession.Log log, VideoStreamCipher cipher,
+                                                     boolean stripInlineParamSets) {
+        if (source == null) return 0;
+        try {
+            java.util.List<byte[]> nals = source.pollQueuedNalUnits();
+            if (!VideoSyncDelayBuffer.isIdrAccessUnit(nals, source.isHevc())) return 0;
+            return sendAccessUnitFromSource(udpSock, tcpSock, host, port, width, height,
+                nals, source, log, cipher, stripInlineParamSets);
+        } catch (RuntimeException unavailable) {
+            return 0;
+        }
+    }
+
     public static int injectQueuedFrameFromSource(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
                                                   int width, int height, VideoFrameSource source, ProbeSession.Log log,
                                                   VideoStreamCipher cipher, boolean stripInlineParamSets) {
@@ -951,6 +966,28 @@ public final class H264VideoStreamer {
             if (nals == null || nals.isEmpty()) {
                 return 0;
             }
+            boolean useCipher = (cipher != null && cipher.matchesSocket(tcpSock));
+            byte[] avccForInline = (useCipher && !stripInlineParamSets) ? source.codecConfig() : null;
+            return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height,
+                nals, log, cipher, avccForInline, source.isHevc(), stripInlineParamSets);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Transmits a previously polled encoded access unit ({@code List<byte[]>}) through the exact
+     * same framing and encryption path as {@link #injectQueuedFrameFromSource}.
+     */
+    public static int sendAccessUnitFromSource(DatagramSocket udpSock, Socket tcpSock, InetAddress host, int port,
+                                               int width, int height, java.util.List<byte[]> nals,
+                                               VideoFrameSource source, ProbeSession.Log log,
+                                               VideoStreamCipher cipher, boolean stripInlineParamSets) {
+        if (source == null || nals == null || nals.isEmpty()) return 0;
+        if ((udpSock == null || udpSock.isClosed()) && (tcpSock == null || tcpSock.isClosed())) {
+            return 0;
+        }
+        try {
             boolean useCipher = (cipher != null && cipher.matchesSocket(tcpSock));
             byte[] avccForInline = (useCipher && !stripInlineParamSets) ? source.codecConfig() : null;
             return sendKeyFrameNalUnits(udpSock, tcpSock, host, port, width, height,

@@ -49,6 +49,92 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
     private static final int MAX_PAIRING_SCAN_NODES = 64;
     private static final int MAX_PAIRING_SCAN_DEPTH = 16;
     private static volatile CarPlayAccessibilityService activeInstance;
+
+    static boolean scrollPage(int displayId, boolean up) {
+        CarPlayAccessibilityService service = activeInstance;
+        if (service == null || displayId <= 0) return false;
+        try {
+            List<AccessibilityWindowInfo> windows = service.getWindowsOnAllDisplays().get(displayId);
+            if (windows == null) return false;
+            int action = up ? AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD : AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+            for (AccessibilityWindowInfo window : windows) {
+                if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                java.util.ArrayDeque<AccessibilityNodeInfo> queue = new java.util.ArrayDeque<>();
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) continue;
+                queue.add(root);
+                AccessibilityNodeInfo best = null;
+                long largest = 0;
+                android.graphics.Rect rect = new android.graphics.Rect();
+                int budget = 120;
+                while (!queue.isEmpty() && budget-- > 0) {
+                    AccessibilityNodeInfo node = queue.remove();
+                    if (node.isVisibleToUser() && node.isScrollable() && (node.getActions() & action) != 0) {
+                        node.getBoundsInScreen(rect);
+                        long area = (long) rect.width() * rect.height();
+                        if (area > largest) {
+                            largest = area;
+                            best = node;
+                        }
+                    }
+                    for (int index = 0; index < node.getChildCount() && queue.size() < budget; index++) {
+                        AccessibilityNodeInfo child = node.getChild(index);
+                        if (child != null) queue.add(child);
+                    }
+                }
+                if (best != null) return best.performAction(action);
+            }
+        } catch (RuntimeException ignored) {}
+        return false;
+    }
+
+    /** Finds and clicks a visible voice-assistant button on {@code displayId} (e.g. Amap mic icon). */
+    public static boolean tryClickVoiceAssistNodeOnDisplay(int displayId) {
+        CarPlayAccessibilityService service = activeInstance;
+        if (service == null || displayId <= 0) return false;
+        try {
+            List<AccessibilityWindowInfo> windows = service.getWindowsOnAllDisplays().get(displayId);
+            if (windows == null) return false;
+            for (AccessibilityWindowInfo window : windows) {
+                if (window == null || window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) continue;
+                java.util.ArrayDeque<AccessibilityNodeInfo> queue = new java.util.ArrayDeque<>();
+                queue.add(root);
+                int budget = 140;
+                while (!queue.isEmpty() && budget-- > 0) {
+                    AccessibilityNodeInfo node = queue.remove();
+                    if (node == null) continue;
+                    if (node.isVisibleToUser()) {
+                        CharSequence cd = node.getContentDescription();
+                        CharSequence tx = node.getText();
+                        String combined = ((cd != null ? cd.toString() : "") + " "
+                            + (tx != null ? tx.toString() : "")).trim();
+                        if (!combined.isEmpty() && (combined.contains("语音")
+                                || combined.contains("小德")
+                                || combined.contains("说话"))) {
+                            AccessibilityNodeInfo clickTarget = node;
+                            for (int depth = 0; depth < 3 && clickTarget != null; depth++) {
+                                if (clickTarget.isClickable()) {
+                                    if (clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                        return true;
+                                    }
+                                    break;
+                                }
+                                clickTarget = clickTarget.getParent();
+                            }
+                        }
+                    }
+                    int count = node.getChildCount();
+                    for (int i = 0; i < count && queue.size() < 140; i++) {
+                        AccessibilityNodeInfo child = node.getChild(i);
+                        if (child != null) queue.add(child);
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {}
+        return false;
+    }
     private static volatile boolean desiredForceLandscape;
     private static volatile long pairingAutoReadDeadlineMs = 0L;
     private static volatile String lastAutoSubmittedKey = "";
@@ -67,6 +153,8 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
     private static GestureDescription.StrokeDescription activeLiveStroke;
     private static Runnable pendingHoldRunnable;
     private View orientationOverlayView;
+    private View touchBlankOverlay;
+    private WindowManager touchBlankWindowManager;
 
     public static boolean isServiceEnabled() {
         return activeInstance != null;
@@ -296,6 +384,78 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
             }
         } else {
             removeOverlayOnMain(svc, log);
+        }
+    }
+
+    static boolean showTouchBlankOverlay(Runnable onDoubleTap, String reason) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicBoolean result = new java.util.concurrent.atomic.AtomicBoolean();
+            MAIN.post(() -> {
+                result.set(showTouchBlankOverlay(onDoubleTap, reason));
+                latch.countDown();
+            });
+            try {
+                return latch.await(350L, java.util.concurrent.TimeUnit.MILLISECONDS) && result.get();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        CarPlayAccessibilityService svc = activeInstance;
+        if (svc == null) return false;
+        if (svc.touchBlankOverlay != null) return true;
+        try {
+            WindowManager manager = svc.getSystemService(WindowManager.class);
+            if (manager == null || manager.getDefaultDisplay().getDisplayId() != android.view.Display.DEFAULT_DISPLAY) return false;
+            View cover = new View(svc);
+            cover.setBackgroundColor(android.graphics.Color.BLACK);
+            android.view.GestureDetector detector = new android.view.GestureDetector(svc,
+                new android.view.GestureDetector.SimpleOnGestureListener() {
+                    @Override public boolean onDown(android.view.MotionEvent event) { return true; }
+                    @Override public boolean onDoubleTap(android.view.MotionEvent event) {
+                        onDoubleTap.run();
+                        return true;
+                    }
+                });
+            cover.setOnTouchListener((view, event) -> {
+                detector.onTouchEvent(event);
+                return true;
+            });
+            WindowManager.LayoutParams params = new WindowManager.LayoutParams(-1, -1,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_SECURE,
+                PixelFormat.OPAQUE);
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            params.setFitInsetsTypes(0);
+            params.screenBrightness = 0.01f;
+            manager.addView(cover, params);
+            svc.touchBlankOverlay = cover;
+            svc.touchBlankWindowManager = manager;
+            CarDisplayController.logSessionEvent("TOUCH_BLANK_SHOW",
+                "reason=" + (reason == null ? "unknown" : reason) + " overlayVisible=true");
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    static void hideTouchBlankOverlay(String reason) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(() -> hideTouchBlankOverlay(reason));
+            return;
+        }
+        CarPlayAccessibilityService svc = activeInstance;
+        if (svc == null || svc.touchBlankOverlay == null) return;
+        try {
+            svc.touchBlankWindowManager.removeViewImmediate(svc.touchBlankOverlay);
+        } catch (RuntimeException unavailable) {
+        } finally {
+            svc.touchBlankOverlay = null;
+            svc.touchBlankWindowManager = null;
+            CarDisplayController.logSessionEvent("TOUCH_BLANK_HIDE",
+                "reason=" + (reason == null ? "unknown" : reason) + " overlayVisible=false");
         }
     }
 
@@ -624,6 +784,17 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
         logHardKeyBounded(log, "kind=hardkey action=" + label + " ok=" + ok);
     }
 
+    /** Dispatches system GLOBAL_ACTION_BACK via AccessibilityService as a fallback for video players. */
+    public static boolean performGlobalBack() {
+        CarPlayAccessibilityService svc = activeInstance;
+        if (svc == null) return false;
+        try {
+            return svc.performGlobalAction(GLOBAL_ACTION_BACK);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static void performDockActionOnMain(
             CarPlayAccessibilityService svc,
             CarPlayTouchMapper.DockAction action,
@@ -781,6 +952,7 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(Intent intent) {
+        if (activeInstance == this) hideTouchBlankOverlay("accessibility_unbind");
         removeOverlayOnMain(this, null);
         if (activeInstance == this) {
             activeInstance = null;
@@ -793,6 +965,7 @@ public final class CarPlayAccessibilityService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) hideTouchBlankOverlay("accessibility_destroy");
         removeOverlayOnMain(this, null);
         if (activeInstance == this) {
             activeInstance = null;

@@ -16,7 +16,7 @@ import java.util.List;
  */
 public final class KnobFocusNavigator {
 
-    public static final long DEFAULT_TIMEOUT_MS = 8_000L;
+    public static final long DEFAULT_TIMEOUT_MS = 5_000L;
     private static final int MIN_NODE_PX = 24;
     private static final int ROW_BAND_PX = 48;
     private static final int DEDUP_TOLERANCE_PX = 10;
@@ -89,6 +89,7 @@ public final class KnobFocusNavigator {
             FocusNode clamped = new FocusNode(cl, ct, cr, cb, n.label);
             if (clamped.width() < MIN_NODE_PX || clamped.height() < MIN_NODE_PX) continue;
             if (clamped.area() > maxNodeArea) continue;
+            if (clamped.width() > (displayW * 80) / 100) continue;
             boolean dup = false;
             for (FocusNode existing : filtered) {
                 if (existing.nearlySameBounds(clamped)) {
@@ -100,13 +101,17 @@ public final class KnobFocusNavigator {
                 filtered.add(clamped);
             }
         }
-        // Prune composite wrapper containers (e.g. bottom mini-player bars) that enclose >=2 smaller
-        // independent clickable child buttons so rotary/tilt focus lands directly on each button.
-        List<FocusNode> pruned = new ArrayList<>(filtered.size());
+        // Prune composite horizontal control bars (e.g. bottom mini-player bars or wide search strips)
+        // that enclose smaller clickable buttons, while preserving 2D video/content cards (aspect < 3:1)
+        // and pruning tiny nested sub-links (e.g. author name / avatar / overflow icon) inside them.
+        boolean[] drop = new boolean[filtered.size()];
         for (int i = 0; i < filtered.size(); i++) {
             FocusNode a = filtered.get(i);
             long aArea = a.area();
+            boolean isElongatedBar = a.height() > 0 && a.width() >= a.height() * 3;
             int containedChildren = 0;
+            boolean barEnclosesChild = false;
+            List<Integer> tinyChildIndices = null;
             for (int j = 0; j < filtered.size(); j++) {
                 if (i == j) continue;
                 FocusNode b = filtered.get(j);
@@ -116,11 +121,33 @@ public final class KnobFocusNavigator {
                         && b.bottom <= a.bottom + CONTAINER_CONTAIN_TOLERANCE_PX
                         && b.area() < (aArea * 85L) / 100L) {
                     containedChildren++;
-                    if (containedChildren >= 2) break;
+                    if (isElongatedBar && b.area() < (aArea * 65L) / 100L) {
+                        barEnclosesChild = true;
+                    }
+                    if (!isElongatedBar && b.area() < (aArea * 25L) / 100L) {
+                        if (tinyChildIndices == null) tinyChildIndices = new ArrayList<>();
+                        tinyChildIndices.add(j);
+                    }
                 }
             }
-            if (containedChildren < 2) {
-                pruned.add(a);
+            if (isElongatedBar) {
+                if (containedChildren >= 2 || barEnclosesChild) {
+                    drop[i] = true;
+                }
+            } else if (containedChildren >= 2) {
+                // Keep the 2D video/content card itself; drop tiny nested author/menu links inside it
+                // so BMW iDrive rotary focus selects the video card directly.
+                if (tinyChildIndices != null) {
+                    for (int idx : tinyChildIndices) {
+                        drop[idx] = true;
+                    }
+                }
+            }
+        }
+        List<FocusNode> pruned = new ArrayList<>(filtered.size());
+        for (int i = 0; i < filtered.size(); i++) {
+            if (!drop[i]) {
+                pruned.add(filtered.get(i));
             }
         }
         pruned.sort(new Comparator<FocusNode>() {
@@ -264,6 +291,32 @@ public final class KnobFocusNavigator {
     public static boolean shouldExitToLeftDockOnScrollUp(
             int prevActiveIndex, CarPlayTouchMapper.HardKeyAction.Type action) {
         return prevActiveIndex == 0 && action == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP;
+    }
+
+    public enum VideoKnobAction {
+        NONE,
+        PLAY_PAUSE,
+        SEEK_FORWARD,
+        SEEK_BACKWARD
+    }
+
+    public static VideoKnobAction resolveVideoPlaybackKnobAction(
+            boolean featureEnabled,
+            boolean videoPlayingInFront,
+            CarPlayTouchMapper.HardKeyAction.Type actionType) {
+        if (!featureEnabled || !videoPlayingInFront || actionType == null) {
+            return VideoKnobAction.NONE;
+        }
+        if (actionType == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_DOWN) {
+            return VideoKnobAction.SEEK_FORWARD;
+        }
+        if (actionType == CarPlayTouchMapper.HardKeyAction.Type.SCROLL_UP) {
+            return VideoKnobAction.SEEK_BACKWARD;
+        }
+        if (actionType == CarPlayTouchMapper.HardKeyAction.Type.SELECT) {
+            return VideoKnobAction.PLAY_PAUSE;
+        }
+        return VideoKnobAction.NONE;
     }
 
     private static int findDirectionalNeighbor(List<FocusNode> list, int curIdx, int dirX, int dirY) {

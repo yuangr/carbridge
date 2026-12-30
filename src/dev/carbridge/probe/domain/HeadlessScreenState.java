@@ -10,12 +10,23 @@ package dev.carbridge.probe.domain;
 public final class HeadlessScreenState {
 
     public static final long DEFAULT_DEBOUNCE_MS = 900L;
+    /**
+     * Post-restore guard window: after restoring the physical screen ON, ignore non-power-button
+     * {@code ACTION_SCREEN_OFF} broadcasts (e.g. short OEM keyguard timeouts or delayed sleep
+     * callbacks) so the panel does not immediately re-enter headless-off in a flash loop.
+     */
+    public static final long RESTORE_GUARD_MS = 4500L;
+    public static final long MAX_SLEEP_REASON_AGE_MS = 3000L;
     /** Matches {@code PowerManager.GO_TO_SLEEP_REASON_UNKNOWN / APPLICATION}. */
     public static final int SLEEP_REASON_UNKNOWN = 0;
     /** Matches {@code PowerManager.GO_TO_SLEEP_REASON_TIMEOUT}. */
     public static final int SLEEP_REASON_TIMEOUT = 2;
     /** Matches {@code PowerManager.GO_TO_SLEEP_REASON_POWER_BUTTON}. */
     public static final int SLEEP_REASON_POWER_BUTTON = 4;
+
+    public static boolean requiresTouchBlanking(String manufacturer) {
+        return manufacturer != null && "samsung".equalsIgnoreCase(manufacturer.trim());
+    }
 
     public enum Action {
         NONE,
@@ -32,6 +43,8 @@ public final class HeadlessScreenState {
     private boolean physicalScreenOff;
     private boolean hasLastTransition;
     private long lastTransitionMs;
+    private boolean hasLastRestore;
+    private long lastRestoreMs;
 
     public HeadlessScreenState() {
         this(DEFAULT_DEBOUNCE_MS);
@@ -60,16 +73,24 @@ public final class HeadlessScreenState {
         if (hasLastTransition && (nowMs - lastTransitionMs) < debounceMs) {
             return Action.NONE;
         }
+        if (!physicalScreenOff
+                && hasLastRestore
+                && (nowMs - lastRestoreMs) < RESTORE_GUARD_MS
+                && sleepReason != SLEEP_REASON_POWER_BUTTON) {
+            return Action.NONE;
+        }
         lastTransitionMs = nowMs;
         hasLastTransition = true;
         if (!physicalScreenOff) {
             physicalScreenOff = true;
             return Action.ENTER_HEADLESS_OFF;
         }
-        if (sleepReason == SLEEP_REASON_TIMEOUT) {
+        if (sleepReason != SLEEP_REASON_POWER_BUTTON) {
             return Action.REASSERT_HEADLESS_OFF;
         }
         physicalScreenOff = false;
+        hasLastRestore = true;
+        lastRestoreMs = nowMs;
         return Action.RESTORE_PHYSICAL_ON;
     }
 
@@ -78,6 +99,8 @@ public final class HeadlessScreenState {
      * independent PowerGroup and Display 0 slept/woke natively without HWC blanking).
      */
     public synchronized void onNativePhysicalScreenWake(long nowMs) {
+        hasLastRestore = true;
+        lastRestoreMs = nowMs;
         physicalScreenOff = false;
         hasLastTransition = true;
         lastTransitionMs = nowMs;
@@ -109,6 +132,32 @@ public final class HeadlessScreenState {
         return SLEEP_REASON_UNKNOWN;
     }
 
+    public static int parseRecentSleepReason(String dumpsysPowerSnippet, long eventUptimeMs) {
+        if (dumpsysPowerSnippet == null || dumpsysPowerSnippet.isEmpty() || eventUptimeMs < 0L) {
+            return SLEEP_REASON_UNKNOWN;
+        }
+        long lastSleepUptimeMs = -1L;
+        String[] lines = dumpsysPowerSnippet.split("\\r?\\n");
+        for (String raw : lines) {
+            int idx = raw.indexOf("mLastSleepTime=");
+            if (idx < 0) continue;
+            String value = raw.substring(idx + "mLastSleepTime=".length()).trim();
+            int sp = value.indexOf(' ');
+            if (sp >= 0) value = value.substring(0, sp).trim();
+            try {
+                lastSleepUptimeMs = Long.parseLong(value);
+            } catch (NumberFormatException ignored) {
+                return SLEEP_REASON_UNKNOWN;
+            }
+            break;
+        }
+        if (lastSleepUptimeMs < 0L || eventUptimeMs < lastSleepUptimeMs
+                || eventUptimeMs - lastSleepUptimeMs > MAX_SLEEP_REASON_AGE_MS) {
+            return SLEEP_REASON_UNKNOWN;
+        }
+        return parseLastSleepReason(dumpsysPowerSnippet);
+    }
+
     /** Handles an explicit in-app or notification button toggle of the physical panel. */
     public synchronized Action onManualToggle(boolean virtualDisplayActive, long nowMs) {
         if (!virtualDisplayActive) {
@@ -121,6 +170,8 @@ public final class HeadlessScreenState {
             return Action.ENTER_HEADLESS_OFF;
         }
         physicalScreenOff = false;
+        hasLastRestore = true;
+        lastRestoreMs = nowMs;
         return Action.RESTORE_PHYSICAL_ON;
     }
 
@@ -130,10 +181,17 @@ public final class HeadlessScreenState {
         physicalScreenOff = false;
         hasLastTransition = false;
         lastTransitionMs = 0L;
+        hasLastRestore = false;
+        lastRestoreMs = 0L;
         return wasOff;
     }
 
     public synchronized boolean isPhysicalScreenOff() {
         return physicalScreenOff;
+    }
+
+    /** Returns true while within the post-restore guard window after turning the physical screen ON. */
+    public synchronized boolean isInRestoreGuardWindow(long nowMs) {
+        return !physicalScreenOff && hasLastRestore && (nowMs - lastRestoreMs) < RESTORE_GUARD_MS;
     }
 }

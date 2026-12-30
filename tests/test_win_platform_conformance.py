@@ -102,6 +102,18 @@ class TestWinPlatformConformance(unittest.TestCase):
             self.assertEqual((displays[1]["widthPixels"], displays[1]["heightPixels"]), (1920, 900))
             self.assertEqual((displays[2]["widthPixels"], displays[2]["heightPixels"]), (1930, 716))
 
+    def test_ix_cluster_safe_area_preserves_main_and_hud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            platform = _make_platform(tmp)
+            original = plistlib.loads(platform._info_bplist())["displays"]
+            platform.args.ix_cluster_safe_area = True
+            displays = plistlib.loads(platform._info_bplist())["displays"]
+            self.assertEqual(displays[0], original[0])
+            self.assertEqual(displays[2], original[2])
+            self.assertEqual(displays[1]["viewAreas"][0]["safeArea"], {
+                "widthPixels": 612, "heightPixels": 526, "originXPixels": 514, "originYPixels": 192,
+            })
+
     def test_info_bplist_baseline_single_display(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             plat = _make_platform(tmp, mode="baseline")

@@ -29,10 +29,18 @@ public final class CarPlayAutomationReceiver extends BroadcastReceiver {
         Context appCtx = context.getApplicationContext();
         try {
             if (ACTION_CONNECT.equals(action)) {
+                if (!AppPreferences.loadExternalAutomationEnabled(appCtx)) {
+                    Log.i(TAG, "ACTION_CONNECT ignored: externalAutomation=false");
+                    return;
+                }
                 CarBridgeEngine.getInstance(appCtx).startPrimaryConnectHeadless("AUTOMATION_INTENT");
                 return;
             }
             if (ACTION_DISCONNECT.equals(action)) {
+                if (!AppPreferences.loadExternalAutomationEnabled(appCtx)) {
+                    Log.i(TAG, "ACTION_DISCONNECT ignored: externalAutomation=false");
+                    return;
+                }
                 CarBridgeEngine.getInstance(appCtx).cancel("USER_STOP_AUTOMATION");
                 return;
             }

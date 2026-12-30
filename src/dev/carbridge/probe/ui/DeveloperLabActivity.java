@@ -91,6 +91,9 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
     private Button debugClearBtn;
     private EditText macInput;
     private Button macClearBtn;
+    private UiTheme.SwitchRow strictAudioIsolationRow;
+    private UiTheme.SwitchRow compactAppRow;
+    private UiTheme.SwitchRow altScreenStripSpsPpsRow;
 
     private final List<BluetoothDevice> pickerDevices = new ArrayList<>();
     private boolean updatingPicker = false;
@@ -250,6 +253,37 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
         cfgCard.addView(macClearBtn);
         root.addView(cfgCard, lpMarginBottom(12));
 
+        // Diagnostic Experiment Switches Card (moved from SettingsTabView)
+        root.addView(theme.sectionTitle(this, "底层诊断与实验开关"));
+        LinearLayout diagCard = theme.m3ListCard(this);
+        compactAppRow = theme.createSwitchRow(this, "宽屏应用低分辨率对照",
+            "下次连接使用 1600×900 应用屏，地图和仪表设置不变。默认关闭。",
+            AppPreferences.compactAppDisplay(this), true);
+        compactAppRow.toggle.setOnCheckedChangeListener((button, checked) ->
+            AppPreferences.saveCompactAppDisplay(this, checked));
+        diagCard.addView(compactAppRow.root);
+        diagCard.addView(theme.divider(this));
+        strictAudioIsolationRow = theme.createSwitchRow(
+            this,
+            "严格音频隔离（开发排查）",
+            "默认关闭：仅排查独立导航音量串音时开启，一般保持默认即可",
+            AppPreferences.loadStrictAudioIsolation(this),
+            true);
+        strictAudioIsolationRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveStrictAudioIsolation(this, checked));
+        altScreenStripSpsPpsRow = theme.createSwitchRow(
+            this,
+            "仪表盘副屏过滤内联 SPS/PPS（开发排查）",
+            "默认关闭：仅排查非宝马车机副屏黑屏时对照使用，宝马车机请保持关闭",
+            AppPreferences.loadAltScreenStripSpsPps(this),
+            true);
+        altScreenStripSpsPpsRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveAltScreenStripSpsPps(this, checked));
+        diagCard.addView(strictAudioIsolationRow.root);
+        diagCard.addView(theme.divider(this));
+        diagCard.addView(altScreenStripSpsPpsRow.root);
+        root.addView(diagCard, lpMarginBottom(12));
+
         // Device & Core Probes Card
         root.addView(theme.sectionTitle(this, "目标设备与核心探测"));
         LinearLayout coreCard = theme.card(this, 14);
@@ -400,8 +434,11 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
         debugHostInput.setEnabled(!busy);
         debugFillBtn.setEnabled(!busy);
         debugClearBtn.setEnabled(!busy);
+        if (compactAppRow != null) compactAppRow.toggle.setEnabled(!busy);
         macInput.setEnabled(!busy);
         macClearBtn.setEnabled(!busy);
+        if (strictAudioIsolationRow != null) strictAudioIsolationRow.toggle.setEnabled(!busy);
+        if (altScreenStripSpsPpsRow != null) altScreenStripSpsPpsRow.toggle.setEnabled(!busy);
         checkBtn.setEnabled(!busy);
         refreshBtn.setEnabled(!busy);
         wifiProbeBtn.setEnabled(!busy);

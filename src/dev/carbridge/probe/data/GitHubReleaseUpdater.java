@@ -138,6 +138,7 @@ public final class GitHubReleaseUpdater {
             parentDir.mkdirs();
         }
         File tempFile = new File(parentDir, UpdateApkProvider.APK_FILE_NAME + ".part");
+        File verifyFile = new File(parentDir, "carbridge-update.verify.apk");
         try {
             conn = openHttpsWithRedirects(startUrl);
             int code = conn.getResponseCode();
@@ -198,22 +199,32 @@ public final class GitHubReleaseUpdater {
                 MAIN.post(() -> callback.onFailed("下载内容不是有效的 APK 安装包，请改用浏览器下载"));
                 return;
             }
-            if (!hasMatchingSigningCertificate(appCtx, tempFile)) {
+            // Rename to a .apk suffix before PackageManager archive inspection for OEM compatibility.
+            if (verifyFile.exists()) {
+                verifyFile.delete();
+            }
+            if (!tempFile.renameTo(verifyFile)) {
                 tempFile.delete();
+                MAIN.post(() -> callback.onFailed("准备校验安装包失败，请检查存储空间"));
+                return;
+            }
+            if (!hasMatchingSigningCertificate(appCtx, verifyFile)) {
+                verifyFile.delete();
                 MAIN.post(() -> callback.onFailed("安装包签名校验未通过，请改用浏览器下载"));
                 return;
             }
             if (finalFile.exists()) {
                 finalFile.delete();
             }
-            if (!tempFile.renameTo(finalFile)) {
-                tempFile.delete();
+            if (!verifyFile.renameTo(finalFile)) {
+                verifyFile.delete();
                 MAIN.post(() -> callback.onFailed("保存安装包失败，请检查存储空间"));
                 return;
             }
             MAIN.post(() -> callback.onCompleted(finalFile));
         } catch (Throwable t) {
             tempFile.delete();
+            verifyFile.delete();
             if (!cancelled.get()) {
                 MAIN.post(() -> callback.onFailed("下载中断，请检查网络后重试或改用浏览器下载"));
             }
@@ -271,7 +282,7 @@ public final class GitHubReleaseUpdater {
     private static byte[] primarySignerSha256(PackageInfo info) {
         if (info == null) return null;
         SigningInfo si = info.signingInfo;
-        if (si == null) return null;
+        if (si == null || si.hasMultipleSigners()) return null;
         Signature[] signers = si.getApkContentsSigners();
         if (signers == null || signers.length == 0 || signers[0] == null) {
             return null;

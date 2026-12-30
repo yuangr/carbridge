@@ -56,7 +56,13 @@ final class ProVoipDuplexBridge {
         return false;
     }
 
+    boolean configure(boolean enabled, int sampleRate, String[] packages) {
+        return false;
+    }
+
     void setWechatCallHint(boolean incoming, boolean ongoing) {}
+
+    void setWechatCallHint(boolean incoming, boolean ongoing, String hintPkg) {}
 
     void onModeNormal() {}
 

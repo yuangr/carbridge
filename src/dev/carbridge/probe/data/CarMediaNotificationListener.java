@@ -15,6 +15,7 @@ import dev.carbridge.probe.domain.AppCatalog;
 import dev.carbridge.probe.domain.Iap2RouteGuidanceHelper;
 import dev.carbridge.probe.domain.MediaControlPolicy;
 import dev.carbridge.probe.domain.MusicLyricsHelper;
+import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.VoipCallAudioPolicy;
 
 import java.util.ArrayList;
@@ -47,6 +48,7 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
         Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle();
     private static volatile CarMediaNotificationListener activeInstance;
     private static volatile String activeWechatCallNotifKey = null;
+    private static volatile String activeIncomingCallNotifKey = null;
     private static volatile VoipCallAudioPolicy.WechatNotifState lastWechatNotifState =
         VoipCallAudioPolicy.WechatNotifState.NONE;
 
@@ -151,15 +153,54 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
         maybeExtractAmapTrafficLight(sbn);
         maybeExtractAmapNavigationGuidance(sbn);
         maybeUpdateWechatCallHint(sbn, false);
+        maybeHandleIncomingCallNotification(sbn, false);
         if (isMediaOrLyricNotification(sbn)) {
             CarMediaSessionTracker.notifyChanged();
         }
         maybeSampleAmapNavigationNotification(sbn);
     }
 
+    private static void maybeHandleIncomingCallNotification(StatusBarNotification sbn, boolean removed) {
+        if (sbn == null || !CarDisplayController.isVirtualDisplaySessionMounted()) return;
+        String key = sbn.getKey();
+        if (removed) {
+            if (key != null && key.equals(activeIncomingCallNotifKey)) {
+                activeIncomingCallNotifKey = null;
+                dev.carbridge.probe.domain.StreamSetupProbe.requestIncomingRingtoneStop("call_notif_removed");
+            }
+            return;
+        }
+        Notification n = sbn.getNotification();
+        if (n == null) return;
+        Bundle extras = n.extras;
+        int callStyleType = extras != null ? extras.getInt(Notification.EXTRA_CALL_TYPE, 0) : 0;
+        String channelId = n.getChannelId() != null ? n.getChannelId() : "";
+        boolean ongoing = sbn.isOngoing() || (n.flags & Notification.FLAG_ONGOING_EVENT) != 0;
+        boolean insistent = (n.flags & Notification.FLAG_INSISTENT) != 0;
+        boolean isIncomingCall = VoipCallAudioPolicy.isIncomingCallNotification(
+            n.category,
+            callStyleType,
+            n.fullScreenIntent != null,
+            insistent,
+            ongoing,
+            channelId);
+        if (isIncomingCall) {
+            activeIncomingCallNotifKey = key;
+            CarPlaySessionService.wakeScreenForIncomingCall("call_notif");
+            if (!dev.carbridge.probe.domain.StreamSetupProbe.isTelephonyActive()
+                    && !CarPlayTelephonyBridge.isInCallOrCommunicationModeNow()
+                    && !CarPlayTelephonyBridge.isBluetoothHfpScoActiveNow()) {
+                dev.carbridge.probe.domain.StreamSetupProbe.requestIncomingRingtoneStart("call_notif");
+            }
+        } else if (key != null && key.equals(activeIncomingCallNotifKey)) {
+            activeIncomingCallNotifKey = null;
+            dev.carbridge.probe.domain.StreamSetupProbe.requestIncomingRingtoneStop("call_notif_updated_non_incoming");
+        }
+    }
+
     private static void maybeUpdateWechatCallHint(StatusBarNotification sbn, boolean removed) {
         if (sbn == null
-                || !AppCatalog.PKG_WECHAT.equals(sbn.getPackageName())
+                || !AppCatalog.isKnownVoipPackage(sbn.getPackageName())
                 || !VoipCallAudioPolicy.supportsVoipDuplexRedirect(Build.VERSION.SDK_INT)) {
             return;
         }
@@ -168,7 +209,7 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
             if (key != null && key.equals(activeWechatCallNotifKey)) {
                 activeWechatCallNotifKey = null;
                 lastWechatNotifState = VoipCallAudioPolicy.WechatNotifState.NONE;
-                CarDisplayController.setWechatCallHintAsync(false, false);
+                CarDisplayController.setWechatCallHintAsync(false, false, "");
             }
             return;
         }
@@ -179,8 +220,9 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
         boolean ongoing = sbn.isOngoing() || (n.flags & Notification.FLAG_ONGOING_EVENT) != 0;
         boolean insistent = (n.flags & Notification.FLAG_INSISTENT) != 0;
         VoipCallAudioPolicy.WechatNotifState state =
-            VoipCallAudioPolicy.classifyWechatCallNotification(
-                AppCatalog.PKG_WECHAT,
+            VoipCallAudioPolicy.classifyVoipCallNotification(
+                sbn.getPackageName(),
+                RtspRunState.enabledVoipPackages,
                 n.category,
                 n.getChannelId(),
                 ongoing,
@@ -192,12 +234,13 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
                 lastWechatNotifState = state;
                 CarDisplayController.setWechatCallHintAsync(
                     state == VoipCallAudioPolicy.WechatNotifState.INCOMING,
-                    state == VoipCallAudioPolicy.WechatNotifState.ONGOING);
+                    state == VoipCallAudioPolicy.WechatNotifState.ONGOING,
+                    sbn.getPackageName());
             }
         } else if (key != null && key.equals(activeWechatCallNotifKey)) {
             activeWechatCallNotifKey = null;
             lastWechatNotifState = VoipCallAudioPolicy.WechatNotifState.NONE;
-            CarDisplayController.setWechatCallHintAsync(false, false);
+            CarDisplayController.setWechatCallHintAsync(false, false, "");
         }
     }
 
@@ -362,6 +405,7 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
         if (activeInstance == null) activeInstance = this;
         if (sbn != null) {
             maybeUpdateWechatCallHint(sbn, true);
+            maybeHandleIncomingCallNotification(sbn, true);
             String pkg = sbn.getPackageName();
             Notification n = sbn.getNotification();
             boolean wasOngoing = sbn.isOngoing()

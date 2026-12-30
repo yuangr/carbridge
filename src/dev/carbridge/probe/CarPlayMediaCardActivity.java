@@ -397,8 +397,7 @@ public final class CarPlayMediaCardActivity extends Activity
         screenPowerBtn.setFocusable(true);
         screenPowerBtn.setBackground(createInteractiveBg(BG_ELEVATED, BG_PRESSED, 20));
         screenPowerBtn.setOnClickListener(v -> {
-            boolean nextOff = !CarDisplayController.isPhysicalScreenOff();
-            CarDisplayController.setPhysicalScreenOff(nextOff);
+            dev.carbridge.probe.data.CarPlaySessionService.togglePhoneScreenOff(this);
             refreshAllState();
         });
         bottomRow.addView(screenPowerBtn, new LinearLayout.LayoutParams(0, dp(76), 1f));

@@ -291,25 +291,36 @@ public final class AppsTabView extends LinearLayout {
 
     private void showDockSlotPickerSheet(int targetRank) {
         List<String> whitelist = CarDisplayController.loadWhitelistPackages(ctx);
+        Set<String> whitelistSet = new LinkedHashSet<>(whitelist);
         List<LoadedApp> candidates = new ArrayList<>();
         for (String pkg : whitelist) {
             LoadedApp la = appByPkg.get(pkg);
             if (la != null) candidates.add(la);
         }
+        List<LoadedApp> extraInstalled = new ArrayList<>();
+        for (LoadedApp la : allApps) {
+            if (!whitelistSet.contains(la.entry.packageName)) {
+                extraInstalled.add(la);
+            }
+        }
+        candidates.addAll(extraInstalled);
         if (candidates.isEmpty()) {
-            Toast.makeText(ctx, "请先勾选至少 1 个车载应用", Toast.LENGTH_SHORT).show();
+            Toast.makeText(ctx, "尚未加载到可固定的应用", Toast.LENGTH_SHORT).show();
             return;
         }
         String[] labels = new String[candidates.size()];
         for (int i = 0; i < candidates.size(); i++) {
-            labels[i] = candidates.get(i).entry.label;
+            LoadedApp la = candidates.get(i);
+            labels[i] = whitelistSet.contains(la.entry.packageName)
+                ? la.entry.label
+                : (la.entry.label + "（自动加入白名单）");
         }
-        int selected = targetRank < candidates.size() ? targetRank : 0;
+        int selected = targetRank < whitelist.size() ? targetRank : 0;
         BottomSheetDialogHelper.showSingleChoice(
             ctx,
             theme,
             targetRank == 0 ? "更换左屏主卡快捷应用" : "更换右屏副卡快捷应用",
-            "从已加入车机白名单的应用中选择（将固定在左侧 Dock 槽位 " + (targetRank + 1) + "）",
+            "可直接从全部已安装应用中选择（将固定在左侧 Dock 槽位 " + (targetRank + 1) + "）",
             labels,
             selected,
             which -> assignAppToSlot(candidates.get(which).entry.packageName, targetRank));

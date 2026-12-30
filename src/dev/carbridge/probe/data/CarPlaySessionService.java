@@ -44,13 +44,27 @@ public final class CarPlaySessionService extends Service {
     public static final String ACTION_STOP = "dev.carbridge.probe.SESSION_STOP";
     public static final String ACTION_STOP_SESSION = "dev.carbridge.probe.SESSION_STOP_FROM_NOTIF";
     public static final String ACTION_TOGGLE_PHONE_SCREEN = "dev.carbridge.probe.TOGGLE_PHONE_SCREEN";
+    public static final String ACTION_REFRESH_DISPLAY = "dev.carbridge.probe.REFRESH_DISPLAY";
     public static final String EXTRA_STATUS_TEXT = "status_text";
     public static final String EXTRA_KEEP_DISPLAY_AWAKE = "keep_display_awake";
 
     private static final String CHANNEL_ID = "carbridge_session";
     private static final int NOTIFICATION_ID = 4202;
+    private static final long LOCKSCREEN_VD_KEEPALIVE_MS = 4000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable lockscreenVdKeepAliveTask = new Runnable() {
+        @Override
+        public void run() {
+            // Only pulse keepalive on an independent display group; pulsing KEYCODE_UNKNOWN on
+            // shared DisplayGroup 0 wakes Display 0 and causes phone screen flashes.
+            if (!sPhysicalScreenOff || !independentPowerGroupMode || !CarDisplayController.isVirtualDisplayActive()) {
+                return;
+            }
+            CarDisplayController.injectKeepAliveKeyOnDisplay();
+            mainHandler.postDelayed(this, LOCKSCREEN_VD_KEEPALIVE_MS);
+        }
+    };
     private final HeadlessScreenState screenState = new HeadlessScreenState();
     private static final ExecutorService SCREEN_POWER_EXEC = Executors.newSingleThreadExecutor();
     private PowerManager.WakeLock wakeLock;
@@ -65,6 +79,23 @@ public final class CarPlaySessionService extends Service {
     private volatile boolean independentPowerGroupMode = false;
     private static volatile boolean sPhysicalScreenOff = false;
     private static volatile CarPlaySessionService activeInstance;
+    private boolean touchBlankOverlayVisible;
+    private volatile long touchBlankRequest;
+
+    static boolean usesTouchBlanking() {
+        return HeadlessScreenState.requiresTouchBlanking(Build.MANUFACTURER);
+    }
+
+    static void recoverTouchBlanking() {
+        CarPlaySessionService service = activeInstance;
+        if (service != null) {
+            service.mainHandler.post(() -> {
+                if (activeInstance == service && !service.isPhoneInteractive()) {
+                    service.handleSamsungNativeSleep(SystemClock.uptimeMillis());
+                }
+            });
+        }
+    }
 
     public static boolean isPhysicalScreenOff() {
         return sPhysicalScreenOff;
@@ -77,6 +108,9 @@ public final class CarPlaySessionService extends Service {
             String act = intent.getAction();
             if (Intent.ACTION_USER_PRESENT.equals(act)) {
                 CarDisplayController.onUserUnlockedForFrameRecovery();
+                if (usesTouchBlanking()) {
+                    if (sPhysicalScreenOff) restoreSamsungScreen(false);
+                } else if (screenState.isPhysicalScreenOff()) restoreFromUser();
                 if (DaemonRecoveryPolicy.shouldReleaseHeadlessWakeLockOnUserPresent(screenState.isPhysicalScreenOff())) {
                     try {
                         SCREEN_POWER_EXEC.execute(() -> CarDisplayController.setHeadlessWakeLock(false));
@@ -89,10 +123,23 @@ public final class CarPlaySessionService extends Service {
                         && BuiltinAdbEngine.isPaired(context)) {
                     BuiltinAdbEngine.maybeAutoActivateInBackground(context, false);
                 }
+                if (CarDisplayController.isVirtualDisplaySessionMounted()
+                        && AppPreferences.loadAutoResumeMusic(context)
+                        && CarMediaSessionTracker.consumePendingUnlockAutoResume()) {
+                    final Context appCtx = context.getApplicationContext();
+                    new Thread(() -> {
+                        String route = CarMediaSessionTracker.autoResumePlayback(appCtx);
+                        CarDisplayController.logSessionEvent("AUTO_RESUME_MUSIC_ON_UNLOCK", "route=" + route);
+                    }, "CarBridge-UnlockAutoResume").start();
+                }
                 return;
             }
             if (Intent.ACTION_SCREEN_ON.equals(act)) {
                 CarDisplayController.onUserUnlockedForFrameRecovery();
+                if (usesTouchBlanking()) {
+                    if (!touchBlankOverlayVisible && sPhysicalScreenOff) restoreSamsungScreen(false);
+                    return;
+                }
                 if (independentPowerGroupMode) {
                     independentPowerGroupMode = false;
                     sPhysicalScreenOff = false;
@@ -109,27 +156,28 @@ public final class CarPlaySessionService extends Service {
                     refreshNotificationOnMain("车机独立虚拟屏推流中 · 支持熄屏保持");
                     return;
                 }
-                if (sPhysicalScreenOff && screenState.isPhysicalScreenOff()
-                        && CarDisplayController.isVirtualDisplayActive()
-                        && CarDisplayController.isDaemonConnected()) {
-                    maybeReassertPhysicalScreenOff(null);
+                if (screenState.isPhysicalScreenOff() && SystemClock.elapsedRealtime() - lastBlankStarted > 1500L) {
+                    restoreFromUser();
                 }
                 return;
             }
             if (!Intent.ACTION_SCREEN_OFF.equals(act)) return;
             CarDisplayController.onScreenLockedForFrameRecovery();
+            if (usesTouchBlanking()) {
+                handleSamsungNativeSleep(SystemClock.uptimeMillis());
+                return;
+            }
             if (CarDisplayController.isVirtualDisplaySessionMounted()
                     && !CarDisplayController.isVirtualDisplayActive()) {
                 CarDisplayController.triggerRecoveryIfNeeded();
                 return;
             }
             final long eventNowMs = SystemClock.elapsedRealtime();
+            final long eventUptimeMs = SystemClock.uptimeMillis();
             try {
                 SCREEN_POWER_EXEC.execute(() -> {
                     boolean vdActive = CarDisplayController.isVirtualDisplayActive();
-                    int sleepReason = screenState.isPhysicalScreenOff()
-                        ? CarDisplayController.getLastSleepReason()
-                        : HeadlessScreenState.SLEEP_REASON_UNKNOWN;
+                    int sleepReason = CarDisplayController.getLastSleepReason(eventUptimeMs);
                     HeadlessScreenState.Action action = screenState.onSystemScreenOff(
                         vdActive, eventNowMs, sleepReason);
                     if (action == HeadlessScreenState.Action.NONE) return;
@@ -228,6 +276,13 @@ public final class CarPlaySessionService extends Service {
             handleManualToggleOnMain();
             return START_NOT_STICKY;
         }
+        if (ACTION_REFRESH_DISPLAY.equals(action)) {
+            CarDisplayController.requestVideoSyncFrame("notif_refresh");
+            dev.carbridge.probe.domain.StreamSetupProbe.requestDisplayAndClusterRefresh("notif_refresh");
+            AmapLinkNavTracker.onAmapAppLaunched(getApplicationContext());
+            CarDisplayController.logSessionEvent("NOTIF_DISPLAY_REFRESH", "triggered=true");
+            return START_NOT_STICKY;
+        }
 
         activeInstance = this;
         registerScreenOffReceiverIfNeeded();
@@ -259,6 +314,7 @@ public final class CarPlaySessionService extends Service {
 
     @Override
     public void onDestroy() {
+        mainHandler.removeCallbacks(lockscreenVdKeepAliveTask);
         if (activeInstance == this) activeInstance = null;
         restoreScreenIfNeededAndUnregister();
         releaseLocks();
@@ -266,13 +322,188 @@ public final class CarPlaySessionService extends Service {
         super.onDestroy();
     }
 
+    public static void notifyFakeScreenOffDismissed() {
+        CarPlaySessionService svc = activeInstance;
+        if (svc != null) {
+            svc.mainHandler.post(() -> {
+                sPhysicalScreenOff = false;
+                svc.syncDisplayWakeLock();
+                CarDisplayController.notifyExternalStateChanged();
+                svc.refreshNotificationOnMain("车机独立虚拟屏推流中 · 支持熄屏保持");
+            });
+        } else {
+            sPhysicalScreenOff = false;
+        }
+    }
+
+    private volatile long lastBlankStarted;
+
+    /** Dismisses OLED touch-blank / fake-screen-off overlay and wakes the phone for incoming calls. */
+    public static void wakeScreenForIncomingCall(String reason) {
+        final CarPlaySessionService svc = activeInstance;
+        if (svc == null) return;
+        svc.mainHandler.post(() -> {
+            if (activeInstance != svc) return;
+            boolean needWake = svc.touchBlankOverlayVisible
+                || sPhysicalScreenOff
+                || CarDisplayController.isPhysicalScreenOff()
+                || !svc.isPhoneInteractive();
+            if (!needWake) return;
+            if (svc.usesTouchBlanking()) {
+                svc.restoreSamsungScreen(true);
+            } else if (dev.carbridge.probe.ui.FakeScreenOffActivity.isRunning()) {
+                dev.carbridge.probe.ui.FakeScreenOffActivity.dismissIfRunning();
+                sPhysicalScreenOff = false;
+                svc.syncDisplayWakeLock();
+                CarDisplayController.notifyExternalStateChanged();
+                if (!svc.isPhoneInteractive()) {
+                    CarDisplayController.wakeUpDevice();
+                }
+            } else {
+                svc.restoreFromUser();
+            }
+            CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
+                "action=INCOMING_CALL_WAKE reason=" + (reason != null ? reason : "unknown"));
+        });
+    }
+
+    private boolean isPhoneInteractive() {
+        PowerManager manager = getSystemService(PowerManager.class);
+        return manager != null && manager.isInteractive();
+    }
+
+    private void handleSamsungNativeSleep(long eventUptimeMs) {
+        if (activeInstance != this || !CarDisplayController.isVirtualDisplaySessionMounted()) return;
+        final long request = ++touchBlankRequest;
+        final boolean overlayWasVisible = touchBlankOverlayVisible;
+        sPhysicalScreenOff = true;
+        syncDisplayWakeLock();
+        CarDisplayController.notifyExternalStateChanged();
+        SCREEN_POWER_EXEC.execute(() -> {
+            int reason = overlayWasVisible ? HeadlessScreenState.SLEEP_REASON_POWER_BUTTON
+                : CarDisplayController.getLastSleepReason(eventUptimeMs);
+            int mode = overlayWasVisible ? CarDisplayProtocol.WAKE_MODE_SHARED_TOUCH_REQUIRED
+                : CarDisplayController.wakeUpVirtualDisplay();
+            mainHandler.post(() -> {
+                if (activeInstance != this || touchBlankRequest != request || !sPhysicalScreenOff) return;
+                if (overlayWasVisible) {
+                    restoreSamsungScreen(true);
+                } else if (mode == CarDisplayProtocol.WAKE_MODE_INDEPENDENT_GROUP) {
+                    CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION", "action=NATIVE_SLEEP mode=independent_group");
+                    refreshNotificationOnMain("手机系统息屏 · 车机独立屏保持运行");
+                } else {
+                    showSamsungTouchBlank(true, "shared_group_wake");
+                }
+            });
+        });
+    }
+
+    private void showSamsungTouchBlank(boolean wakeSharedGroup, String reason) {
+        final long request = ++touchBlankRequest;
+        touchBlankOverlayVisible = CarPlayAccessibilityService.showTouchBlankOverlay(
+            () -> restoreSamsungScreen(false), reason);
+        sPhysicalScreenOff = touchBlankOverlayVisible || wakeSharedGroup;
+        syncDisplayWakeLock();
+        CarDisplayController.notifyExternalStateChanged();
+        if (!touchBlankOverlayVisible) {
+            CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION", "action=TOUCH_BLANK_UNAVAILABLE");
+            refreshNotificationOnMain(wakeSharedGroup
+                ? "手机系统息屏 · 启用 CarBridge 无障碍以保持投屏"
+                : "未能熄屏 · 请启用 CarBridge 无障碍后重试");
+            return;
+        }
+        SCREEN_POWER_EXEC.execute(() -> {
+            if (activeInstance != this || touchBlankRequest != request) return;
+            CarDisplayController.setHeadlessWakeLock(true);
+            boolean woke = !wakeSharedGroup || CarDisplayController.wakeUpDevice();
+            CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
+                "action=TOUCH_BLANK sharedWake=" + wakeSharedGroup + " ok=" + woke);
+        });
+        refreshNotificationOnMain("手机黑屏 · 双击手机屏幕或点亮屏恢复");
+    }
+
+    private void restoreSamsungScreen(boolean wakeIfAsleep) {
+        final long request = ++touchBlankRequest;
+        CarPlayAccessibilityService.hideTouchBlankOverlay(wakeIfAsleep ? "wake_request" : "double_tap");
+        touchBlankOverlayVisible = false;
+        sPhysicalScreenOff = false;
+        screenState.onNativePhysicalScreenWake(SystemClock.elapsedRealtime());
+        syncDisplayWakeLock();
+        CarDisplayController.notifyExternalStateChanged();
+        SCREEN_POWER_EXEC.execute(() -> {
+            if (activeInstance != this || touchBlankRequest != request) return;
+            if (CarDisplayController.isPhysicalScreenOff()) {
+                CarDisplayController.setPhysicalScreenOff(false);
+            } else if (wakeIfAsleep && !isPhoneInteractive()) {
+                CarDisplayController.wakeUpDevice();
+            }
+            CarDisplayController.setHeadlessWakeLock(false);
+            CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION", "action=TOUCH_OR_NATIVE_RESTORE");
+        });
+        refreshNotificationOnMain("车机独立虚拟屏推流中 · 支持熄屏保持");
+    }
+
+    private void restoreFromUser() {
+        sPhysicalScreenOff = false;
+        screenState.onNativePhysicalScreenWake(SystemClock.elapsedRealtime());
+        mainHandler.removeCallbacks(lockscreenVdKeepAliveTask);
+        SCREEN_POWER_EXEC.execute(() -> {
+            if (activeInstance == this && !screenState.isPhysicalScreenOff()) {
+                executeHeadlessAction(HeadlessScreenState.Action.RESTORE_PHYSICAL_ON, true, 0);
+            }
+        });
+    }
+
     private void handleManualToggleOnMain() {
+        if (usesTouchBlanking()) {
+            if (sPhysicalScreenOff || !isPhoneInteractive() || CarDisplayController.isPhysicalScreenOff()) {
+                restoreSamsungScreen(true);
+            } else if (CarDisplayController.isVirtualDisplaySessionMounted()) {
+            showSamsungTouchBlank(false, "manual_toggle");
+            }
+            return;
+        }
+        if (screenState.isPhysicalScreenOff() || CarDisplayController.isPhysicalScreenOff()) {
+            restoreFromUser();
+            return;
+        }
+        if (AppPreferences.loadFakeScreenOffMode(this)) {
+            if (!CarDisplayController.isVirtualDisplayActive()) {
+                dev.carbridge.probe.ui.FakeScreenOffActivity.dismissIfRunning();
+                sPhysicalScreenOff = false;
+                return;
+            }
+            if (dev.carbridge.probe.ui.FakeScreenOffActivity.isRunning()) {
+                dev.carbridge.probe.ui.FakeScreenOffActivity.dismissIfRunning();
+                sPhysicalScreenOff = false;
+                syncDisplayWakeLock();
+                CarDisplayController.notifyExternalStateChanged();
+                refreshNotificationOnMain("车机独立虚拟屏推流中 · 支持熄屏保持");
+            } else {
+                sPhysicalScreenOff = true;
+                syncDisplayWakeLock();
+                dev.carbridge.probe.ui.FakeScreenOffActivity.launch(this);
+                CarDisplayController.notifyExternalStateChanged();
+                refreshNotificationOnMain("纯黑假息屏运行中 · 双击手机屏幕或点下方恢复");
+            }
+            return;
+        }
+        boolean deviceAsleep = false;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            deviceAsleep = (pm != null && !pm.isInteractive());
+        } catch (Throwable ignored) {}
         HeadlessScreenState.Action toggleAction = screenState.onManualToggle(
             CarDisplayController.isVirtualDisplayActive(), SystemClock.elapsedRealtime());
-        if (toggleAction != HeadlessScreenState.Action.NONE) {
+        if (deviceAsleep && toggleAction != HeadlessScreenState.Action.RESTORE_PHYSICAL_ON) {
+            screenState.onNativePhysicalScreenWake(SystemClock.elapsedRealtime());
+            toggleAction = HeadlessScreenState.Action.RESTORE_PHYSICAL_ON;
+        }
+        final HeadlessScreenState.Action finalAction = toggleAction;
+        if (finalAction != HeadlessScreenState.Action.NONE) {
             try {
                 SCREEN_POWER_EXEC.execute(() -> executeHeadlessAction(
-                    toggleAction, true, HeadlessScreenState.SLEEP_REASON_UNKNOWN));
+                    finalAction, true, HeadlessScreenState.SLEEP_REASON_UNKNOWN));
             } catch (Throwable ignored) {}
         }
     }
@@ -305,7 +536,12 @@ public final class CarPlaySessionService extends Service {
         toggleScreen.setAction(ACTION_TOGGLE_PHONE_SCREEN);
         PendingIntent togglePi = PendingIntent.getService(
             this, 2, toggleScreen, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        String toggleLabel = screenState.isPhysicalScreenOff() ? "点亮手机屏" : "熄灭手机屏";
+        String toggleLabel = sPhysicalScreenOff ? "点亮手机屏" : "熄灭手机屏";
+
+        Intent refreshDisplay = new Intent(this, CarPlaySessionService.class);
+        refreshDisplay.setAction(ACTION_REFRESH_DISPLAY);
+        PendingIntent refreshPi = PendingIntent.getService(
+            this, 3, refreshDisplay, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
         int smallIconRes = getResources().getIdentifier("ic_stat_carbridge", "drawable", getPackageName());
         return new Notification.Builder(this, CHANNEL_ID)
@@ -316,6 +552,7 @@ public final class CarPlaySessionService extends Service {
             .setContentIntent(openPi)
             .addAction(new Notification.Action.Builder(null, "停止投屏", stopPi).build())
             .addAction(new Notification.Action.Builder(null, toggleLabel, togglePi).build())
+            .addAction(new Notification.Action.Builder(null, "刷新画面", refreshPi).build())
             .build();
     }
 
@@ -343,6 +580,7 @@ public final class CarPlaySessionService extends Service {
     }
 
     private void registerDisplayGuardIfNeeded() {
+        if (usesTouchBlanking()) return;
         if (displayListenerRegistered) return;
         try {
             DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -401,6 +639,10 @@ public final class CarPlaySessionService extends Service {
     }
 
     private void restoreScreenIfNeededAndUnregister() {
+        ++touchBlankRequest;
+        touchBlankOverlayVisible = false;
+        if (usesTouchBlanking()) CarPlayAccessibilityService.hideTouchBlankOverlay("session_stop");
+        dev.carbridge.probe.ui.FakeScreenOffActivity.dismissIfRunning();
         unregisterScreenOffReceiver();
         AmapAutoNavTracker.unregister(getApplicationContext());
         AmapLinkNavTracker.unregister(getApplicationContext());
@@ -408,7 +650,6 @@ public final class CarPlaySessionService extends Service {
         keepDisplayAwake = false;
         independentPowerGroupMode = false;
         sPhysicalScreenOff = false;
-        CarDisplayController.restoreCarPlayVolume(null);
         CarDisplayController.notifyExternalStateChanged();
         boolean wasOff = screenState.onSessionStopped();
         final int stopGen = CarDisplayController.getSessionGeneration();
@@ -421,7 +662,7 @@ public final class CarPlaySessionService extends Service {
                 }
                 CarDisplayController.setHeadlessWakeLock(false);
                 if (wasOff) {
-                    CarDisplayController.setPhysicalScreenOff(false);
+                    CarDisplayController.restorePanelOnDetach();
                 }
             });
         } catch (Throwable ignored) {}
@@ -438,6 +679,8 @@ public final class CarPlaySessionService extends Service {
                 CarDisplayController.triggerRecoveryIfNeeded();
                 return;
             }
+            if (!screenState.isPhysicalScreenOff() || activeInstance != this) return;
+            lastBlankStarted = SystemClock.elapsedRealtime();
             sPhysicalScreenOff = true;
             syncDisplayWakeLock();
             lastDisplayGuardMs = SystemClock.elapsedRealtime();
@@ -520,10 +763,13 @@ public final class CarPlaySessionService extends Service {
                     + " mode=" + modeLabel + " sleepReason=" + sleepReason
                     + " ok=true proto=" + CarDisplayController.getDaemonProtocolVersion());
             CarDisplayController.notifyExternalStateChanged();
+            mainHandler.removeCallbacks(lockscreenVdKeepAliveTask);
+            mainHandler.postDelayed(lockscreenVdKeepAliveTask, LOCKSCREEN_VD_KEEPALIVE_MS);
             refreshNotificationOnMain(manual
                 ? "手机已熄屏 · 车机虚拟屏保持运行（再按电源键或点下方恢复）"
                 : "手机已熄屏 · 车机虚拟屏保持运行（再按电源键恢复手机屏）");
         } else if (action == HeadlessScreenState.Action.RESTORE_PHYSICAL_ON) {
+            mainHandler.removeCallbacks(lockscreenVdKeepAliveTask);
             boolean keyguardLocked = isKeyguardLockedSafe();
             independentPowerGroupMode = false;
             sPhysicalScreenOff = false;
@@ -534,10 +780,11 @@ public final class CarPlaySessionService extends Service {
             } else {
                 CarDisplayController.setHeadlessWakeLock(false);
             }
-            if (DaemonRecoveryPolicy.shouldWakeDeviceOnRestore(manual, keyguardLocked)) {
+            if (manual || DaemonRecoveryPolicy.shouldWakeDeviceOnRestore(manual, keyguardLocked)) {
                 CarDisplayController.wakeUpDevice();
             }
-            CarDisplayController.setPhysicalScreenOff(false);
+            boolean restored = CarDisplayController.setPhysicalScreenOff(false);
+            CarDisplayController.logSessionEvent("PANEL_RESTORE", "ok=" + restored + " manual=" + manual);
             CarDisplayController.logSessionEvent("HEADLESS_SCREEN_ACTION",
                 "action=RESTORE_PHYSICAL_ON manual=" + manual
                     + " sleepReason=" + sleepReason
@@ -609,7 +856,8 @@ public final class CarPlaySessionService extends Service {
     @SuppressWarnings("deprecation")
     private synchronized void syncDisplayWakeLock() {
         try {
-            boolean needAwake = keepDisplayAwake || sPhysicalScreenOff;
+            boolean needAwake = usesTouchBlanking()
+                ? keepDisplayAwake && !sPhysicalScreenOff : keepDisplayAwake || sPhysicalScreenOff;
             if (needAwake) {
                 int desiredLevel = DaemonRecoveryPolicy.resolveDisplayWakeLockBright(sPhysicalScreenOff)
                     ? PowerManager.SCREEN_BRIGHT_WAKE_LOCK

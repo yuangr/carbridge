@@ -41,12 +41,19 @@ public final class CarDisplayProtocol {
     public static final int PROTOCOL_VERSION_SHELL_DEVNULL_FIX = 24;
     public static final int PROTOCOL_VERSION_VOIP_CALL_BRIDGE = 25;
     public static final int PROTOCOL_VERSION_DAEMON_BUILD_STAMP = 26;
-    public static final int PROTOCOL_VERSION = 26;
-    public static final int DAEMON_BUILD_REVISION = 825;
+    public static final int PROTOCOL_VERSION_FRESH_SLEEP_REASON = 27;
+    public static final int PROTOCOL_VERSION_BILIBILI_LANDSCAPE_MODE = 28;
+    public static final int PROTOCOL_VERSION_ROTARY_SCROLL_AND_AUTO_VIDEO = 29;
+    public static final int PROTOCOL_VERSION_V0835_MEDIA_BACK = 30;
+    public static final int PROTOCOL_VERSION_TOUCH_BLANKING = 32;
+    public static final int PROTOCOL_VERSION_DUAL_APP_DISPLAY = 33;
+    public static final int PROTOCOL_VERSION = PROTOCOL_VERSION_DUAL_APP_DISPLAY;
+    public static final int DAEMON_BUILD_REVISION = 857;
 
     public static final int WAKE_MODE_FAILED = 0;
     public static final int WAKE_MODE_INDEPENDENT_GROUP = 1;
     public static final int WAKE_MODE_SHARED_GROUP0 = 2;
+    public static final int WAKE_MODE_SHARED_TOUCH_REQUIRED = 3;
 
     public static final int TX_PING = IBinder.FIRST_CALL_TRANSACTION;
     public static final int TX_CREATE_VIRTUAL_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 1;
@@ -84,6 +91,16 @@ public final class CarDisplayProtocol {
     public static final int TX_QUERY_VOIP_CALL_AUDIO_READY = IBinder.FIRST_CALL_TRANSACTION + 33;
     public static final int TX_ATTACH_VOIP_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 34;
     public static final int TX_STOP_VOIP_CALL_AUDIO = IBinder.FIRST_CALL_TRANSACTION + 35;
+    public static final int TX_INJECT_SCROLL = IBinder.FIRST_CALL_TRANSACTION + 36;
+    public static final int TX_INJECT_PINCH = IBinder.FIRST_CALL_TRANSACTION + 37;
+    public static final int TX_PREWARM_VIDEO_COMPAT = IBinder.FIRST_CALL_TRANSACTION + 38;
+    public static final int TX_QUERY_ACTIVE_VIDEO_PACKAGES = IBinder.FIRST_CALL_TRANSACTION + 39;
+    public static final int TX_DISPATCH_MEDIA_PLAY = IBinder.FIRST_CALL_TRANSACTION + 40;
+    public static final int TX_INJECT_BACK_SMART = IBinder.FIRST_CALL_TRANSACTION + 41;
+    public static final int TX_LAUNCH_VIEW_URI_ON_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 42;
+    public static final int TX_CREATE_APP_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 43;
+    public static final int TX_RESIZE_APP_DISPLAY = IBinder.FIRST_CALL_TRANSACTION + 44;
+    public static final int TX_SET_APP_DISPLAY_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 45;
 
     private CarDisplayProtocol() {}
 }

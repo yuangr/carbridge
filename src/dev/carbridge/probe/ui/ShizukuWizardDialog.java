@@ -159,6 +159,27 @@ public final class ShizukuWizardDialog {
         feedbackTv.setPadding(UiTheme.dp(activity, 2), UiTheme.dp(activity, 8), UiTheme.dp(activity, 2), 0);
         feedbackTv.setVisibility(lastNote.isEmpty() ? View.GONE : View.VISIBLE);
         statusCard.addView(feedbackTv);
+
+        boolean isSamsungDevice = android.os.Build.MANUFACTURER != null
+            && "samsung".equalsIgnoreCase(android.os.Build.MANUFACTURER.trim());
+        boolean isAndroid16Plus = android.os.Build.VERSION.SDK_INT >= 36;
+        if (isSamsungDevice || isAndroid16Plus) {
+            StringBuilder oemTip = new StringBuilder();
+            if (isSamsungDevice) {
+                oemTip.append("三星 OneUI 稳定建议：请在系统设置中关闭「自动拦截程序 (Auto Blocker)」，开发者选项默认 USB 配置设为「仅充电」，并将本应用加入电池「从不休眠的应用」，防止息屏或切网时无线调试守护进程被回收。");
+            }
+            if (isAndroid16Plus) {
+                if (oemTip.length() > 0) oemTip.append("\n");
+                oemTip.append("Android 16/17 提示：若无线配对无响应，请在系统应用权限中确认已允许「本地网络访问 (Local Network Access)」。");
+            }
+            TextView oemTipTv = theme.label(activity, oemTip.toString(), 11, theme.textSecondary, false);
+            oemTipTv.setBackground(theme.roundedBg(activity, theme.elevated, Color.TRANSPARENT, 0, 10));
+            oemTipTv.setPadding(UiTheme.dp(activity, 10), UiTheme.dp(activity, 8), UiTheme.dp(activity, 10), UiTheme.dp(activity, 8));
+            LinearLayout.LayoutParams tipLp = new LinearLayout.LayoutParams(-1, -2);
+            tipLp.topMargin = UiTheme.dp(activity, 8);
+            statusCard.addView(oemTipTv, tipLp);
+        }
+
         root.addView(statusCard, cardLp);
 
         final AlertDialog[] holder = new AlertDialog[1];

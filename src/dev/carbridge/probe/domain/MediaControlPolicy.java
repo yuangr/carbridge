@@ -99,6 +99,39 @@ public final class MediaControlPolicy {
     }
 
     /**
+     * Returns {@code true} for packages that must never be targeted by automatic music resume or
+     * persisted as {@code lastActiveMediaPackage} (system telephony/UI and video players).
+     */
+    public static boolean isExcludedAutoResumePackage(String packageName) {
+        if (packageName == null) {
+            return false;
+        }
+        String trimmed = packageName.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        return isNonMusicSystemPackage(trimmed)
+            || AppCatalog.isKnownVideoPackage(trimmed)
+            || AppCatalog.isKnownNavPackage(trimmed);
+    }
+
+    /**
+     * Returns {@code true} only for music, podcast, audiobook, or verified audio-only
+     * {@code MediaBrowserService} packages eligible for the CarPlay right media card and
+     * background auto-resume. Video players, navigation apps, and system UI/telephony are excluded.
+     */
+    public static boolean isEligibleMediaCardPackage(String packageName) {
+        if (packageName == null) {
+            return false;
+        }
+        String trimmed = packageName.trim();
+        if (trimmed.isEmpty() || isNonMusicSystemPackage(trimmed)) {
+            return false;
+        }
+        return AppCatalog.isEligibleMediaCardPackage(trimmed);
+    }
+
+    /**
      * Resolves the best {@code Notification.Action} index inside a {@code MediaStyle} notification
      * for {@code command}, or {@code -1} if no safe action matches.
      *
@@ -183,6 +216,57 @@ public final class MediaControlPolicy {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Returns {@code true} when a known video app is in the CarPlay foreground and actively
+     * outputting audio — either via its own {@code MediaSession} or via the system music stream
+     * fallback (for players such as Youku that omit standard {@code STATE_PLAYING} sessions) when
+     * no separate music-card app is playing.
+     */
+    public static boolean isForegroundVideoActivelyPlaying(
+            String foregroundPkg,
+            boolean videoMediaSessionActive,
+            boolean otherMusicSessionPlaying,
+            boolean systemMusicAudioActive) {
+        if (!AppCatalog.isKnownVideoPackage(foregroundPkg)) {
+            return false;
+        }
+        return videoMediaSessionActive || (systemMusicAudioActive && !otherMusicSessionPlaying);
+    }
+
+    /** Returns true when background music should pause because a video app is foregrounded. */
+    public static boolean shouldPauseBackgroundMusicForForegroundVideo(
+            String fgPkg,
+            boolean anyMusicPlaying,
+            boolean userRecentlyRequestedMusicPlay) {
+        return AppCatalog.isKnownVideoPackage(fgPkg) && anyMusicPlaying && !userRecentlyRequestedMusicPlay;
+    }
+
+    /**
+     * Returns true when background music should pause because a video app is foregrounded,
+     * while yielding to music when the user intentionally resumed music over a paused foreground
+     * video until that video explicitly starts playing again or the user switches apps.
+     */
+    public static boolean shouldPauseBackgroundMusicForForegroundVideo(
+            String fgPkg,
+            boolean anyMusicPlaying,
+            boolean userRecentlyRequestedMusicPlay,
+            boolean musicYieldedForCurrentVideo,
+            boolean videoSessionPlaying) {
+        if (!shouldPauseBackgroundMusicForForegroundVideo(
+                fgPkg, anyMusicPlaying, userRecentlyRequestedMusicPlay)) {
+            return false;
+        }
+        return !musicYieldedForCurrentVideo || videoSessionPlaying;
+    }
+
+    /** Returns true when foreground video should pause because music just resumed playing. */
+    public static boolean shouldPauseForegroundVideoForMusicResume(
+            String fgPkg,
+            boolean otherMusicPlaying,
+            boolean prevOtherMusicPlaying) {
+        return AppCatalog.isKnownVideoPackage(fgPkg) && otherMusicPlaying && !prevOtherMusicPlaying;
     }
 
     private static boolean matchesCommandTitle(String normalizedTitle, Command command) {

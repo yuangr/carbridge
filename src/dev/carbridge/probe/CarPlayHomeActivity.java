@@ -81,6 +81,11 @@ public final class CarPlayHomeActivity extends Activity implements CarDisplayCon
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (android.os.Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true);
+        } else {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
+        }
         getWindow().setWindowAnimations(0);
         disableTransitions();
         CarDisplayController.init(this);
@@ -201,6 +206,16 @@ public final class CarPlayHomeActivity extends Activity implements CarDisplayCon
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOnGenericMotionListener((v, event) -> {
+            if (event != null && event.getAction() == android.view.MotionEvent.ACTION_SCROLL) {
+                float vScroll = event.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
+                if (vScroll != 0f) {
+                    scroll.smoothScrollBy(0, -Math.round(vScroll * dp(96)));
+                    return true;
+                }
+            }
+            return false;
+        });
         appGrid = new GridLayout(this);
         appGrid.setAlignmentMode(GridLayout.ALIGN_BOUNDS);
         scroll.addView(appGrid, new ScrollView.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT));

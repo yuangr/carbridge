@@ -19,6 +19,8 @@ public final class HeadunitProfileRegistry {
 
     public static final String PROFILE_AUTO = "auto";
     public static final String PROFILE_BMW_MGU = "bmw_mgu";
+    public static final String PROFILE_BMW_ID9 = "bmw_id9";
+    public static final String PROFILE_BMW_NBT = "bmw_nbt";
     public static final String PROFILE_GENERIC = "generic_carplay";
     public static final String REMOTE_PROFILES_URL =
         "https://raw.githubusercontent.com/yuangr/carbridge/main/profiles/headunits.json";
@@ -44,6 +46,12 @@ public final class HeadunitProfileRegistry {
         public final boolean registerCarPlayMarkerUuid;
         public final boolean supportsIpv6;
         public final List<Integer> fallbackAirplayPorts;
+        public final boolean openEaSessions;
+        public final boolean sendTransportIdentifier;
+        public final boolean keepCallAudioProfile;
+        public final boolean useScreenResourceLifecycle;
+        public final boolean id9ScreenBootstrap;
+        public final boolean nbtAudioFirst;
 
         /** Legacy 8-arg constructor kept for backwards compatibility with existing callers/tests. */
         public HeadunitProfile(
@@ -98,6 +106,47 @@ public final class HeadunitProfileRegistry {
                 boolean registerCarPlayMarkerUuid,
                 boolean supportsIpv6,
                 List<Integer> fallbackAirplayPorts) {
+            this(id, brandName, displayName, modelSubtitle, pairingHint, verified,
+                btNameKeywords, modelKeywords, manufacturerKeywords,
+                hevcPreferred, supportsClusterAltScreen, supportsDualManeuver, supportsNavAudio101,
+                recommendedFps, usesBmwVerifiedChannel4, allowOutboundIap2, preferMdnsAirplay,
+                registerCarPlayMarkerUuid, supportsIpv6, fallbackAirplayPorts,
+                PROFILE_BMW_MGU.equals(id) || "audi_mib".equals(id) || PROFILE_GENERIC.equals(id),
+                !PROFILE_BMW_ID9.equals(id) && !PROFILE_BMW_NBT.equals(id),
+                false,
+                PROFILE_BMW_MGU.equals(id) || PROFILE_BMW_ID9.equals(id)
+                    || PROFILE_BMW_NBT.equals(id) || "mercedes_mbux".equals(id),
+                PROFILE_BMW_ID9.equals(id),
+                PROFILE_BMW_NBT.equals(id));
+        }
+
+        public HeadunitProfile(
+                String id,
+                String brandName,
+                String displayName,
+                String modelSubtitle,
+                String pairingHint,
+                boolean verified,
+                List<String> btNameKeywords,
+                List<String> modelKeywords,
+                List<String> manufacturerKeywords,
+                boolean hevcPreferred,
+                boolean supportsClusterAltScreen,
+                boolean supportsDualManeuver,
+                boolean supportsNavAudio101,
+                int recommendedFps,
+                boolean usesBmwVerifiedChannel4,
+                boolean allowOutboundIap2,
+                boolean preferMdnsAirplay,
+                boolean registerCarPlayMarkerUuid,
+                boolean supportsIpv6,
+                List<Integer> fallbackAirplayPorts,
+                boolean openEaSessions,
+                boolean sendTransportIdentifier,
+                boolean keepCallAudioProfile,
+                boolean useScreenResourceLifecycle,
+                boolean id9ScreenBootstrap,
+                boolean nbtAudioFirst) {
             this.id = (id != null && !id.trim().isEmpty()) ? id.trim() : PROFILE_GENERIC;
             this.brandName = (brandName != null && !brandName.trim().isEmpty())
                 ? brandName.trim() : defaultBrandName(this.id);
@@ -139,6 +188,71 @@ public final class HeadunitProfileRegistry {
             } else {
                 this.fallbackAirplayPorts = Collections.singletonList(7000);
             }
+            this.openEaSessions = openEaSessions;
+            this.sendTransportIdentifier = sendTransportIdentifier;
+            this.keepCallAudioProfile = keepCallAudioProfile;
+            this.useScreenResourceLifecycle = useScreenResourceLifecycle;
+            this.id9ScreenBootstrap = id9ScreenBootstrap;
+            this.nbtAudioFirst = nbtAudioFirst;
+        }
+
+        /**
+         * Returns a policy-locked copy protecting verified receiver startup invariants from stale
+         * or mismatched remote catalog entries (inspired by HyperCar's {@code connectionPolicy()}).
+         */
+        public HeadunitProfile connectionPolicy() {
+            if (PROFILE_BMW_MGU.equals(id)) {
+                return new HeadunitProfile(
+                    id, brandName, displayName, modelSubtitle, pairingHint, verified,
+                    btNameKeywords, modelKeywords, manufacturerKeywords,
+                    hevcPreferred, supportsClusterAltScreen, supportsDualManeuver, supportsNavAudio101,
+                    recommendedFps,
+                    true, true, false, false, supportsIpv6,
+                    Collections.singletonList(7000),
+                    true, true, keepCallAudioProfile, true, false, false);
+            }
+            if (PROFILE_BMW_ID9.equals(id)) {
+                return new HeadunitProfile(
+                    id, brandName, displayName, modelSubtitle, pairingHint, verified,
+                    btNameKeywords, modelKeywords, manufacturerKeywords,
+                    hevcPreferred, supportsClusterAltScreen, supportsDualManeuver, supportsNavAudio101,
+                    recommendedFps,
+                    false, true, true, registerCarPlayMarkerUuid, true,
+                    fallbackAirplayPorts,
+                    false, false, keepCallAudioProfile, true, true, false);
+            }
+            if (PROFILE_BMW_NBT.equals(id)) {
+                return new HeadunitProfile(
+                    id, brandName, displayName, modelSubtitle, pairingHint, verified,
+                    btNameKeywords, modelKeywords, manufacturerKeywords,
+                    hevcPreferred, supportsClusterAltScreen, supportsDualManeuver, supportsNavAudio101,
+                    recommendedFps,
+                    true, allowOutboundIap2, preferMdnsAirplay, registerCarPlayMarkerUuid, supportsIpv6,
+                    fallbackAirplayPorts,
+                    false, false, keepCallAudioProfile, true, false, true);
+            }
+            if ("mercedes_mbux".equals(id)) {
+                return new HeadunitProfile(
+                    id, brandName, displayName, modelSubtitle, pairingHint, verified,
+                    btNameKeywords, modelKeywords, manufacturerKeywords,
+                    hevcPreferred, supportsClusterAltScreen, supportsDualManeuver, supportsNavAudio101,
+                    recommendedFps,
+                    usesBmwVerifiedChannel4, allowOutboundIap2, preferMdnsAirplay,
+                    registerCarPlayMarkerUuid, supportsIpv6, fallbackAirplayPorts,
+                    openEaSessions, sendTransportIdentifier, keepCallAudioProfile, true, false, false);
+            }
+            if (nbtAudioFirst) {
+                return new HeadunitProfile(
+                    id, brandName, displayName, modelSubtitle, pairingHint, verified,
+                    btNameKeywords, modelKeywords, manufacturerKeywords,
+                    hevcPreferred, supportsClusterAltScreen, supportsDualManeuver, supportsNavAudio101,
+                    recommendedFps,
+                    usesBmwVerifiedChannel4, allowOutboundIap2, preferMdnsAirplay,
+                    registerCarPlayMarkerUuid, supportsIpv6, fallbackAirplayPorts,
+                    openEaSessions, sendTransportIdentifier, keepCallAudioProfile,
+                    useScreenResourceLifecycle, id9ScreenBootstrap, false);
+            }
+            return this;
         }
 
         public boolean isBmwFamily() {
@@ -147,9 +261,11 @@ public final class HeadunitProfileRegistry {
 
         public String strategySummary() {
             return String.format(Locale.ROOT,
-                "id=%s brand=%s verified=%s ch4=%s outboundIap2=%s mdns=%s markerUuid=%s ipv6=%s ports=%s",
+                "id=%s brand=%s verified=%s ch4=%s outboundIap2=%s mdns=%s markerUuid=%s ipv6=%s ea=%s txId=%s keepHfp=%s screenLife=%s id9Boot=%s nbtAudio1st=%s ports=%s",
                 id, brandName, verified, usesBmwVerifiedChannel4, allowOutboundIap2,
-                preferMdnsAirplay, registerCarPlayMarkerUuid, supportsIpv6, fallbackAirplayPorts);
+                preferMdnsAirplay, registerCarPlayMarkerUuid, supportsIpv6,
+                openEaSessions, sendTransportIdentifier, keepCallAudioProfile,
+                useScreenResourceLifecycle, id9ScreenBootstrap, nbtAudioFirst, fallbackAirplayPorts);
         }
 
         private static String defaultBrandName(String id) {
@@ -206,9 +322,9 @@ public final class HeadunitProfileRegistry {
 
     private static final String BUILTIN_PROFILES_JSON =
         "[\n"
-        + "  {\"id\":\"bmw_mgu\",\"brandName\":\"宝马\",\"displayName\":\"宝马 iDrive 7 / 8 / 8.5\",\"modelSubtitle\":\"MGU-48 / MGU22 · 通道4快速唤醒 + 直连 172.16.222.97\",\"pairingHint\":\"在宝马中控「移动设备 → 连接新设备」搜索本手机并勾选 Apple CarPlay；若手机断网，在系统 WLAN 忘记 DIRECT-BMW 热点\",\"verified\":true,\"btNames\":[\"BMW\",\"MINI\"],\"models\":[\"MGU-48\",\"MGU22\",\"MGU\"],\"manufacturers\":[\"BMW\",\"Harman\"],\"hevcPreferred\":true,\"supportsClusterAltScreen\":true,\"supportsDualManeuver\":true,\"supportsNavAudio101\":true,\"recommendedFps\":60,\"usesBmwVerifiedChannel4\":true,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":false,\"registerCarPlayMarkerUuid\":false,\"supportsIpv6\":false,\"fallbackPorts\":[7000]},\n"
-        + "  {\"id\":\"bmw_nbt\",\"brandName\":\"宝马\",\"displayName\":\"宝马 iDrive 6 (NBT Evo)\",\"modelSubtitle\":\"NBT Evo · 经典宝马无线 CarPlay\",\"pairingHint\":\"在宝马 iDrive 6「互联驾驶 → 管理移动设备」连接新设备并勾选 Apple CarPlay\",\"verified\":false,\"btNames\":[\"NBTEVO\",\"NBT\"],\"models\":[\"NBTEVO\",\"NBT\"],\"manufacturers\":[\"BMW\"],\"hevcPreferred\":false,\"supportsClusterAltScreen\":false,\"supportsDualManeuver\":false,\"supportsNavAudio101\":true,\"recommendedFps\":30,\"usesBmwVerifiedChannel4\":true,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":false,\"registerCarPlayMarkerUuid\":false,\"supportsIpv6\":false,\"fallbackPorts\":[7000]},\n"
-        + "  {\"id\":\"bmw_id9\",\"brandName\":\"宝马\",\"displayName\":\"宝马 iDrive 9 (IDC23)\",\"modelSubtitle\":\"IDC23 Android 车机 · 支持 mDNS 与 IPv6\",\"pairingHint\":\"在宝马 ID9 移动设备界面选择本手机启用 Apple CarPlay，连接时保持蓝牙与 Wi-Fi 开启\",\"verified\":false,\"btNames\":[\"IDC23\",\"BMW ID9\"],\"models\":[\"IDC23\",\"ID9\"],\"manufacturers\":[\"BMW\"],\"hevcPreferred\":true,\"supportsClusterAltScreen\":true,\"supportsDualManeuver\":true,\"supportsNavAudio101\":true,\"recommendedFps\":60,\"usesBmwVerifiedChannel4\":false,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":true,\"registerCarPlayMarkerUuid\":true,\"supportsIpv6\":true,\"fallbackPorts\":[7000,7001,7100]},\n"
+        + "  {\"id\":\"bmw_mgu\",\"brandName\":\"宝马\",\"displayName\":\"宝马 iDrive 7 / 8 / 8.5\",\"modelSubtitle\":\"MGU-48 / MGU22 · 通道4快速唤醒 + 直连 172.16.222.97\",\"pairingHint\":\"在宝马中控「移动设备 → 连接新设备」搜索本手机并勾选 Apple CarPlay；若手机断网，在系统 WLAN 忘记 DIRECT-BMW 热点\",\"verified\":true,\"btNames\":[\"BMW\",\"MINI\"],\"models\":[\"MGU-48\",\"MGU22\",\"MGU\"],\"manufacturers\":[\"BMW\",\"Harman\"],\"hevcPreferred\":true,\"supportsClusterAltScreen\":true,\"supportsDualManeuver\":true,\"supportsNavAudio101\":true,\"recommendedFps\":60,\"usesBmwVerifiedChannel4\":true,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":false,\"registerCarPlayMarkerUuid\":false,\"supportsIpv6\":false,\"fallbackPorts\":[7000],\"openEaSessions\":true,\"sendTransportIdentifier\":true,\"keepCallAudioProfile\":false,\"useScreenResourceLifecycle\":true,\"id9ScreenBootstrap\":false,\"nbtAudioFirst\":false},\n"
+        + "  {\"id\":\"bmw_nbt\",\"brandName\":\"宝马\",\"displayName\":\"宝马 iDrive 6 (NBT Evo)\",\"modelSubtitle\":\"NBT Evo · 经典宝马无线 CarPlay\",\"pairingHint\":\"在宝马 iDrive 6「互联驾驶 → 管理移动设备」连接新设备并勾选 Apple CarPlay\",\"verified\":false,\"btNames\":[\"NBTEVO\",\"NBT\"],\"models\":[\"NBTEVO\",\"NBT\"],\"manufacturers\":[\"BMW\"],\"hevcPreferred\":false,\"supportsClusterAltScreen\":false,\"supportsDualManeuver\":false,\"supportsNavAudio101\":true,\"recommendedFps\":30,\"usesBmwVerifiedChannel4\":true,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":false,\"registerCarPlayMarkerUuid\":false,\"supportsIpv6\":false,\"fallbackPorts\":[7000],\"openEaSessions\":false,\"sendTransportIdentifier\":false,\"keepCallAudioProfile\":false,\"useScreenResourceLifecycle\":true,\"id9ScreenBootstrap\":false,\"nbtAudioFirst\":true},\n"
+        + "  {\"id\":\"bmw_id9\",\"brandName\":\"宝马\",\"displayName\":\"宝马 iDrive 9 (IDC23)\",\"modelSubtitle\":\"IDC23 Android 车机 · 支持 mDNS 与 IPv6\",\"pairingHint\":\"在宝马 ID9 移动设备界面选择本手机启用 Apple CarPlay，连接时保持蓝牙与 Wi-Fi 开启\",\"verified\":false,\"btNames\":[\"IDC23\",\"BMW ID9\"],\"models\":[\"IDC23\",\"ID9\"],\"manufacturers\":[\"BMW\"],\"hevcPreferred\":true,\"supportsClusterAltScreen\":true,\"supportsDualManeuver\":true,\"supportsNavAudio101\":true,\"recommendedFps\":60,\"usesBmwVerifiedChannel4\":false,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":true,\"registerCarPlayMarkerUuid\":true,\"supportsIpv6\":true,\"fallbackPorts\":[7000,7001,7100],\"openEaSessions\":false,\"sendTransportIdentifier\":false,\"keepCallAudioProfile\":false,\"useScreenResourceLifecycle\":true,\"id9ScreenBootstrap\":true,\"nbtAudioFirst\":false},\n"
         + "  {\"id\":\"audi_mib\",\"brandName\":\"奥迪\",\"displayName\":\"奥迪 MMI / MIB3\",\"modelSubtitle\":\"MIB3 / MIB2 · 自动 mDNS 发现动态端口\",\"pairingHint\":\"在奥迪 MMI「已连接设备 → 手机应用」配对本手机并开启无线 Apple CarPlay\",\"verified\":false,\"btNames\":[\"Audi\",\"MMI\",\"AUDI_\"],\"models\":[\"MIB3\",\"MIB2\",\"MIB\"],\"manufacturers\":[\"Audi\",\"Aptiv\"],\"hevcPreferred\":true,\"supportsClusterAltScreen\":true,\"supportsDualManeuver\":true,\"supportsNavAudio101\":true,\"recommendedFps\":60,\"usesBmwVerifiedChannel4\":false,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":true,\"registerCarPlayMarkerUuid\":true,\"supportsIpv6\":true,\"fallbackPorts\":[7000,7001,7100,17000]},\n"
         + "  {\"id\":\"vw_porsche_mib\",\"brandName\":\"大众 / 保时捷\",\"displayName\":\"大众 MIB / 保时捷 PCM\",\"modelSubtitle\":\"Discover / PCM · 标准 SDP + mDNS 发现\",\"pairingHint\":\"在大众 App-Connect 或保时捷 PCM「设备管理器」配对本手机并启用无线 CarPlay\",\"verified\":false,\"btNames\":[\"VW\",\"Volkswagen\",\"Porsche\",\"PCM\",\"Skoda\",\"SEAT\"],\"models\":[\"PCM\",\"Discover\",\"VW4131\",\"VW4211\"],\"manufacturers\":[\"Porsche\",\"Volkswagen\",\"VW\"],\"hevcPreferred\":true,\"supportsClusterAltScreen\":false,\"supportsDualManeuver\":true,\"supportsNavAudio101\":true,\"recommendedFps\":60,\"usesBmwVerifiedChannel4\":false,\"allowOutboundIap2\":true,\"preferMdnsAirplay\":true,\"registerCarPlayMarkerUuid\":true,\"supportsIpv6\":true,\"fallbackPorts\":[7000,7001,7100,17000]},\n"
         + "  {\"id\":\"mercedes_mbux\",\"brandName\":\"奔驰\",\"displayName\":\"奔驰 MBUX (NTG6 / NTG7)\",\"modelSubtitle\":\"MBUX · 保留蓝牙链路 + mDNS 自动发现\",\"pairingHint\":\"在奔驰 MBUX「电话 → 连接新设备」搜索本手机并启用 Apple CarPlay，连接期间保持蓝牙在线\",\"verified\":false,\"btNames\":[\"MBUX\",\"MB Bluetooth\",\"Mercedes\",\"Benz\"],\"models\":[\"MBUX\",\"NTG7\",\"NTG6\"],\"manufacturers\":[\"Mercedes\",\"Daimler\"],\"hevcPreferred\":true,\"supportsClusterAltScreen\":true,\"supportsDualManeuver\":true,\"supportsNavAudio101\":true,\"recommendedFps\":60,\"usesBmwVerifiedChannel4\":false,\"allowOutboundIap2\":false,\"preferMdnsAirplay\":true,\"registerCarPlayMarkerUuid\":true,\"supportsIpv6\":true,\"fallbackPorts\":[7000,7001,7100]},\n"
@@ -275,7 +391,7 @@ public final class HeadunitProfileRegistry {
                     continue;
                 }
             }
-            merged.put(key, rp);
+            merged.put(key, rp.connectionPolicy());
         }
         if (genericTail != null) {
             merged.put(PROFILE_GENERIC, genericTail);
@@ -437,10 +553,21 @@ public final class HeadunitProfileRegistry {
             boolean markerUuid = extractBoolean(obj, "registerCarPlayMarkerUuid", !PROFILE_BMW_MGU.equals(id));
             boolean ipv6 = extractBoolean(obj, "supportsIpv6", true);
             List<Integer> fallbackPorts = extractIntArray(obj, "fallbackPorts");
+            boolean openEa = extractBoolean(obj, "openEaSessions",
+                PROFILE_BMW_MGU.equals(id) || "audi_mib".equals(id) || PROFILE_GENERIC.equals(id));
+            boolean txId = extractBoolean(obj, "sendTransportIdentifier",
+                !PROFILE_BMW_ID9.equals(id) && !PROFILE_BMW_NBT.equals(id));
+            boolean keepCall = extractBoolean(obj, "keepCallAudioProfile", false);
+            boolean screenLife = extractBoolean(obj, "useScreenResourceLifecycle",
+                PROFILE_BMW_MGU.equals(id) || PROFILE_BMW_ID9.equals(id)
+                    || PROFILE_BMW_NBT.equals(id) || "mercedes_mbux".equals(id));
+            boolean id9Boot = extractBoolean(obj, "id9ScreenBootstrap", PROFILE_BMW_ID9.equals(id));
+            boolean nbtFirst = extractBoolean(obj, "nbtAudioFirst", PROFILE_BMW_NBT.equals(id));
             out.add(new HeadunitProfile(
                 id, brandName, displayName, modelSubtitle, pairingHint, verified,
                 btNames, models, mfrs, hevc, alt, dual, nav101, fps,
-                ch4, outboundIap2, preferMdns, markerUuid, ipv6, fallbackPorts));
+                ch4, outboundIap2, preferMdns, markerUuid, ipv6, fallbackPorts,
+                openEa, txId, keepCall, screenLife, id9Boot, nbtFirst).connectionPolicy());
             idx = close + 1;
         }
         return out;
@@ -495,6 +622,36 @@ public final class HeadunitProfileRegistry {
         boolean navReady = eff.supportsNavAudio101 && infoType101;
         return new CapabilityAssessment(
             eff.id, codec, eff.recommendedFps, infoType102, navReady, altReady, eff.supportsDualManeuver);
+    }
+
+    /** Returns true when {@code /info} identifies a BMW IDC23 (iDrive 9) head unit. */
+    public static boolean isIdc23BmwModel(String model, String manufacturer) {
+        if (model == null) return false;
+        String trimmedModel = model.trim();
+        if (!trimmedModel.startsWith("IDC23-") || !trimmedModel.contains("-BMW-")) {
+            return false;
+        }
+        return manufacturer == null || manufacturer.trim().isEmpty()
+            || manufacturer.trim().equalsIgnoreCase("BMW");
+    }
+
+    /** Model-level quirk: suppress {@code disableBluetooth} on IDC23-U12-BMW-26-11. */
+    public static boolean shouldSuppressDisableBluetoothForModel(String profileId, String headunitModel) {
+        String m = headunitModel != null ? headunitModel.trim() : "";
+        return "IDC23-U12-BMW-26-11".equals(m);
+    }
+
+    /** Model-level quirk: use pre-RECORD screen bootstrap on IDC23 except 26-11. */
+    public static boolean shouldUsePreRecordScreenBootstrap(HeadunitProfile profile, String headunitModel) {
+        return profile != null
+            && profile.id9ScreenBootstrap
+            && !shouldSuppressDisableBluetoothForModel(profile.id, headunitModel);
+    }
+
+    /** Model-level quirk: IDC23-G68-BMW-25-07 ignores type=103 SETUP and must use type=102 AAC-LC. */
+    public static boolean shouldPreferType102OverType103(String headunitModel) {
+        String m = headunitModel != null ? headunitModel.trim() : "";
+        return "IDC23-G68-BMW-25-07".equals(m);
     }
 
     private static int findMatchingBrace(String s, int openIdx) {

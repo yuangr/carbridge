@@ -48,6 +48,7 @@ import dev.carbridge.probe.domain.ClusterMapLayout;
 import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.Iap2RouteGuidanceHelper;
 import dev.carbridge.probe.domain.ProbeSession;
+import dev.carbridge.probe.domain.StreamSetupProbe;
 import dev.carbridge.probe.ui.CarUiTokens;
 
 /**
@@ -112,12 +113,13 @@ public final class CarDisplayGlCompositor {
         + "attribute vec2 aTexCoord;\n"
         + "uniform mat4 uTexMatrix;\n"
         + "uniform float uZoom;\n"
+        + "uniform float uZoomCenterU;\n"
         + "varying vec2 vTexCoord;\n"
         + "varying vec2 vLocalUv;\n"
         + "void main() {\n"
         + "  gl_Position = vec4(aPosition, 0.0, 1.0);\n"
         + "  vLocalUv = aTexCoord;\n"
-        + "  vec2 zoomedUv = (aTexCoord - 0.5) / max(1.0, uZoom) + 0.5;\n"
+        + "  vec2 zoomedUv = (aTexCoord - vec2(uZoomCenterU, 0.5)) / max(1.0, uZoom) + vec2(uZoomCenterU, 0.5);\n"
         + "  vTexCoord = (uTexMatrix * vec4(zoomedUv, 0.0, 1.0)).xy;\n"
         + "}\n";
 
@@ -129,11 +131,22 @@ public final class CarDisplayGlCompositor {
         + "uniform float uCornerRadius;\n"
         + "uniform vec3 uOuterBg;\n"
         + "uniform vec4 uBorderColor;\n"
+        + "uniform float uRightFadeFrac;\n"
+        + "uniform vec2 uVerticalFadeFrac;\n"
         + "varying vec2 vTexCoord;\n"
         + "varying vec2 vLocalUv;\n"
         + "void main() {\n"
         + "  vec3 texColor = texture2D(uTexture, vTexCoord).rgb;\n"
         + "  if (uCornerRadius <= 0.5) {\n"
+        + "    if (uRightFadeFrac > 0.0001) {\n"
+        + "      texColor *= 1.0 - smoothstep(1.0 - uRightFadeFrac, 1.0, vLocalUv.x);\n"
+        + "    }\n"
+        + "    if (uVerticalFadeFrac.x > 0.0001) {\n"
+        + "      texColor *= smoothstep(0.0, uVerticalFadeFrac.x, vLocalUv.y);\n"
+        + "    }\n"
+        + "    if (uVerticalFadeFrac.y > 0.0001) {\n"
+        + "      texColor *= 1.0 - smoothstep(1.0 - uVerticalFadeFrac.y, 1.0, vLocalUv.y);\n"
+        + "    }\n"
         + "    gl_FragColor = vec4(texColor, 1.0);\n"
         + "    return;\n"
         + "  }\n"
@@ -220,7 +233,8 @@ public final class CarDisplayGlCompositor {
     private volatile boolean clusterShowEta = true;
     private volatile boolean clusterPrimaryIsMapApp = true;
     private volatile String clusterPrimaryPackage = "";
-    private volatile boolean clusterCardOnlyMode = true;
+    private volatile boolean clusterCardOnlyMode = false;
+    private volatile int clusterCropOffsetSteps = 0;
     private int clusterSwitchSeq = 0;
     private Runnable pendingClusterMapRestore = null;
     private volatile String latestClusterMediaLabel = "";
@@ -233,20 +247,33 @@ public final class CarDisplayGlCompositor {
     private int clusterOverlayBmpH = 0;
     private String lastClusterOverlayFingerprint = "";
     private long lastClusterRenderNs = 0L;
+    private long clusterSwapCount;
+    private long lastClusterErrorNs;
+    private long lastClusterDiagNs;
+    private long primaryFrameNs;
+    private long primaryFrameSerial;
+    private long lastClusterSourceSerial;
+    private boolean clusterDiagnosticPending;
+    private long lastClusterSampleNs;
     private long lastClusterSwapPtsNs = 0L;
+    private volatile long clusterBoostUntilNs = 0L;
     private static final long CLUSTER_MIN_INTERVAL_NS = DaemonRecoveryPolicy.CLUSTER_FRAME_INTERVAL_NS;
 
     private int oesTexPrimary;
+    private int oesTexApp;
     private int programId;
     private int aPositionLoc = -1;
     private int aTexCoordLoc = -1;
     private int uTexMatrixLoc = -1;
     private int uZoomLoc = -1;
+    private int uZoomCenterULoc = -1;
     private int uTextureLoc = -1;
     private int uCardSizeLoc = -1;
     private int uCornerRadiusLoc = -1;
     private int uOuterBgLoc = -1;
     private int uBorderColorLoc = -1;
+    private int uRightFadeFracLoc = -1;
+    private int uVerticalFadeFracLoc = -1;
 
     private int focusProgramId;
     private int focusPosLoc = -1;
@@ -273,8 +300,22 @@ public final class CarDisplayGlCompositor {
 
     private SurfaceTexture surfaceTexturePrimary;
     private Surface virtualDisplaySurface;
+    private SurfaceTexture surfaceTextureApp;
+    private Surface appDisplaySurface;
+    private volatile int appSurfaceWidth = 0;
+    private volatile int appSurfaceHeight = 0;
+    private volatile boolean showingAppDisplay = false;
+    private volatile boolean mainOutputPaused = false;
+    private boolean hasAppFirstFrame;
+    private boolean appFramePending;
 
     private final float[] stMatrixPrimary = new float[] {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    };
+    private final float[] stMatrixApp = new float[] {
         1, 0, 0, 0,
         0, 1, 0, 0,
         0, 0, 1, 0,
@@ -333,9 +374,39 @@ public final class CarDisplayGlCompositor {
 
     private final CarMediaSessionTracker.Listener mediaSessionListener = () -> scheduleMediaPoll(0L);
     private final Runnable mediaPollRunnable = this::pollMediaOnWorker;
+    private boolean clusterDeferredRenderScheduled = false;
+    private final Runnable clusterDeferredRenderRunnable = () -> {
+        clusterDeferredRenderScheduled = false;
+        if (released || clusterEglSurface == EGL14.EGL_NO_SURFACE || !showingAppDisplay) {
+            return;
+        }
+        try {
+            if (ensureEglCurrentLocked() && primaryFramePending && surfaceTexturePrimary != null) {
+                primaryFramePending = false;
+                surfaceTexturePrimary.updateTexImage();
+                surfaceTexturePrimary.getTransformMatrix(stMatrixPrimary);
+            }
+            renderClusterFrameLocked(System.nanoTime(), false);
+            ensureEglCurrentLocked();
+        } catch (Throwable ignored) {}
+    };
+    private final Runnable clusterKeepAliveRunnable = () -> {
+        if (released || clusterEglSurface == EGL14.EGL_NO_SURFACE || glHandler == null) {
+            return;
+        }
+        long nowNs = System.nanoTime();
+        renderClusterFrameLocked(nowNs, false);
+        ensureEglCurrentLocked();
+        scheduleClusterKeepAliveLocked(nowNs);
+    };
     private final Runnable homeRenderRunnable = this::renderHomeOverlayBitmapOnWorker;
+    private boolean hasMainContent() {
+        return hasFirstFrame || (showingAppDisplay && hasAppFirstFrame)
+            || (homeOverlayVisible && homeOverlayTexAllocated);
+    }
+
     private final Runnable mediaRepaintRunnable = () -> {
-        if (!released && hasFirstFrame && splitGeo.splitMode && splitGeo.supportsSplit()) {
+        if (!released && hasMainContent() && splitGeo.splitMode && splitGeo.supportsSplit()) {
             scheduleOrRenderLocked();
         }
     };
@@ -359,7 +430,7 @@ public final class CarDisplayGlCompositor {
         @Override
         public void run() {
             throttledRenderScheduled = false;
-            if (!released && hasFirstFrame) {
+            if (!released && hasMainContent()) {
                 renderCurrentFrameLocked();
             }
         }
@@ -369,7 +440,8 @@ public final class CarDisplayGlCompositor {
         @Override
         public void run() {
             if (released || glHandler == null) return;
-            if (hasFirstFrame
+            if (!mainOutputPaused
+                    && hasMainContent()
                     && (lastRenderNs == 0L
                         || (System.nanoTime() - lastRenderNs) >= STATIC_REPAINT_INTERVAL_MS * 1_000_000L)) {
                 renderCurrentFrameLocked();
@@ -425,6 +497,54 @@ public final class CarDisplayGlCompositor {
 
     public Surface getVirtualDisplaySurface() {
         return virtualDisplaySurface;
+    }
+
+    /** Dedicated Surface feeding the 290dpi tablet-landscape App Display (video, music, social). */
+    public Surface getAppDisplaySurface() {
+        return appDisplaySurface;
+    }
+
+    /** Updates the OES SurfaceTexture default buffer size for the dedicated App Display. */
+    public void setAppSurfaceBufferSize(int width, int height) {
+        if (width <= 0 || height <= 0 || released) return;
+        appSurfaceWidth = width;
+        appSurfaceHeight = height;
+        SurfaceTexture st = surfaceTextureApp;
+        if (st != null) {
+            try {
+                st.setDefaultBufferSize(width, height);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Pauses or resumes main encoder swaps while the head unit temporarily borrows the main screen. */
+    public void setMainOutputPaused(boolean paused) {
+        if (this.mainOutputPaused == paused) return;
+        this.mainOutputPaused = paused;
+        if (!paused) {
+            requestImmediateRepaint();
+        }
+    }
+
+    public void setAppDisplaySplitMode(boolean showApp, CarDisplayLayout.SplitGeometry geometry) {
+        if (released || geometry == null || glHandler == null) return;
+        noteUserInteraction();
+        glHandler.post(() -> {
+            if (released) return;
+            boolean pairedChanged = splitGeo.appDisplaySplit != geometry.appDisplaySplit;
+            showingAppDisplay = showApp;
+            splitGeo = geometry;
+            if (pairedChanged) clusterDiagnosticPending = true;
+            lastDockMinuteBucket = -1L;
+            lastDockStateKey = "";
+            if (geometry.splitMode && !geometry.appDisplaySplit) {
+                mediaPollerVisualKey = "";
+                forceMediaRepaint = true;
+                scheduleMediaPoll(0L);
+            }
+            scheduleHomeOverlayRender(0L);
+            renderCurrentFrameLocked();
+        });
     }
 
     /** Always returns {@code null} in single-VirtualDisplay split mode (Right Card is GL-rendered). */
@@ -486,8 +606,11 @@ public final class CarDisplayGlCompositor {
                     }
                     clusterOverlayTexAllocated = false;
                 }
-                renderClusterFrameLocked(System.nanoTime(), true);
+                long attachNowNs = System.nanoTime();
+                clusterBoostUntilNs = attachNowNs + 5_000_000_000L;
+                renderClusterFrameLocked(attachNowNs, true);
                 ensureEglCurrentLocked();
+                scheduleClusterKeepAliveLocked(attachNowNs);
                 ok[0] = true;
             } catch (Throwable ignored) {
                 destroyClusterSurfaceOnThreadLocked();
@@ -570,6 +693,19 @@ public final class CarDisplayGlCompositor {
     }
 
     /** Controls whether the secondary {@code type=111} cluster mirrors the primary map surface. */
+    public void setClusterCropOffsetSteps(int steps) {
+        int clamped = ClusterMapLayout.clampClusterCropOffsetSteps(steps);
+        if (clamped == clusterCropOffsetSteps) return;
+        clusterCropOffsetSteps = clamped;
+        if (released || glHandler == null) return;
+        glHandler.post(() -> {
+            if (!released && clusterEglSurface != EGL14.EGL_NO_SURFACE) {
+                renderClusterFrameLocked(System.nanoTime(), true);
+                ensureEglCurrentLocked();
+            }
+        });
+    }
+
     public void setClusterPrimaryIsMapApp(boolean isMap) {
         setClusterPrimaryMapState(isMap, isMap ? clusterPrimaryPackage : "");
     }
@@ -597,6 +733,7 @@ public final class CarDisplayGlCompositor {
                     if (released || seq != clusterSwitchSeq) return;
                     clusterPrimaryIsMapApp = true;
                     clusterPrimaryPackage = cleanPkg;
+                    StreamSetupProbe.notifyClusterSourceChanged();
                     lastClusterOverlayFingerprint = "";
                     if (clusterEglSurface != EGL14.EGL_NO_SURFACE) {
                         renderClusterFrameLocked(System.nanoTime(), true);
@@ -607,8 +744,10 @@ public final class CarDisplayGlCompositor {
                 glHandler.postDelayed(restoreTask, 220L);
                 return;
             }
+            boolean changed = isMap != clusterPrimaryIsMapApp || !cleanPkg.equals(clusterPrimaryPackage);
             clusterPrimaryIsMapApp = isMap;
             clusterPrimaryPackage = cleanPkg;
+            if (changed) StreamSetupProbe.notifyClusterSourceChanged();
             lastClusterOverlayFingerprint = "";
             if (clusterEglSurface != EGL14.EGL_NO_SURFACE) {
                 renderClusterFrameLocked(System.nanoTime(), true);
@@ -622,9 +761,33 @@ public final class CarDisplayGlCompositor {
         if (released || glHandler == null) return;
         glHandler.post(() -> {
             if (released || clusterEglSurface == EGL14.EGL_NO_SURFACE) return;
+            long nowNs = System.nanoTime();
+            clusterBoostUntilNs = nowNs + 5_000_000_000L;
+            clusterDiagnosticPending = true;
+            lastClusterOverlayFingerprint = "";
+            renderClusterFrameLocked(nowNs, true);
+            ensureEglCurrentLocked();
+            scheduleClusterKeepAliveLocked(nowNs);
+        });
+    }
+
+    /** Forces a single quiet cluster GL redraw without extending boost or requesting GPU readback. */
+    public void requestClusterKeyFrameRedraw() {
+        if (released || glHandler == null) return;
+        glHandler.post(() -> {
+            if (released || clusterEglSurface == EGL14.EGL_NO_SURFACE) return;
             renderClusterFrameLocked(System.nanoTime(), true);
             ensureEglCurrentLocked();
         });
+    }
+
+    private void scheduleClusterKeepAliveLocked(long nowNs) {
+        if (released || glHandler == null || clusterEglSurface == EGL14.EGL_NO_SURFACE) {
+            return;
+        }
+        glHandler.removeCallbacks(clusterKeepAliveRunnable);
+        long delayMs = (nowNs < clusterBoostUntilNs) ? 180L : 450L;
+        glHandler.postDelayed(clusterKeepAliveRunnable, delayMs);
     }
 
     /** Detaches the secondary cluster encoder input Surface cleanly on the GL thread. */
@@ -649,6 +812,12 @@ public final class CarDisplayGlCompositor {
     }
 
     private void destroyClusterSurfaceOnThreadLocked() {
+        if (glHandler != null) {
+            glHandler.removeCallbacks(clusterKeepAliveRunnable);
+            glHandler.removeCallbacks(clusterDeferredRenderRunnable);
+        }
+        clusterDeferredRenderScheduled = false;
+        clusterBoostUntilNs = 0L;
         if (eglDisplay != EGL14.EGL_NO_DISPLAY && clusterEglSurface != EGL14.EGL_NO_SURFACE) {
             try {
                 EGL14.eglDestroySurface(eglDisplay, clusterEglSurface);
@@ -678,30 +847,7 @@ public final class CarDisplayGlCompositor {
 
     /** Switches between Left+Right Split Mode and Fullscreen Mode live without restarting apps. */
     public void setSplitMode(boolean split) {
-        noteUserInteraction();
-        if (released || glHandler == null) return;
-        glHandler.post(() -> {
-            if (released) return;
-            CarDisplayLayout.SplitGeometry next = splitGeo.withSplitMode(split);
-            splitGeo = next;
-            if (surfaceTexturePrimary != null) {
-                CarDisplayLayout.CardRect primary = next.activePrimaryCard();
-                int bufW = primarySurfaceWidth > 0 ? primarySurfaceWidth : primary.width;
-                int bufH = primarySurfaceHeight > 0 ? primarySurfaceHeight : primary.height;
-                try {
-                    surfaceTexturePrimary.setDefaultBufferSize(bufW, bufH);
-                } catch (Throwable ignored) {}
-            }
-            lastDockMinuteBucket = -1L;
-            lastDockStateKey = "";
-            if (split && next.supportsSplit()) {
-                mediaPollerVisualKey = "";
-                forceMediaRepaint = true;
-                scheduleMediaPoll(0L);
-            }
-            scheduleHomeOverlayRender(0L);
-            renderCurrentFrameLocked();
-        });
+        setAppDisplaySplitMode(showingAppDisplay, splitGeo.withSplitMode(split));
     }
 
     public void noteUserInteraction() {
@@ -744,7 +890,16 @@ public final class CarDisplayGlCompositor {
     }
 
     /** Updates the iDrive rotary focus ring over a projected app card (normalized 0..1 coords). */
+    private final Runnable expireFocus = this::clearKnobFocus;
+
+    private void scheduleFocusExpiry() {
+        if (glHandler == null || released) return;
+        glHandler.removeCallbacks(expireFocus);
+        glHandler.postDelayed(expireFocus, 5000L);
+    }
+
     public void setKnobFocusNormalized(int slot, float left, float top, float right, float bottom) {
+        scheduleFocusExpiry();
         noteUserInteraction();
         if (released) return;
         final boolean clearDock = (this.dockKnobFocusSlot != CarDisplayLayout.DOCK_SLOT_NONE);
@@ -796,6 +951,7 @@ public final class CarDisplayGlCompositor {
 
     /** Moves the iDrive rotary focus halo onto one of the Left Dock slots (or DOCK_SLOT_NONE). */
     public void setDockKnobFocusSlot(int slot) {
+        scheduleFocusExpiry();
         noteUserInteraction();
         if (released) return;
         boolean hadAppFocus = (slot != CarDisplayLayout.DOCK_SLOT_NONE && this.knobFocusSlot >= 0);
@@ -1035,16 +1191,23 @@ public final class CarDisplayGlCompositor {
         synchronized (mediaBitmapLock) {
             needRender = (readyMediaIdx < 0);
         }
+        dev.carbridge.probe.domain.AmapTrafficLightHelper.TrafficSignal trafficSig =
+            AmapLinkNavTracker.queryFreshTrafficSignal();
+        int trafficColor = trafficSig != null ? trafficSig.color : 0;
+        String trafficText = trafficSig != null
+            ? trafficSig.formatLabel(SystemClock.elapsedRealtime())
+            : "";
         String vKey = minuteBucket + "|" + screenOff + "|" + night + "|" + hasSession + "|" + hasAccess + "|"
             + trackKey + "|" + isPlaying + "|" + progHalfBucket + "|" + durMs + "|" + fiveSecBucket
-            + "|" + lyricLine + "|" + showLyricsPage + "|" + lyricWinSig + "|" + pressAction + "|" + quickSig;
-        if (sg.splitMode && sg.supportsSplit() && (needRender || forceMediaRepaint || !vKey.equals(mediaPollerVisualKey))) {
+            + "|" + lyricLine + "|" + showLyricsPage + "|" + lyricWinSig + "|" + pressAction + "|" + quickSig
+            + "|" + trafficColor + "|" + trafficText;
+        if (sg.splitMode && !sg.appDisplaySplit && (needRender || forceMediaRepaint || !vKey.equals(mediaPollerVisualKey))) {
             mediaPollerVisualKey = vKey;
             renderMediaCardBitmapOnWorker(sg, snap, nowMs, screenOff, quickMusic, pressAction);
             boolean force = forceMediaRepaint;
             forceMediaRepaint = false;
             // Piggyback onto active 60Hz VSync frames when left map/video is animating; only kick GL thread if forced or idle.
-            if (hasFirstFrame && glHandler != null && sg.splitMode && sg.supportsSplit()
+            if (glHandler != null && sg.splitMode && sg.supportsSplit()
                     && (force || lastRenderNs == 0L || (System.nanoTime() - lastRenderNs) >= 100_000_000L)) {
                 glHandler.removeCallbacks(mediaRepaintRunnable);
                 glHandler.post(mediaRepaintRunnable);
@@ -1062,6 +1225,9 @@ public final class CarDisplayGlCompositor {
             nextDelayMs = 1200L;
         } else {
             nextDelayMs = 2500L;
+        }
+        if (!trafficText.isEmpty()) {
+            nextDelayMs = Math.min(nextDelayMs, 500L);
         }
         if (!released && mediaHandler != null) {
             mediaHandler.postDelayed(mediaPollRunnable, nextDelayMs);
@@ -1134,11 +1300,14 @@ public final class CarDisplayGlCompositor {
         aTexCoordLoc = GLES20.glGetAttribLocation(programId, "aTexCoord");
         uTexMatrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix");
         uZoomLoc = GLES20.glGetUniformLocation(programId, "uZoom");
+        uZoomCenterULoc = GLES20.glGetUniformLocation(programId, "uZoomCenterU");
         uTextureLoc = GLES20.glGetUniformLocation(programId, "uTexture");
         uCardSizeLoc = GLES20.glGetUniformLocation(programId, "uCardSize");
         uCornerRadiusLoc = GLES20.glGetUniformLocation(programId, "uCornerRadius");
         uOuterBgLoc = GLES20.glGetUniformLocation(programId, "uOuterBg");
         uBorderColorLoc = GLES20.glGetUniformLocation(programId, "uBorderColor");
+        uRightFadeFracLoc = GLES20.glGetUniformLocation(programId, "uRightFadeFrac");
+        uVerticalFadeFracLoc = GLES20.glGetUniformLocation(programId, "uVerticalFadeFrac");
 
         focusProgramId = buildProgram(FOCUS_VERTEX_SHADER, FOCUS_FRAGMENT_SHADER);
         if (focusProgramId != 0) {
@@ -1175,6 +1344,14 @@ public final class CarDisplayGlCompositor {
         surfaceTexturePrimary.setDefaultBufferSize(initW, initH);
         surfaceTexturePrimary.setOnFrameAvailableListener(st -> onPrimaryFrameAvailable(), glHandler);
         virtualDisplaySurface = new Surface(surfaceTexturePrimary);
+
+        oesTexApp = createOesTexture();
+        surfaceTextureApp = new SurfaceTexture(oesTexApp);
+        int appInitW = appSurfaceWidth > 0 ? appSurfaceWidth : initW;
+        int appInitH = appSurfaceHeight > 0 ? appSurfaceHeight : initH;
+        surfaceTextureApp.setDefaultBufferSize(appInitW, appInitH);
+        surfaceTextureApp.setOnFrameAvailableListener(st -> onAppFrameAvailable(), glHandler);
+        appDisplaySurface = new Surface(surfaceTextureApp);
 
         renderInitialPlaceholderLocked();
         glHandler.postDelayed(staticRepaintRunnable, STATIC_REPAINT_INTERVAL_MS);
@@ -1216,20 +1393,67 @@ public final class CarDisplayGlCompositor {
         return EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
     }
 
+    private long effectiveClusterLiveMapIntervalNs(long nowNs) {
+        boolean mainVideoActive = mediaSessionVideoPlaying
+            || AppCatalog.isKnownVideoPackage(StreamSetupProbe.getForegroundPrimaryPackage())
+            || DaemonRecoveryPolicy.isVideoPlaybackPackage(CarDisplayController.getLastPrimaryPackage());
+        boolean boostActive = nowNs < clusterBoostUntilNs;
+        return DaemonRecoveryPolicy.resolveClusterLiveMapIntervalNs(
+            showingAppDisplay, mainVideoActive, boostActive);
+    }
+
     private void onPrimaryFrameAvailable() {
         if (released || surfaceTexturePrimary == null) return;
+        primaryFrameNs = System.nanoTime();
+        primaryFrameSerial++;
         primaryFramePending = true;
         hasFirstFrame = true;
-        lastContentFrameNs = System.nanoTime();
-        CarDisplayController.onVirtualDisplayFrameArrived(SystemClock.elapsedRealtime());
-        scheduleOrRenderLocked();
+        if (!showingAppDisplay || splitGeo.appDisplaySplit) {
+            lastContentFrameNs = System.nanoTime();
+            CarDisplayController.onVirtualDisplayFrameArrived(SystemClock.elapsedRealtime());
+            scheduleOrRenderLocked();
+        } else if (clusterEglSurface != EGL14.EGL_NO_SURFACE) {
+            long nowNs = System.nanoTime();
+            long clusterIntervalNs = effectiveClusterLiveMapIntervalNs(nowNs);
+            long elapsedNs = nowNs - lastClusterRenderNs;
+            if (lastClusterRenderNs == 0L || elapsedNs >= clusterIntervalNs) {
+                if (clusterDeferredRenderScheduled && glHandler != null) {
+                    glHandler.removeCallbacks(clusterDeferredRenderRunnable);
+                    clusterDeferredRenderScheduled = false;
+                }
+                try {
+                    if (ensureEglCurrentLocked() && primaryFramePending) {
+                        primaryFramePending = false;
+                        surfaceTexturePrimary.updateTexImage();
+                        surfaceTexturePrimary.getTransformMatrix(stMatrixPrimary);
+                    }
+                    renderClusterFrameLocked(nowNs, false);
+                    ensureEglCurrentLocked();
+                } catch (Throwable ignored) {}
+            } else if (!clusterDeferredRenderScheduled && glHandler != null) {
+                clusterDeferredRenderScheduled = true;
+                long delayMs = Math.max(1L, (clusterIntervalNs - elapsedNs + 999_999L) / 1_000_000L);
+                glHandler.postDelayed(clusterDeferredRenderRunnable, delayMs);
+            }
+        }
+    }
+
+    private void onAppFrameAvailable() {
+        if (released || surfaceTextureApp == null) return;
+        appFramePending = true;
+        hasAppFirstFrame = true;
+        if (showingAppDisplay) {
+            lastContentFrameNs = System.nanoTime();
+            CarDisplayController.onVirtualDisplayFrameArrived(SystemClock.elapsedRealtime());
+            scheduleOrRenderLocked();
+        }
     }
 
     /** Forces an immediate GL frame repaint on the compositor thread (e.g. unlock recovery). */
     public void requestImmediateRepaint() {
         if (released || glHandler == null) return;
         glHandler.post(() -> {
-            if (!released && hasFirstFrame) {
+            if (!released && hasMainContent()) {
                 renderCurrentFrameLocked();
             }
         });
@@ -1275,6 +1499,23 @@ public final class CarDisplayGlCompositor {
         } catch (Throwable ignored) {}
     }
 
+    private float resolvePrimaryMapFocalAnchorU(CarDisplayLayout.SplitGeometry geometry,
+            CarDisplayLayout.CardRect primaryCard) {
+        if (geometry == null || primaryCard == null || !clusterPrimaryIsMapApp
+                || !AppCatalog.isAmapPackage(clusterPrimaryPackage) || homeOverlayVisible
+                || (showingAppDisplay && !geometry.appDisplaySplit)) {
+            return 0.50f;
+        }
+        Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snapshot = Iap2RouteGuidanceHelper.selectFresherSnapshot(
+            AmapAutoNavTracker.queryCurrentSnapshot(),
+            AmapLinkNavTracker.queryCurrentSnapshot(),
+            CarMediaNotificationListener.queryNavNotificationSnapshot(),
+            android.os.SystemClock.elapsedRealtime());
+        if (snapshot == null || !snapshot.isActiveRoute()) return 0.50f;
+        return ClusterMapLayout.resolveMapFocalAnchorU(clusterPrimaryPackage, true, geometry.splitMode,
+            primarySurfaceWidth, primarySurfaceHeight, primaryCard.width, primaryCard.height);
+    }
+
     private void renderCurrentFrameLocked() {
         if (released || surfaceTexturePrimary == null || eglDisplay == EGL14.EGL_NO_DISPLAY) return;
         try {
@@ -1286,8 +1527,25 @@ public final class CarDisplayGlCompositor {
                     surfaceTexturePrimary.getTransformMatrix(stMatrixPrimary);
                 } catch (Throwable ignored) {}
             }
+            if (appFramePending && surfaceTextureApp != null) {
+                appFramePending = false;
+                try {
+                    surfaceTextureApp.updateTexImage();
+                    surfaceTextureApp.getTransformMatrix(stMatrixApp);
+                } catch (Throwable ignored) {}
+            }
             maybeUploadHomeOverlayTextureLocked();
-            if (!hasFirstFrame && !(homeOverlayVisible && homeOverlayTexAllocated)) return;
+            if (mainOutputPaused) {
+                long pausedNowNs = System.nanoTime();
+                long clusterIntervalNs = effectiveClusterLiveMapIntervalNs(pausedNowNs);
+                if (clusterEglSurface != EGL14.EGL_NO_SURFACE
+                        && (lastClusterRenderNs == 0L || (pausedNowNs - lastClusterRenderNs) >= clusterIntervalNs)) {
+                    renderClusterFrameLocked(pausedNowNs, false);
+                    ensureEglCurrentLocked();
+                }
+                return;
+            }
+            if (!hasMainContent()) return;
 
             long renderStartNs = System.nanoTime();
             lastRenderNs = renderStartNs;
@@ -1302,27 +1560,58 @@ public final class CarDisplayGlCompositor {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
             CarDisplayLayout.CardRect primaryCard = sg.activePrimaryCard();
+            float primaryMapZoom = ClusterMapLayout.resolveMainMapFocalZoom(0.50f, primaryZoom, sg.splitMode);
+            float primaryMapAnchorU = ClusterMapLayout.resolveMainMapZoomCenterU(
+                resolvePrimaryMapFocalAnchorU(sg, primaryCard), primaryMapZoom);
             if (homeOverlayVisible && homeOverlayTexAllocated && dockProgramId != 0 && homeOverlayTexId != 0) {
                 drawTextureQuadLocked(
                     homeOverlayTexId,
                     primaryCard.leftNdc(sg.outW), primaryCard.bottomNdc(sg.outH),
                     primaryCard.rightNdc(sg.outW), primaryCard.topNdc(sg.outH));
+            } else if (showingAppDisplay && hasAppFirstFrame && !sg.appDisplaySplit) {
+                CarDisplayLayout.CardRect appViewport = CarDisplayLayout.computeAppViewportInCard(
+                    primaryCard, appSurfaceWidth, appSurfaceHeight);
+                float effectiveAppZoom = appViewport != primaryCard ? 1.0f : primaryZoom;
+                drawCardOesLocked(
+                    oesTexApp, stMatrixApp,
+                    appViewport.leftNdc(sg.outW), appViewport.bottomNdc(sg.outH),
+                    appViewport.rightNdc(sg.outW), appViewport.topNdc(sg.outH),
+                    appViewport.width, appViewport.height, effectiveAppZoom, 0.5f,
+                    CarUiTokens.CARD_CORNER_RADIUS_PX);
             } else if (hasFirstFrame) {
+                if (sg.appDisplaySplit) {
+                    primaryCard = CarDisplayLayout.computeAppViewportInCard(
+                        primaryCard, primarySurfaceWidth, primarySurfaceHeight);
+                }
                 drawCardOesLocked(
                     oesTexPrimary, stMatrixPrimary,
                     primaryCard.leftNdc(sg.outW), primaryCard.bottomNdc(sg.outH),
                     primaryCard.rightNdc(sg.outW), primaryCard.topNdc(sg.outH),
-                    primaryCard.width, primaryCard.height, primaryZoom, CarUiTokens.CARD_CORNER_RADIUS_PX);
+                    primaryCard.width, primaryCard.height,
+                    primaryMapZoom,
+                    primaryMapAnchorU,
+                    CarUiTokens.CARD_CORNER_RADIUS_PX);
             }
 
-            if (sg.splitMode && sg.supportsSplit() && dockProgramId != 0 && mediaCardTexId != 0) {
-                maybeUploadMediaCardTextureLocked();
-                if (mediaCardTexAllocated) {
-                    CarDisplayLayout.CardRect secCard = sg.splitSecondaryCard;
-                    drawTextureQuadLocked(
-                        mediaCardTexId,
-                        secCard.leftNdc(sg.outW), secCard.bottomNdc(sg.outH),
-                        secCard.rightNdc(sg.outW), secCard.topNdc(sg.outH));
+            if (sg.splitMode && sg.supportsSplit()) {
+                CarDisplayLayout.CardRect secCard = sg.splitSecondaryCard;
+                if (sg.appDisplaySplit && showingAppDisplay && hasAppFirstFrame) {
+                    CarDisplayLayout.CardRect appViewport = CarDisplayLayout.computeAppViewportInCard(
+                        secCard, appSurfaceWidth, appSurfaceHeight);
+                    drawCardOesLocked(
+                        oesTexApp, stMatrixApp,
+                        appViewport.leftNdc(sg.outW), appViewport.bottomNdc(sg.outH),
+                        appViewport.rightNdc(sg.outW), appViewport.topNdc(sg.outH),
+                        appViewport.width, appViewport.height, 1.0f, 0.5f,
+                        CarUiTokens.CARD_CORNER_RADIUS_PX);
+                } else if (!sg.appDisplaySplit && dockProgramId != 0 && mediaCardTexId != 0) {
+                    maybeUploadMediaCardTextureLocked();
+                    if (mediaCardTexAllocated) {
+                        drawTextureQuadLocked(
+                            mediaCardTexId,
+                            secCard.leftNdc(sg.outW), secCard.bottomNdc(sg.outH),
+                            secCard.rightNdc(sg.outW), secCard.topNdc(sg.outH));
+                    }
                 }
             }
 
@@ -1342,63 +1631,17 @@ public final class CarDisplayGlCompositor {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs);
             EGL14.eglSwapBuffers(eglDisplay, eglSurface);
 
+            long clusterIntervalNs = effectiveClusterLiveMapIntervalNs(renderStartNs);
             if (clusterEglSurface != EGL14.EGL_NO_SURFACE
-                    && (lastClusterRenderNs == 0L || (renderStartNs - lastClusterRenderNs) >= CLUSTER_MIN_INTERVAL_NS)) {
+                    && (lastClusterRenderNs == 0L || (renderStartNs - lastClusterRenderNs) >= clusterIntervalNs)) {
                 renderClusterFrameLocked(renderStartNs, false);
                 ensureEglCurrentLocked();
             }
         } catch (Throwable ignored) {}
     }
 
-    private static final class ClusterCardRenderState {
-        final boolean showLiveMap;
-        final boolean night;
-        final Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap;
-        final ClusterMapLayout.BannerModel model;
-        final String secondaryText;
-        final String remainTimeText;
-        final String etaClock;
-        final int signalColor;
-        final String signalText;
-        final float routeProgress;
-        final String mediaLabel;
-        final String standbyTitle;
-        final String standbySubtitle;
-        final String fingerprint;
 
-        ClusterCardRenderState(
-                boolean showLiveMap,
-                boolean night,
-                Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap,
-                ClusterMapLayout.BannerModel model,
-                String secondaryText,
-                String remainTimeText,
-                String etaClock,
-                int signalColor,
-                String signalText,
-                float routeProgress,
-                String mediaLabel,
-                String standbyTitle,
-                String standbySubtitle,
-                String fingerprint) {
-            this.showLiveMap = showLiveMap;
-            this.night = night;
-            this.snap = snap;
-            this.model = model;
-            this.secondaryText = secondaryText;
-            this.remainTimeText = remainTimeText;
-            this.etaClock = etaClock;
-            this.signalColor = signalColor;
-            this.signalText = signalText;
-            this.routeProgress = routeProgress;
-            this.mediaLabel = mediaLabel;
-            this.standbyTitle = standbyTitle;
-            this.standbySubtitle = standbySubtitle;
-            this.fingerprint = fingerprint;
-        }
-    }
-
-    private ClusterCardRenderState buildClusterCardRenderStateLocked(
+    private ClusterCanvasRenderer.ClusterCardRenderState buildClusterCardRenderStateLocked(
             boolean showLiveMap,
             Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap) {
         String etaClock = (snap != null && snap.etaEpochSec > 0L)
@@ -1410,7 +1653,7 @@ public final class CarDisplayGlCompositor {
         if (showLiveMap) {
             String fp = "map|" + model.fingerprint + "|" + night + "|" + clusterOutW + "x" + clusterOutH
                 + "|" + clusterSafeX + "," + clusterSafeY + "," + clusterSafeW + "," + clusterSafeH;
-            return new ClusterCardRenderState(
+            return new ClusterCanvasRenderer.ClusterCardRenderState(
                 true, night, snap, model, "", "", etaClock, 0, "", 0f, "", "", "", fp);
         }
 
@@ -1456,9 +1699,42 @@ public final class CarDisplayGlCompositor {
             + remainTimeText + "|" + signalColor + "|" + signalText + "|" + progBucket + "|"
             + standbyTitle + "|" + standbySubtitle + "|" + mediaLabel + "|" + clusterOutW + "x" + clusterOutH
             + "|" + clusterSafeX + "," + clusterSafeY + "," + clusterSafeW + "," + clusterSafeH;
-        return new ClusterCardRenderState(
+        return new ClusterCanvasRenderer.ClusterCardRenderState(
             false, night, snap, model, secondaryText, remainTimeText, etaClock,
             signalColor, signalText, progress, mediaLabel, standbyTitle, standbySubtitle, fp);
+    }
+
+    private void clusterGlFailure(String operation, int code) {
+        long nowNs = System.nanoTime();
+        if (log != null && nowNs - lastClusterErrorNs >= 2_000_000_000L) {
+            lastClusterErrorNs = nowNs;
+            log.event("CLUSTER_GL_FAILURE", "op=" + operation + " code=" + code + " swaps=" + clusterSwapCount);
+        }
+    }
+
+    private String measureClusterMap() {
+        int safeWidth = clusterSafeW > 0 ? clusterSafeW : clusterOutW;
+        int safeHeight = clusterSafeH > 0 ? clusterSafeH : clusterOutH;
+        int width = Math.min(96, safeWidth);
+        int height = Math.min(4, safeHeight);
+        int left = clusterSafeX + (safeWidth - width) / 2;
+        int bottom = clusterOutH - clusterSafeY - (safeHeight + height) / 2;
+        if (left < 0 || bottom < 0 || left + width > clusterOutW || bottom + height > clusterOutH) {
+            return " sample=outside";
+        }
+        ByteBuffer pixels = ByteBuffer.allocateDirect(width * height * 4);
+        GLES20.glReadPixels(left, bottom, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
+        int error = GLES20.glGetError();
+        if (error != GLES20.GL_NO_ERROR) return " sampleError=" + error;
+        int darkest = 255;
+        int brightest = 0;
+        for (int offset = 0; offset < pixels.capacity(); offset += 4) {
+            int luma = (77 * (pixels.get(offset) & 255) + 150 * (pixels.get(offset + 1) & 255)
+                + 29 * (pixels.get(offset + 2) & 255)) >> 8;
+            darkest = Math.min(darkest, luma);
+            brightest = Math.max(brightest, luma);
+        }
+        return " lumaMin=" + darkest + " lumaMax=" + brightest;
     }
 
     private void renderClusterFrameLocked(long renderNs, boolean forceRedraw) {
@@ -1466,6 +1742,7 @@ public final class CarDisplayGlCompositor {
                 || clusterOutW <= 0 || clusterOutH <= 0) {
             return;
         }
+        if (StreamSetupProbe.isClusterPaused() && lastClusterRenderNs != 0L) return;
         Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap = Iap2RouteGuidanceHelper.selectFresherSnapshot(
             AmapAutoNavTracker.queryCurrentSnapshot(),
             AmapLinkNavTracker.queryCurrentSnapshot(),
@@ -1480,42 +1757,62 @@ public final class CarDisplayGlCompositor {
             homeOverlayVisible,
             hasFirstFrame && surfaceTexturePrimary != null);
         if (showLiveMap) {
-            if (!forceRedraw && lastClusterRenderNs != 0L && (renderNs - lastClusterRenderNs) < CLUSTER_MIN_INTERVAL_NS) {
+            long clusterIntervalNs = effectiveClusterLiveMapIntervalNs(renderNs);
+            if (!forceRedraw && lastClusterRenderNs != 0L && (renderNs - lastClusterRenderNs) < clusterIntervalNs) {
                 return;
             }
         }
 
-        ClusterCardRenderState cardState = buildClusterCardRenderStateLocked(showLiveMap, snap);
+        ClusterCanvasRenderer.ClusterCardRenderState cardState = buildClusterCardRenderStateLocked(showLiveMap, snap);
         if (!showLiveMap) {
             boolean dirty = !clusterOverlayTexAllocated
                 || !cardState.fingerprint.equals(lastClusterOverlayFingerprint);
+            long idleIntervalNs = (renderNs < clusterBoostUntilNs) ? 160_000_000L : 450_000_000L;
             if (!forceRedraw && !dirty && lastClusterRenderNs != 0L
-                    && (renderNs - lastClusterRenderNs) < 950_000_000L) {
+                    && (renderNs - lastClusterRenderNs) < idleIntervalNs) {
                 return;
             }
         }
 
         try {
             if (!EGL14.eglMakeCurrent(eglDisplay, clusterEglSurface, clusterEglSurface, eglContext)) {
+                clusterGlFailure("makeCurrent", EGL14.eglGetError());
                 return;
             }
-            lastClusterRenderNs = renderNs;
+            if (primaryFramePending && surfaceTexturePrimary != null) {
+                surfaceTexturePrimary.updateTexImage();
+                surfaceTexturePrimary.getTransformMatrix(stMatrixPrimary);
+                primaryFramePending = false;
+            }
+            float mapScale = 0f;
             GLES20.glViewport(0, 0, clusterOutW, clusterOutH);
-            GLES20.glClearColor(0.020f, 0.031f, 0.051f, 1f);
+            if (showLiveMap) {
+                GLES20.glClearColor(0f, 0f, 0f, 1f);
+            } else {
+                GLES20.glClearColor(0.020f, 0.031f, 0.051f, 1f);
+            }
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
             if (showLiveMap) {
                 CarDisplayLayout.CardRect primaryCard = splitGeo.activePrimaryCard();
-                int srcW = Math.max(1, primaryCard.width);
-                int srcH = Math.max(1, primaryCard.height);
-                float srcAspect = srcW / (float) srcH;
-                float dstAspect = clusterOutW / (float) Math.max(1, clusterOutH);
-                float ndcHalfW = srcAspect > dstAspect ? (srcAspect / dstAspect) : 1.0f;
-                float ndcHalfH = srcAspect < dstAspect ? (dstAspect / srcAspect) : 1.0f;
+                int srcW = primarySurfaceWidth > 0 ? primarySurfaceWidth : Math.max(1, primaryCard.width);
+                int srcH = primarySurfaceHeight > 0 ? primarySurfaceHeight : Math.max(1, primaryCard.height);
+                ClusterMapLayout.ClusterMapQuad quad = ClusterMapLayout.computeClusterMapQuad(
+                    srcW, srcH, clusterOutW, clusterOutH,
+                    clusterSafeX, clusterSafeY, clusterSafeW, clusterSafeH,
+                    clusterPrimaryPackage, hasStructuredGuidance, splitGeo.splitMode, clusterCropOffsetSteps);
+                mapScale = quad.scale;
+                float rightFadeFrac = ClusterMapLayout.resolveClusterRightFadeFrac(
+                    quad, clusterOutW, clusterSafeX, clusterSafeW);
+                float bottomFadeFrac = ClusterMapLayout.resolveClusterBottomFadeFrac(
+                    quad, clusterOutH, clusterSafeY, clusterSafeH);
+                float topFadeFrac = ClusterMapLayout.resolveClusterTopFadeFrac(
+                    quad, clusterOutH, clusterSafeY, clusterSafeH);
                 drawCardOesLocked(
                     oesTexPrimary, stMatrixPrimary,
-                    -ndcHalfW, -ndcHalfH, ndcHalfW, ndcHalfH,
-                    clusterOutW, clusterOutH, 1.0f, 0f);
+                    quad.ndcLeft, quad.ndcBottom, quad.ndcRight, quad.ndcTop,
+                    clusterOutW, clusterOutH, 1.0f, 0.5f, 0f,
+                    rightFadeFrac, bottomFadeFrac, topFadeFrac);
             }
 
             if (dockProgramId != 0 && clusterOverlayTexId != 0) {
@@ -1532,14 +1829,48 @@ public final class CarDisplayGlCompositor {
                 }
             }
 
+            String sample = "";
+            if (log != null && showLiveMap && clusterDiagnosticPending
+                    && renderNs - lastClusterDiagNs >= 500_000_000L
+                    && renderNs - lastClusterSampleNs >= 3_000_000_000L) {
+                lastClusterSampleNs = renderNs;
+                try {
+                    sample = measureClusterMap();
+                } catch (RuntimeException unavailable) {
+                    sample = " sample=unavailable";
+                }
+            }
             long ptsNs = Math.max(lastClusterSwapPtsNs + 1_000_000L, renderNs);
             lastClusterSwapPtsNs = ptsNs;
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, clusterEglSurface, ptsNs);
-            EGL14.eglSwapBuffers(eglDisplay, clusterEglSurface);
-        } catch (Throwable ignored) {}
+            if (!EGLExt.eglPresentationTimeANDROID(eglDisplay, clusterEglSurface, ptsNs)) {
+                clusterGlFailure("presentation", EGL14.eglGetError());
+            }
+            if (!EGL14.eglSwapBuffers(eglDisplay, clusterEglSurface)) {
+                clusterGlFailure("swap", EGL14.eglGetError());
+                return;
+            }
+            lastClusterRenderNs = renderNs;
+            clusterSwapCount++;
+            long elapsed = renderNs - lastClusterDiagNs;
+            if (log != null && (lastClusterDiagNs == 0L || elapsed >= 30_000_000_000L
+                    || (clusterDiagnosticPending && elapsed >= 500_000_000L))) {
+                log.event("CLUSTER_GL_FRAME", "live=" + showLiveMap + " guidance=" + hasStructuredGuidance
+                    + " home=" + homeOverlayVisible + " map=" + clusterPrimaryIsMapApp + " scale=" + mapScale
+                    + " source=" + primarySurfaceWidth + "x" + primarySurfaceHeight
+                    + " swaps=" + clusterSwapCount + " frame=" + primaryFrameSerial
+                    + " reused=" + (primaryFrameSerial == lastClusterSourceSerial)
+                    + " ageMs=" + (primaryFrameNs == 0L ? -1L : (renderNs - primaryFrameNs) / 1_000_000L)
+                    + sample);
+                lastClusterDiagNs = renderNs;
+                clusterDiagnosticPending = false;
+            }
+            lastClusterSourceSerial = primaryFrameSerial;
+        } catch (RuntimeException failure) {
+            clusterGlFailure(failure.getClass().getSimpleName(), EGL14.eglGetError());
+        }
     }
 
-    private void maybeUpdateClusterOverlayTextureLocked(ClusterCardRenderState state) {
+    private void maybeUpdateClusterOverlayTextureLocked(ClusterCanvasRenderer.ClusterCardRenderState state) {
         if (state.fingerprint.equals(lastClusterOverlayFingerprint) && clusterOverlayTexAllocated) {
             return;
         }
@@ -1571,9 +1902,9 @@ public final class CarDisplayGlCompositor {
             if (state.night && hasFirstFrame) {
                 canvas.drawColor(Color.argb(48, 0, 0, 0));
             }
-            drawClusterHudBanner(canvas, layout, state.model, state.night);
+            ClusterCanvasRenderer.drawClusterHudBanner(canvas, layout, state.model, state.night);
         } else {
-            drawClusterStyleACard(canvas, layout, state);
+            ClusterCanvasRenderer.drawClusterStyleACard(canvas, layout, state);
         }
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, clusterOverlayTexId);
@@ -1586,502 +1917,22 @@ public final class CarDisplayGlCompositor {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
     }
 
-    /** Renders the Style A immersive centered navigation/standby card inside {@code safeArea}. */
-    static void drawClusterStyleACard(
-            Canvas canvas,
-            ClusterMapLayout.Layout layout,
-            ClusterCardRenderState state) {
-        if (canvas == null || layout == null || state == null) return;
-        float vw = layout.viewW;
-        float vh = layout.viewH;
-        float cx = layout.safeX + layout.safeW * 0.5f;
-        float cy = layout.safeY + layout.safeH * 0.5f;
-        float s = Math.min(layout.safeW / 612f, layout.safeH / 526f);
-        float originX = cx - 306f * s;
-        float originY = layout.safeY + Math.max(0f, (layout.safeH - 526f * s) * 0.5f);
 
-        // 1. Ambient radial gradient background centered on safeArea
-        Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        bgPaint.setShader(new RadialGradient(
-            cx, cy, Math.max(vw, vh) * 0.52f,
-            state.night
-                ? new int[] { Color.rgb(18, 32, 54), Color.rgb(11, 18, 30), Color.rgb(5, 8, 13) }
-                : new int[] { Color.rgb(27, 45, 71), Color.rgb(16, 27, 44), Color.rgb(9, 16, 26) },
-            new float[] { 0f, 0.55f, 1f },
-            Shader.TileMode.CLAMP));
-        canvas.drawRect(0f, 0f, vw, vh, bgPaint);
 
-        // Subtle perspective horizon lines
-        Paint lineP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        lineP.setColor(state.night ? Color.argb(15, 56, 189, 248) : Color.argb(23, 125, 211, 252));
-        lineP.setStrokeWidth(Math.max(1f, 1.5f * s));
-        for (int i = -3; i <= 3; i++) {
-            canvas.drawLine(cx + i * 24f * s, originY + 270f * s, cx + i * 180f * s, vh, lineP);
-        }
-
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        if (!state.model.activeRoute) {
-            // Standby / Cruise card
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(2f, 3f * s));
-            p.setColor(Color.argb(115, 56, 189, 248));
-            canvas.drawCircle(cx, originY + 128f * s, 34f * s, p);
-
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.rgb(56, 189, 248));
-            Path navTri = new Path();
-            navTri.moveTo(cx, originY + 106f * s);
-            navTri.lineTo(cx + 12f * s, originY + 144f * s);
-            navTri.lineTo(cx, originY + 136f * s);
-            navTri.lineTo(cx - 12f * s, originY + 144f * s);
-            navTri.close();
-            canvas.drawPath(navTri, p);
-
-            p.setTextAlign(Paint.Align.CENTER);
-            p.setTypeface(TF_BOLD);
-            p.setFontFeatureSettings("tnum");
-            p.setColor(Color.rgb(248, 250, 252));
-            p.setTextSize(104f * s);
-            canvas.drawText(state.etaClock, cx, originY + 266f * s, p);
-
-            p.setFontFeatureSettings(null);
-            p.setTypeface(Typeface.SANS_SERIF);
-            p.setColor(Color.rgb(203, 213, 225));
-            p.setTextSize(26f * s);
-            canvas.drawText(state.standbyTitle, cx, originY + 328f * s, p);
-
-            p.setColor(Color.rgb(100, 116, 139));
-            p.setTextSize(20f * s);
-            canvas.drawText(state.standbySubtitle, cx, originY + 364f * s, p);
-
-            if (!state.mediaLabel.isEmpty()) {
-                p.setTextSize(22f * s);
-                String mTxt = android.text.TextUtils.ellipsize(
-                    "♪  " + state.mediaLabel,
-                    new android.text.TextPaint(p),
-                    layout.safeW - 84f * s,
-                    android.text.TextUtils.TruncateAt.END).toString();
-                float mw = p.measureText(mTxt) + 52f * s;
-                RectF pillRect = new RectF(cx - mw * 0.5f, originY + 422f * s, cx + mw * 0.5f, originY + 470f * s);
-                p.setColor(Color.argb(18, 255, 255, 255));
-                canvas.drawRoundRect(pillRect, 24f * s, 24f * s, p);
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(Math.max(1f, 1.5f * s));
-                p.setColor(Color.argb(36, 255, 255, 255));
-                canvas.drawRoundRect(pillRect, 24f * s, 24f * s, p);
-                p.setStyle(Paint.Style.FILL);
-                p.setColor(Color.rgb(226, 232, 240));
-                float baseY = pillRect.centerY() - (p.ascent() + p.descent()) * 0.5f;
-                canvas.drawText(mTxt, cx, baseY, p);
-            }
-            return;
-        }
-
-        // Active navigation Style A
-        // 1. Top traffic signal pill or subtitle
-        if (!state.signalText.isEmpty()) {
-            int dotColor;
-            int bgColor;
-            int borderColor;
-            int txtColor;
-            if (state.signalColor == AmapTrafficLightHelper.COLOR_RED) {
-                dotColor = Color.rgb(239, 68, 68);
-                bgColor = Color.argb(56, 239, 68, 68);
-                borderColor = Color.argb(190, 248, 113, 113);
-                txtColor = Color.rgb(254, 202, 202);
-            } else if (state.signalColor == AmapTrafficLightHelper.COLOR_GREEN) {
-                dotColor = Color.rgb(34, 197, 94);
-                bgColor = Color.argb(56, 34, 197, 94);
-                borderColor = Color.argb(190, 74, 222, 128);
-                txtColor = Color.rgb(187, 247, 208);
-            } else {
-                dotColor = Color.rgb(250, 204, 21);
-                bgColor = Color.argb(56, 234, 179, 8);
-                borderColor = Color.argb(190, 250, 204, 21);
-                txtColor = Color.rgb(254, 240, 138);
-            }
-            p.setTypeface(TF_SEMIBOLD);
-            p.setFontFeatureSettings("tnum");
-            p.setTextSize(22f * s);
-            float tw = p.measureText(state.signalText);
-            float pw = tw + 56f * s;
-            float ph = 40f * s;
-            float py = originY + 20f * s;
-            RectF sigRect = new RectF(cx - pw * 0.5f, py, cx + pw * 0.5f, py + ph);
-            p.setColor(bgColor);
-            canvas.drawRoundRect(sigRect, ph * 0.5f, ph * 0.5f, p);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1.5f, 2f * s));
-            p.setColor(borderColor);
-            canvas.drawRoundRect(sigRect, ph * 0.5f, ph * 0.5f, p);
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(dotColor);
-            canvas.drawCircle(sigRect.left + 22f * s, sigRect.centerY(), 7.5f * s, p);
-            p.setColor(txtColor);
-            p.setTextAlign(Paint.Align.LEFT);
-            canvas.drawText(state.signalText, sigRect.left + 38f * s,
-                sigRect.centerY() - (p.ascent() + p.descent()) * 0.5f, p);
-            p.setFontFeatureSettings(null);
-        } else {
-            p.setTextAlign(Paint.Align.CENTER);
-            p.setColor(Color.argb(190, 148, 163, 184));
-            p.setTextSize(21f * s);
-            canvas.drawText("实时导航指引", cx, originY + 46f * s, p);
-        }
-
-        // 2. Soft glow + Large maneuver icon + Big distance
-        Paint glowP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        glowP.setShader(new RadialGradient(
-            cx, originY + 152f * s, 110f * s,
-            new int[] { Color.argb(56, 56, 189, 248), Color.argb(0, 56, 189, 248) },
-            null, Shader.TileMode.CLAMP));
-        canvas.drawCircle(cx, originY + 152f * s, 110f * s, glowP);
-
-        String[] distParts = ClusterMapLayout.splitDistance(state.snap != null ? state.snap.segRemainDisM : 0);
-        p.setStyle(Paint.Style.FILL);
-        p.setTypeface(TF_BOLD);
-        p.setFontFeatureSettings("tnum");
-        p.setTextSize(84f * s);
-        float numW = p.measureText(distParts[0]);
-        p.setTypeface(TF_SEMIBOLD);
-        p.setTextSize(34f * s);
-        float unitW = distParts[1].isEmpty() ? 0f : p.measureText(distParts[1]);
-        float gapAfterIcon = 22f * s;
-        float gapAfterNum = distParts[1].isEmpty() ? 0f : 8f * s;
-        float iconW = 104f * s;
-        float totalW = iconW + gapAfterIcon + numW + gapAfterNum + unitW;
-        float startX = cx - totalW * 0.5f;
-
-        drawManeuverGlyph(canvas, startX + iconW * 0.5f, originY + 158f * s, 52f * s, state.model.maneuverType);
-        p.setTextAlign(Paint.Align.LEFT);
-        p.setTypeface(TF_BOLD);
-        p.setFontFeatureSettings("tnum");
-        p.setColor(Color.WHITE);
-        p.setTextSize(84f * s);
-        canvas.drawText(distParts[0], startX + iconW + gapAfterIcon, originY + 188f * s, p);
-        if (!distParts[1].isEmpty()) {
-            p.setTypeface(TF_SEMIBOLD);
-            p.setColor(Color.rgb(203, 213, 225));
-            p.setTextSize(34f * s);
-            canvas.drawText(distParts[1], startX + iconW + gapAfterIcon + numW + gapAfterNum, originY + 184f * s, p);
-        }
-
-        // 3. Prefix + Road name + Secondary maneuver
-        p.setFontFeatureSettings(null);
-        p.setTextAlign(Paint.Align.CENTER);
-        p.setTypeface(Typeface.SANS_SERIF);
-        p.setColor(Color.rgb(148, 163, 184));
-        p.setTextSize(22f * s);
-        String prefix = (state.snap != null && state.snap.afterRoadName != null && !state.snap.afterRoadName.trim().isEmpty())
-            ? "进入" : "沿当前";
-        canvas.drawText(prefix, cx, originY + 236f * s, p);
-
-        p.setTypeface(TF_BOLD);
-        p.setColor(Color.rgb(248, 250, 252));
-        p.setTextSize(40f * s);
-        String roadEllip = android.text.TextUtils.ellipsize(
-            state.model.roadText, new android.text.TextPaint(p),
-            layout.safeW - 36f * s, android.text.TextUtils.TruncateAt.END).toString();
-        canvas.drawText(roadEllip, cx, originY + 282f * s, p);
-
-        if (!state.secondaryText.isEmpty()) {
-            p.setTypeface(Typeface.SANS_SERIF);
-            p.setColor(Color.rgb(148, 163, 184));
-            p.setTextSize(22f * s);
-            canvas.drawText(state.secondaryText, cx, originY + 324f * s, p);
-        }
-
-        // 4. Centered lane-guidance pill
-        if (!state.model.lanes.isEmpty()) {
-            int count = state.model.lanes.size();
-            float laneW = 54f * s;
-            float boxW = count * laneW + 24f * s;
-            float boxH = 58f * s;
-            float bx = cx - boxW * 0.5f;
-            float by = originY + 354f * s;
-            RectF laneRect = new RectF(bx, by, bx + boxW, by + boxH);
-            p.setColor(Color.argb(15, 255, 255, 255));
-            canvas.drawRoundRect(laneRect, 16f * s, 16f * s, p);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, 1.5f * s));
-            p.setColor(Color.argb(30, 255, 255, 255));
-            canvas.drawRoundRect(laneRect, 16f * s, 16f * s, p);
-            p.setStyle(Paint.Style.FILL);
-            Paint divP = new Paint(Paint.ANTI_ALIAS_FLAG);
-            divP.setColor(Color.argb(30, 255, 255, 255));
-            divP.setStrokeWidth(Math.max(1f, s));
-            for (int i = 0; i < count; i++) {
-                Iap2RouteGuidanceHelper.LaneInfo li = state.model.lanes.get(i);
-                boolean good = li.status == Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED
-                    || li.status == Iap2RouteGuidanceHelper.LANE_STATUS_GOOD;
-                int deg = (li.angles != null && li.angles.length > 0) ? li.angles[0] : 0;
-                int color = good ? Color.rgb(56, 189, 248) : Color.argb(88, 148, 163, 184);
-                float lcx = bx + 12f * s + i * laneW + laneW * 0.5f;
-                drawLaneArrowGlyph(canvas, lcx, by + boxH * 0.5f, 19f * s, deg, color);
-                if (i < count - 1) {
-                    canvas.drawLine(lcx + laneW * 0.5f, by + 12f * s, lcx + laneW * 0.5f, by + boxH - 12f * s, divP);
-                }
-            }
-        }
-
-        // 5. Divider + Progress bar + Bottom ETA summary
-        float divY = originY + 434f * s;
-        float divLeft = originX + 44f * s;
-        float divRight = originX + 568f * s;
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(Math.max(1f, 1.5f * s));
-        p.setColor(Color.argb(26, 255, 255, 255));
-        canvas.drawLine(divLeft, divY, divRight, divY, p);
-        if (state.routeProgress > 0f) {
-            p.setStrokeWidth(Math.max(2f, 3f * s));
-            p.setColor(Color.rgb(56, 189, 248));
-            canvas.drawLine(divLeft, divY, divLeft + (divRight - divLeft) * state.routeProgress, divY, p);
-        }
-
-        p.setStyle(Paint.Style.FILL);
-        p.setTextAlign(Paint.Align.CENTER);
-        p.setTypeface(TF_SEMIBOLD);
-        p.setFontFeatureSettings("tnum");
-        p.setColor(Color.rgb(248, 250, 252));
-        p.setTextSize(26f * s);
-        String remDistClean = state.model.remainingText.replaceFirst("^剩余\\s*", "");
-        String etaClean = state.model.etaText.replaceFirst("^预计\\s*", "");
-        StringBuilder footer = new StringBuilder();
-        if (!remDistClean.isEmpty()) footer.append(remDistClean);
-        if (!state.remainTimeText.isEmpty()) {
-            if (footer.length() > 0) footer.append("  ·  ");
-            footer.append(state.remainTimeText);
-        }
-        if (!etaClean.isEmpty()) {
-            if (footer.length() > 0) footer.append("  ·  ");
-            footer.append(etaClean);
-        }
-        if (footer.length() > 0) {
-            String footEllip = android.text.TextUtils.ellipsize(
-                footer.toString(), new android.text.TextPaint(p),
-                layout.safeW - 36f * s, android.text.TextUtils.TruncateAt.END).toString();
-            canvas.drawText(footEllip, cx, originY + 478f * s, p);
-        }
-    }
-
-    /** Renders a dark BMW CarPlay cluster navigation HUD banner inside {@code safeArea}. */
-    static void drawClusterHudBanner(
-            Canvas canvas,
-            ClusterMapLayout.Layout layout,
-            ClusterMapLayout.BannerModel model,
-            boolean night) {
-        if (canvas == null || layout == null || model == null) return;
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        float marginX = Math.max(12f, layout.padding);
-        float barLeft = layout.safeX + marginX;
-        float barRight = layout.safeX + layout.safeW - marginX;
-        if (barRight <= barLeft + 80f) {
-            barLeft = layout.safeX;
-            barRight = layout.safeX + layout.safeW;
-        }
-        float bh = model.activeRoute
-            ? Math.max(76f, layout.bannerHeight)
-            : Math.max(46f, layout.bannerHeight * 0.65f);
-        float top = layout.topBanner ? (layout.safeY + 10f) : (layout.safeY + layout.safeH - bh - 10f);
-        float bottom = top + bh;
-        RectF barRect = new RectF(barLeft, top, barRight, bottom);
-
-        p.setStyle(Paint.Style.FILL);
-        p.setColor(night ? Color.argb(220, 12, 18, 28) : Color.argb(228, 17, 24, 39));
-        canvas.drawRoundRect(barRect, 20f, 20f, p);
-
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(2f);
-        p.setColor(Color.argb(64, 255, 255, 255));
-        canvas.drawRoundRect(barRect, 20f, 20f, p);
-        p.setStyle(Paint.Style.FILL);
-
-        if (!model.activeRoute) {
-            p.setColor(Color.rgb(226, 232, 240));
-            p.setTextSize(Math.max(20f, bh * 0.45f));
-            float baseY = top + bh * 0.5f - (p.ascent() + p.descent()) * 0.5f;
-            canvas.drawText(model.roadText, barLeft + 22f, baseY, p);
-            if (!model.etaText.isEmpty()) {
-                p.setTextAlign(Paint.Align.RIGHT);
-                p.setColor(Color.rgb(148, 163, 184));
-                canvas.drawText(model.etaText, barRight - 22f, baseY, p);
-            }
-            return;
-        }
-
-        float iconSize = bh * 0.58f;
-        float iconCx = barLeft + 22f + iconSize * 0.5f;
-        float iconCy = top + bh * 0.5f;
-        drawManeuverGlyph(canvas, iconCx, iconCy, iconSize * 0.45f, model.maneuverType);
-
-        float rightReserve = 0f;
-        if (!model.etaText.isEmpty() || !model.remainingText.isEmpty()) {
-            p.setTextAlign(Paint.Align.RIGHT);
-            p.setTypeface(TF_SEMIBOLD);
-            p.setFontFeatureSettings("tnum");
-            p.setColor(Color.rgb(226, 232, 240));
-            p.setTextSize(Math.max(18f, bh * 0.28f));
-            if (!model.etaText.isEmpty()) {
-                canvas.drawText(model.etaText, barRight - 20f, top + bh * 0.42f, p);
-                rightReserve = Math.max(rightReserve, p.measureText(model.etaText));
-            }
-            if (!model.remainingText.isEmpty()) {
-                p.setColor(Color.rgb(148, 163, 184));
-                canvas.drawText(model.remainingText, barRight - 20f, top + bh * 0.78f, p);
-                rightReserve = Math.max(rightReserve, p.measureText(model.remainingText));
-            }
-            rightReserve += 36f;
-        }
-
-        float textLeft = barLeft + 34f + iconSize;
-        float availW = Math.max(80f, barRight - rightReserve - textLeft - 16f);
-        p.setTextAlign(Paint.Align.LEFT);
-        p.setTypeface(TF_BOLD);
-        p.setFontFeatureSettings("tnum");
-        p.setColor(Color.WHITE);
-        p.setTextSize(Math.max(24f, bh * 0.40f));
-        canvas.drawText(model.distanceText, textLeft, top + bh * 0.45f, p);
-        float distW = p.measureText(model.distanceText) + 16f;
-
-        p.setTypeface(Typeface.SANS_SERIF);
-        p.setFontFeatureSettings(null);
-        p.setColor(Color.rgb(203, 213, 225));
-        p.setTextSize(Math.max(18f, bh * 0.28f));
-        float roadAvail = Math.max(60f, availW - distW);
-        CharSequence roadEllip = android.text.TextUtils.ellipsize(
-            model.roadText, new android.text.TextPaint(p), roadAvail, android.text.TextUtils.TruncateAt.END);
-        canvas.drawText(roadEllip.toString(), textLeft + distW, top + bh * 0.44f, p);
-
-        if (!model.lanes.isEmpty()) {
-            float laneCy = top + bh * 0.74f;
-            float laneX = textLeft;
-            float laneSize = Math.max(18f, bh * 0.25f);
-            float laneGap = 10f;
-            for (int i = 0; i < model.lanes.size() && (laneX + laneSize) < (textLeft + availW); i++) {
-                Iap2RouteGuidanceHelper.LaneInfo li = model.lanes.get(i);
-                boolean good = li.status == Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED
-                    || li.status == Iap2RouteGuidanceHelper.LANE_STATUS_GOOD;
-                int deg = (li.angles != null && li.angles.length > 0) ? li.angles[0] : 0;
-                int color = good ? Color.rgb(48, 209, 88) : Color.argb(98, 203, 213, 225);
-                drawLaneArrowGlyph(canvas, laneX + laneSize * 0.5f, laneCy, laneSize * 0.46f, deg, color);
-                laneX += laneSize + laneGap;
-            }
-        }
-    }
-
-    private static void drawLaneArrowGlyph(Canvas canvas, float cx, float cy, float r, int deg, int color) {
-        Paint lp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        lp.setStyle(Paint.Style.STROKE);
-        lp.setStrokeWidth(Math.max(2.8f, r * 0.34f));
-        lp.setStrokeCap(Paint.Cap.ROUND);
-        lp.setStrokeJoin(Paint.Join.ROUND);
-        lp.setColor(color);
-
-        Path path = new Path();
-        if (deg <= -60) {
-            path.moveTo(cx + r * 0.3f, cy + r * 0.9f);
-            path.lineTo(cx + r * 0.3f, cy - r * 0.1f);
-            path.lineTo(cx - r * 0.7f, cy - r * 0.1f);
-            canvas.drawPath(path, lp);
-            drawArrowHead(canvas, lp, cx - r * 0.7f, cy - r * 0.1f, -1f, 0f, r * 0.55f);
-        } else if (deg <= -25) {
-            path.moveTo(cx + r * 0.2f, cy + r * 0.9f);
-            path.lineTo(cx + r * 0.2f, cy + r * 0.1f);
-            path.lineTo(cx - r * 0.55f, cy - r * 0.75f);
-            canvas.drawPath(path, lp);
-            drawArrowHead(canvas, lp, cx - r * 0.55f, cy - r * 0.75f, -0.7f, -0.7f, r * 0.52f);
-        } else if (deg >= 60) {
-            path.moveTo(cx - r * 0.3f, cy + r * 0.9f);
-            path.lineTo(cx - r * 0.3f, cy - r * 0.1f);
-            path.lineTo(cx + r * 0.7f, cy - r * 0.1f);
-            canvas.drawPath(path, lp);
-            drawArrowHead(canvas, lp, cx + r * 0.7f, cy - r * 0.1f, 1f, 0f, r * 0.55f);
-        } else if (deg >= 25) {
-            path.moveTo(cx - r * 0.2f, cy + r * 0.9f);
-            path.lineTo(cx - r * 0.2f, cy + r * 0.1f);
-            path.lineTo(cx + r * 0.55f, cy - r * 0.75f);
-            canvas.drawPath(path, lp);
-            drawArrowHead(canvas, lp, cx + r * 0.55f, cy - r * 0.75f, 0.7f, -0.7f, r * 0.52f);
-        } else {
-            path.moveTo(cx, cy + r * 0.9f);
-            path.lineTo(cx, cy - r * 0.85f);
-            canvas.drawPath(path, lp);
-            drawArrowHead(canvas, lp, cx, cy - r * 0.85f, 0f, -1f, r * 0.55f);
-        }
-    }
-
-    private static void drawManeuverGlyph(Canvas canvas, float cx, float cy, float r, int maneuverType) {
-        Paint mp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        mp.setStyle(Paint.Style.STROKE);
-        mp.setStrokeWidth(Math.max(5f, r * 0.22f));
-        mp.setStrokeCap(Paint.Cap.ROUND);
-        mp.setStrokeJoin(Paint.Join.ROUND);
-        mp.setColor(Color.rgb(56, 189, 248));
-
-        Path path = new Path();
-        if (maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_LEFT_TURN
-                || maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_SHARP_LEFT_TURN) {
-            path.moveTo(cx + r * 0.35f, cy + r * 0.85f);
-            path.lineTo(cx + r * 0.35f, cy - r * 0.15f);
-            path.lineTo(cx - r * 0.65f, cy - r * 0.15f);
-            canvas.drawPath(path, mp);
-            drawArrowHead(canvas, mp, cx - r * 0.65f, cy - r * 0.15f, -1f, 0f, r * 0.38f);
-        } else if (maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_RIGHT_TURN
-                || maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_SHARP_RIGHT_TURN) {
-            path.moveTo(cx - r * 0.35f, cy + r * 0.85f);
-            path.lineTo(cx - r * 0.35f, cy - r * 0.15f);
-            path.lineTo(cx + r * 0.65f, cy - r * 0.15f);
-            canvas.drawPath(path, mp);
-            drawArrowHead(canvas, mp, cx + r * 0.65f, cy - r * 0.15f, 1f, 0f, r * 0.38f);
-        } else if (maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_SLIGHT_LEFT_TURN
-                || maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_KEEP_LEFT) {
-            path.moveTo(cx + r * 0.25f, cy + r * 0.85f);
-            path.lineTo(cx + r * 0.25f, cy + r * 0.10f);
-            path.lineTo(cx - r * 0.45f, cy - r * 0.65f);
-            canvas.drawPath(path, mp);
-            drawArrowHead(canvas, mp, cx - r * 0.45f, cy - r * 0.65f, -0.7f, -0.7f, r * 0.36f);
-        } else if (maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_SLIGHT_RIGHT_TURN
-                || maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_KEEP_RIGHT
-                || maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_OFF_RAMP) {
-            path.moveTo(cx - r * 0.25f, cy + r * 0.85f);
-            path.lineTo(cx - r * 0.25f, cy + r * 0.10f);
-            path.lineTo(cx + r * 0.45f, cy - r * 0.65f);
-            canvas.drawPath(path, mp);
-            drawArrowHead(canvas, mp, cx + r * 0.45f, cy - r * 0.65f, 0.7f, -0.7f, r * 0.36f);
-        } else if (maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_U_TURN) {
-            path.moveTo(cx + r * 0.40f, cy + r * 0.85f);
-            path.lineTo(cx + r * 0.40f, cy - r * 0.25f);
-            path.arcTo(new RectF(cx - r * 0.45f, cy - r * 0.75f, cx + r * 0.40f, cy + r * 0.15f), 0f, -180f, false);
-            path.lineTo(cx - r * 0.45f, cy + r * 0.50f);
-            canvas.drawPath(path, mp);
-            drawArrowHead(canvas, mp, cx - r * 0.45f, cy + r * 0.50f, 0f, 1f, r * 0.36f);
-        } else if (maneuverType == Iap2RouteGuidanceHelper.MAN_TYPE_ARRIVE_AT_DESTINATION) {
-            mp.setColor(Color.rgb(34, 197, 94));
-            canvas.drawCircle(cx, cy, r * 0.55f, mp);
-            mp.setStyle(Paint.Style.FILL);
-            canvas.drawCircle(cx, cy, r * 0.22f, mp);
-        } else {
-            path.moveTo(cx, cy + r * 0.85f);
-            path.lineTo(cx, cy - r * 0.75f);
-            canvas.drawPath(path, mp);
-            drawArrowHead(canvas, mp, cx, cy - r * 0.75f, 0f, -1f, r * 0.38f);
-        }
-    }
-
-    private static void drawArrowHead(Canvas canvas, Paint p, float tipX, float tipY, float dx, float dy, float size) {
-        float px = -dy;
-        float py = dx;
-        Path head = new Path();
-        head.moveTo(tipX - dx * size + px * size * 0.6f, tipY - dy * size + py * size * 0.6f);
-        head.lineTo(tipX, tipY);
-        head.lineTo(tipX - dx * size - px * size * 0.6f, tipY - dy * size - py * size * 0.6f);
-        canvas.drawPath(head, p);
+    private void drawCardOesLocked(
+            int texId, float[] matrix,
+            float ndcLeft, float ndcBottom, float ndcRight, float ndcTop,
+            int cardWidthPx, int cardHeightPx, float zoom, float zoomCenterU, float cornerRadiusPx) {
+        drawCardOesLocked(
+            texId, matrix, ndcLeft, ndcBottom, ndcRight, ndcTop,
+            cardWidthPx, cardHeightPx, zoom, zoomCenterU, cornerRadiusPx, 0f, 0f, 0f);
     }
 
     private void drawCardOesLocked(
             int texId, float[] matrix,
             float ndcLeft, float ndcBottom, float ndcRight, float ndcTop,
-            int cardWidthPx, int cardHeightPx, float zoom, float cornerRadiusPx) {
+            int cardWidthPx, int cardHeightPx, float zoom, float zoomCenterU, float cornerRadiusPx,
+            float rightFadeFrac, float bottomFadeFrac, float topFadeFrac) {
         quadScratch[0] = ndcLeft;  quadScratch[1]  = ndcBottom; quadScratch[2]  = 0f; quadScratch[3]  = 0f;
         quadScratch[4] = ndcRight; quadScratch[5]  = ndcBottom; quadScratch[6]  = 1f; quadScratch[7]  = 0f;
         quadScratch[8] = ndcLeft;  quadScratch[9]  = ndcTop;    quadScratch[10] = 0f; quadScratch[11] = 1f;
@@ -2096,7 +1947,10 @@ public final class CarDisplayGlCompositor {
         GLES20.glUniform1i(uTextureLoc, 0);
         GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, matrix, 0);
         if (uZoomLoc >= 0) {
-            GLES20.glUniform1f(uZoomLoc, Math.max(1.0f, Math.min(1.35f, zoom)));
+            GLES20.glUniform1f(uZoomLoc, Math.max(1.0f, Math.min(ClusterMapLayout.MAX_CLUSTER_ALIGN_SCALE, zoom)));
+        }
+        if (uZoomCenterULoc >= 0) {
+            GLES20.glUniform1f(uZoomCenterULoc, Math.max(0.01f, Math.min(0.99f, zoomCenterU)));
         }
         if (uCardSizeLoc >= 0) {
             GLES20.glUniform2f(uCardSizeLoc, Math.max(1f, (float) cardWidthPx), Math.max(1f, (float) cardHeightPx));
@@ -2117,6 +1971,15 @@ public final class CarDisplayGlCompositor {
             } else {
                 GLES20.glUniform4f(uBorderColorLoc, 0.059f, 0.090f, 0.165f, 0.10f);
             }
+        }
+        if (uRightFadeFracLoc >= 0) {
+            GLES20.glUniform1f(uRightFadeFracLoc, Math.max(0f, Math.min(0.5f, rightFadeFrac)));
+        }
+        if (uVerticalFadeFracLoc >= 0) {
+            GLES20.glUniform2f(
+                uVerticalFadeFracLoc,
+                Math.max(0f, Math.min(0.5f, bottomFadeFrac)),
+                Math.max(0f, Math.min(0.5f, topFadeFrac)));
         }
 
         vertexBuffer.position(0);
@@ -2156,9 +2019,13 @@ public final class CarDisplayGlCompositor {
 
     private void drawKnobFocusRingLocked(CarDisplayLayout.SplitGeometry sg) {
         int slot = knobFocusSlot;
-        CarDisplayLayout.CardRect card = (slot == CarDisplayLayout.SLOT_SECONDARY && sg.splitMode && sg.supportsSplit())
-            ? sg.splitSecondaryCard
-            : sg.activePrimaryCard();
+        boolean secondary = slot == CarDisplayLayout.SLOT_SECONDARY && sg.splitMode;
+        CarDisplayLayout.CardRect basePrimary = secondary ? sg.splitSecondaryCard : sg.activePrimaryCard();
+        boolean useAppViewport = showingAppDisplay && hasAppFirstFrame && secondary == sg.appDisplaySplit;
+        CarDisplayLayout.CardRect card = useAppViewport
+            ? CarDisplayLayout.computeAppViewportInCard(basePrimary, appSurfaceWidth, appSurfaceHeight)
+            : (sg.appDisplaySplit ? CarDisplayLayout.computeAppViewportInCard(
+                basePrimary, primarySurfaceWidth, primarySurfaceHeight) : basePrimary);
         if (card == null || card.width <= 0 || card.height <= 0) return;
 
         long nowNs = System.nanoTime();
@@ -2168,10 +2035,23 @@ public final class CarDisplayGlCompositor {
             glHandler.postDelayed(focusAnimRunnable, 16L);
         }
 
-        float fx1 = card.x + norm[0] * card.width;
-        float fx2 = card.x + norm[2] * card.width;
-        float fyTop = card.y + norm[1] * card.height;
-        float fyBot = card.y + norm[3] * card.height;
+        float zoom = (sg.appDisplaySplit || secondary || (useAppViewport && card != basePrimary))
+            ? 1.0f
+            : Math.max(1.0f, Math.min(1.35f, primaryZoom));
+        float nLeft = norm[0];
+        float nTop = norm[1];
+        float nRight = norm[2];
+        float nBot = norm[3];
+        if (zoom > 1.001f) {
+            nLeft = Math.max(0f, Math.min(1f, (nLeft - 0.5f) * zoom + 0.5f));
+            nTop = Math.max(0f, Math.min(1f, (nTop - 0.5f) * zoom + 0.5f));
+            nRight = Math.max(0f, Math.min(1f, (nRight - 0.5f) * zoom + 0.5f));
+            nBot = Math.max(0f, Math.min(1f, (nBot - 0.5f) * zoom + 0.5f));
+        }
+        float fx1 = card.x + nLeft * card.width;
+        float fx2 = card.x + nRight * card.width;
+        float fyTop = card.y + nTop * card.height;
+        float fyBot = card.y + nBot * card.height;
         float rw = Math.max(16f, Math.min(sg.outW, fx2 - fx1));
         float rh = Math.max(16f, Math.min(sg.outH, fyBot - fyTop));
 
@@ -3794,6 +3674,8 @@ public final class CarDisplayGlCompositor {
         destroyClusterSurfaceOnThreadLocked();
         if (glHandler != null) {
             glHandler.removeCallbacks(throttledRenderRunnable);
+            glHandler.removeCallbacks(clusterKeepAliveRunnable);
+            glHandler.removeCallbacks(clusterDeferredRenderRunnable);
             glHandler.removeCallbacks(staticRepaintRunnable);
             glHandler.removeCallbacks(mediaRepaintRunnable);
             glHandler.removeCallbacks(focusAnimRunnable);
@@ -3813,6 +3695,15 @@ public final class CarDisplayGlCompositor {
             try { surfaceTexturePrimary.release(); } catch (Throwable ignored) {}
             surfaceTexturePrimary = null;
         }
+        if (appDisplaySurface != null) {
+            try { appDisplaySurface.release(); } catch (Throwable ignored) {}
+            appDisplaySurface = null;
+        }
+        if (surfaceTextureApp != null) {
+            try { surfaceTextureApp.setOnFrameAvailableListener(null); } catch (Throwable ignored) {}
+            try { surfaceTextureApp.release(); } catch (Throwable ignored) {}
+            surfaceTextureApp = null;
+        }
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             if (eglContext != EGL14.EGL_NO_CONTEXT && eglSurface != EGL14.EGL_NO_SURFACE) {
                 try {
@@ -3822,6 +3713,10 @@ public final class CarDisplayGlCompositor {
             if (oesTexPrimary != 0) {
                 GLES20.glDeleteTextures(1, new int[] { oesTexPrimary }, 0);
                 oesTexPrimary = 0;
+            }
+            if (oesTexApp != 0) {
+                GLES20.glDeleteTextures(1, new int[] { oesTexApp }, 0);
+                oesTexApp = 0;
             }
             if (dockTexId != 0) {
                 GLES20.glDeleteTextures(1, new int[] { dockTexId }, 0);

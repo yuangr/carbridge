@@ -516,6 +516,9 @@ public final class WifiEndpointManager {
             String clientPairingId = (existingCred != null && existingCred.clientPairingId != null && !existingCred.clientPairingId.isEmpty())
                 ? existingCred.clientPairingId
                 : PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID;
+            String sharedDeviceUuid = dev.carbridge.probe.domain.DeviceUuidSession.resolveForSlot(
+                pairingSlot, existingCred != null ? existingCred.clientPairingId : null);
+            dev.carbridge.probe.domain.IdentityProbe.activeSessionDeviceUuid = sharedDeviceUuid;
 
             final CountDownLatch nsdReady = new CountDownLatch(2);
             boolean nsdStarted = false;
@@ -638,9 +641,11 @@ public final class WifiEndpointManager {
                                 onSessionSetupSuccess.run();
                             }
                         };
+                        boolean initialPreRecord = HeadunitProfileRegistry.shouldUsePreRecordScreenBootstrap(activeProfile, null);
+                        boolean initialDefer = !initialPreRecord;
                         String attemptResult = runSingleRtspAttempt(
                             wifiNetwork, processBound, targetHost, targetPort, attemptLocalIp, controllerDeviceId, canceled, log,
-                            true, false, true, false, true, true, true, trackedSetupSuccess, pairingStore,
+                            true, initialPreRecord, true, false, true, true, initialDefer, trackedSetupSuccess, pairingStore,
                             initDisplayW, initDisplayH);
                         if (("RTSP_PAIR_AUTH_FAILED".equals(attemptResult) || "RTSP_HAP_HANDSHAKE_FAILED".equals(attemptResult))
                                 && !canceled.getAsBoolean()) {
@@ -708,6 +713,36 @@ public final class WifiEndpointManager {
                             log.event("RTSP_TARGET_RETRY", "尝试下一候选端点: " + endpointCandidates.get(i + 1));
                         }
                         break;
+                    }
+                }
+            }
+            if (TargetHostSelector.shouldRunLateMdnsFallback(
+                    loopbackOverride, hostOverride, activeProfile.preferMdnsAirplay, lastError)
+                    && !canceled.getAsBoolean()) {
+                log.event("WIFI_LATE_MDNS_FALLBACK_BEGIN",
+                    "primary_profile=" + activeProfile.id + " error=" + lastError + "；启动 mDNS/IPv6 与多端口回退探测");
+                DiscoveredAirplayEndpoint lateEp = discoverAirplayEndpoint(context, true, 1800L, canceled, log);
+                List<TargetHostSelector.EndpointCandidate> lateCandidates =
+                    TargetHostSelector.buildLateFallbackCandidates(
+                        candidates,
+                        lateEp != null ? lateEp.host : null,
+                        lateEp != null ? lateEp.port : 0,
+                        endpointCandidates);
+                for (int li = 0; li < lateCandidates.size(); li++) {
+                    if (canceled.getAsBoolean()) return "CANCELED";
+                    TargetHostSelector.EndpointCandidate ep = lateCandidates.get(li);
+                    log.event("RTSP_LATE_FALLBACK_CONNECT",
+                        "target=" + ep.host + ":" + ep.port + " source=" + ep.source
+                            + " (" + (li + 1) + "/" + lateCandidates.size() + ")");
+                    try {
+                        boolean fallbackPreRecord = HeadunitProfileRegistry.shouldUsePreRecordScreenBootstrap(activeProfile, null);
+                        return runSingleRtspAttempt(
+                            wifiNetwork, processBound, ep.host, ep.port, attemptLocalIp, controllerDeviceId, canceled, log,
+                            true, fallbackPreRecord, true, false, true, true, !fallbackPreRecord, onSessionSetupSuccess, pairingStore,
+                            initDisplayW, initDisplayH);
+                    } catch (IOException lateEx) {
+                        log.event("RTSP_TCP_FAILED",
+                            "target=" + ep.host + ":" + ep.port + " exception=" + lateEx.getClass().getSimpleName());
                     }
                 }
             }
@@ -1301,6 +1336,14 @@ public final class WifiEndpointManager {
                         return MediaCodecAudioSource.createNavAudioSource(l, audioFormatMask);
                     }
                 });
+            dev.carbridge.probe.domain.StreamSetupProbe.setAlertRingtoneSourceFactory(
+                new dev.carbridge.probe.domain.AudioFrameSource.Factory() {
+                    @Override
+                    public dev.carbridge.probe.domain.AudioFrameSource create(
+                            dev.carbridge.probe.domain.ProbeSession.Log l) {
+                        return MediaCodecAudioSource.createSynthesizedRingtoneOpusSource(l);
+                    }
+                });
             try {
                 return RtspSession.run(socket.getInputStream(), socket.getOutputStream(), targetHost, port,
                     actualLocalIp, canceled, log, frameSource, allowRecordRetry, preRecordStreamSetup,
@@ -1321,10 +1364,22 @@ public final class WifiEndpointManager {
                             CarPlayAccessibilityService.dispatchHidReport(report, log);
                         }
                     },
-                    MediaCodecAudioSource::create);
+                    new dev.carbridge.probe.domain.AudioFrameSource.Factory() {
+                        @Override
+                        public dev.carbridge.probe.domain.AudioFrameSource create(ProbeSession.Log l) {
+                            return MediaCodecAudioSource.create(l);
+                        }
+
+                        @Override
+                        public dev.carbridge.probe.domain.AudioFrameSource create(
+                                ProbeSession.Log l, long audioFormatMask) {
+                            return MediaCodecAudioSource.createForFormat(l, audioFormatMask);
+                        }
+                    });
             } finally {
                 dev.carbridge.probe.domain.StreamSetupProbe.setAltVideoSourceFactory(null);
                 dev.carbridge.probe.domain.StreamSetupProbe.setNavAudioSourceFactory(null);
+                dev.carbridge.probe.domain.StreamSetupProbe.setAlertRingtoneSourceFactory(null);
                 if (frameSource != null) {
                     frameSource.release();
                 }

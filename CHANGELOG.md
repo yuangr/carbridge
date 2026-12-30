@@ -2,6 +2,23 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.0 · 2026-12-30（社区版架构解耦、极简双虚拟屏与宽屏分屏、仪表盘居中防黑屏、视频低延迟热切与低功耗 VFR）
+- **极简双虚拟屏与宽屏显示**：
+  - 引入独立地图专屏（`daemonProto=33`）与宽屏并排分屏（`Map + App` 双显），支持三档地图缩放（大/平衡/紧凑）、零裁剪主屏与高 DPI 大屏上限保护。
+  - 新增熄屏保活伪黑屏页（`FakeScreenOffActivity`）并修复结束投屏亮度恢复异常；优化 QQ 音乐横屏与 B 站跨屏续播。
+- **仪表盘副屏稳定性与居中优化**：
+  - 拆分独立 `ClusterCanvasRenderer` 与 `ClusterStreamCoordinator`，修复 `type=111` 副屏 `stopUI` 黑屏与二次导航恢复，新增视频播放时后台仪表盘低帧率降载、iAP2 RouteGuidance 突发流控与 2 步路线预览。
+  - 新增仪表盘 `safeArea` 右翼渐变与车标居中（`uRightFadeFrac` + `CLUSTER_SAFE_RIGHT_WING_RATIO`）及水平微调（`±6%` UI）。
+- **连接稳定性、低功耗与安全加固**：
+  - 新增三档 VFR 自适应帧率（60/30/20fps）、弱链跳旧帧、编码器动态码率降档自动恢复、倒车/借屏主屏保活与长借屏（`>3s`）音频重建。
+  - 新增蓝牙 ACL 自动连接与 Tasker/快捷指令自动化入口（`CarPlayAutomationReceiver`）；修复内置无线调试配对在非回环 Wi-Fi 接口 IP 上的 TLS 校验失败；收紧 `CarPlayHomeActivity` / `CarPlayMediaCardActivity` 为 `exported="false"`。
+- **音频流畅度与基础交互**：
+  - 音频 UDP 提升至 `QOS_DSCP_EF` 优先级；新增视频低延迟 `type=100` 零卡顿热切、`VideoSyncDelayBuffer` 音画同步缓冲、断连音量上限保护、通话挂断后自动恢复播放（`PostCallRestore`）与防回声策略（`VoipCallAudioPolicy`）。
+  - 方向盘语音键支持切换「系统语音助手 / 高德地图语音」；新增视频旋钮快进/快退 15 秒。
+  - 下放 `AudioStreamCoordinator`（宝马 iD7/iD9 音频降级协调状态机，标注为**社区实验性 / 待实车验证**）。
+- **架构解耦与跨平台构建**：
+  - 引入 `AppCatalog`、`SessionHealthSummary`、`DeviceUuidSession` 与 `CarBridgeEdition` 社区版开关；同步 `build-macos.sh`、`.github/ISSUE_TEMPLATE/` 及升级版 `tools/carplay_test_platform.py`。
+
 ## 0.8.0 · 2026-12-22（社区版 Core 架构解耦、低功耗 VFR、倒车保活恢复、仪表盘副屏保活防黑屏与通话/音频流畅度优化）
 - **核心稳定性与低功耗**：
   - 引入三档 VFR 自适应降帧（60/30/20fps）、弱链过期非 IDR 帧丢弃与会话健康摘要（`SESSION_HEALTH_SUMMARY`）。

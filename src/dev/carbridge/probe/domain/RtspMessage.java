@@ -350,8 +350,14 @@ public final class RtspMessage {
     public static byte[] buildTurnByTurnModesChangedPlist(boolean turnByTurnActive) {
         return AirplayPlistBuilders.buildTurnByTurnModesChangedPlist(turnByTurnActive);
     }
+    public static byte[] buildChangeModesTakeScreenPlist() {
+        return AirplayPlistBuilders.buildChangeModesTakeScreenPlist();
+    }
     public static byte[] buildMainAudioTeardownPlist(long streamConnectionId) {
         return AirplayPlistBuilders.buildMainAudioTeardownPlist(streamConnectionId);
+    }
+    public static byte[] buildMainAudioTeardownPlist(int streamType, long streamConnectionId) {
+        return AirplayPlistBuilders.buildMainAudioTeardownPlist(streamType, streamConnectionId);
     }
     public static byte[] buildChangeModesResponsePlist(boolean acceptScreen, boolean acceptAudio) {
         return AirplayPlistBuilders.buildChangeModesResponsePlist(acceptScreen, acceptAudio);
@@ -390,6 +396,29 @@ public final class RtspMessage {
             boolean advertiseAltScreenUrls, boolean advertiseUiContextUrls) {
         return AirplayPlistBuilders.buildPostSetupInfoQualifierPlist(
             advertiseAltScreenUrls, advertiseUiContextUrls);
+    }
+    public static byte[] buildGetAnchorRequest(
+            int cseq, String uri, String sessionUuid, String userAgent) {
+        byte[] body = AirplayPlistBuilders.buildGetAnchorRatePlist(1);
+        String ua = (userAgent != null && !userAgent.trim().isEmpty()) ? userAgent.trim() : "AirPlay/320.20";
+        String targetUri = (uri != null && !uri.trim().isEmpty()) ? uri.trim() : "/";
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("GETANCHOR ").append(targetUri).append(" RTSP/1.0\r\n");
+        sb.append("CSeq: ").append(cseq).append("\r\n");
+        sb.append("Content-Type: application/x-apple-binary-plist\r\n");
+        sb.append("Content-Length: ").append(body.length).append("\r\n");
+        if (sessionUuid != null && !sessionUuid.trim().isEmpty()) {
+            sb.append("X-Apple-Session-ID: ").append(sessionUuid.trim()).append("\r\n");
+        }
+        sb.append("User-Agent: ").append(ua).append("\r\n\r\n");
+        byte[] head = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] out = new byte[head.length + body.length];
+        System.arraycopy(head, 0, out, 0, head.length);
+        System.arraycopy(body, 0, out, head.length, body.length);
+        return out;
+    }
+    public static byte[] buildBufferedAudioTeardownBinaryPlist(long streamConnectionId) {
+        return AirplayPlistBuilders.buildBufferedAudioTeardownBinaryPlist(streamConnectionId);
     }
     public static byte[] buildAltScreenTeardownBinaryPlist(long streamConnectionId) {
         return AirplayPlistBuilders.buildAltScreenTeardownBinaryPlist(streamConnectionId);

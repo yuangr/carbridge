@@ -87,6 +87,11 @@ public final class CarBridgeEngine {
     private final Context appContext;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService teardownExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "CarBridge-Teardown");
+        t.setDaemon(true);
+        return t;
+    });
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private final CopyOnWriteArrayList<StateListener> listeners = new CopyOnWriteArrayList<>();
     private final List<BluetoothDevice> devices = new ArrayList<>();
@@ -985,6 +990,9 @@ public final class CarBridgeEngine {
                                 adapter, effPeer, useSdpFallback);
                             log.event("RFCOMM_CONNECTED", "direction=outgoing；"
                                 + (useSdpFallback ? "iAP2 SDP 通道" : "通道4") + "已连接，发起iAP2握手触发车机CarPlay");
+                            String btSlot = HeadunitProfileRegistry.resolveHapPairingSlot(false, effPeer != null ? effPeer.getAddress() : null, activeProfile.id);
+                            dev.carbridge.probe.domain.IdentityProbe.activeSessionDeviceUuid =
+                                dev.carbridge.probe.domain.DeviceUuidSession.resolveForSlot(btSlot, null);
                             return LinkProbeSession.run(socket.getInputStream(), socket.getOutputStream(),
                                 true, false, false, true,
                                 () -> token.get() || stopped.getAsBoolean(),
@@ -1150,6 +1158,9 @@ public final class CarBridgeEngine {
                     postEvent(ticket, "RFCOMM_CONNECTED", "字节通道已建立 direction=" + (inbound ? "incoming" : "outgoing") + "；车机已接入CarPlay通道");
                     if (mode.negotiatesLink()) {
                         errPhase = "LINK_NEGOTIATION";
+                        String btSlot = HeadunitProfileRegistry.resolveHapPairingSlot(false, peerMacForWifi, activeProfile.id);
+                        dev.carbridge.probe.domain.IdentityProbe.activeSessionDeviceUuid =
+                            dev.carbridge.probe.domain.DeviceUuidSession.resolveForSlot(btSlot, null);
                         result = LinkProbeSession.run(socket.getInputStream(), socket.getOutputStream(),
                             active, mode.observesAfterSync(), mode.requestsCertificate(), mode.requestsIdentity(),
                             mode.autoAccept(), Math.max(10_000L, endsAt - SystemClock.elapsedRealtime()), token::get,
@@ -1332,6 +1343,9 @@ public final class CarBridgeEngine {
             "btPerm=" + hasBluetoothPermissions()
                 + " notifListener=" + CarMediaSessionTracker.isNotificationAccessEnabled(appContext)
                 + " displayScaleMode=" + AppPreferences.loadDisplayScaleMode(appContext)
+                + " gnssInject=" + AppPreferences.loadVehicleGnssInjection(appContext)
+                + " audioMode=" + AppPreferences.playbackMode(appContext)
+                + " nav101=" + AppPreferences.loadIndependentNavAudio(appContext)
                 + " amapLink=(" + AmapLinkNavTracker.getDiagnosticSummary() + ")");
 
         final int ticket = generation;
@@ -1443,6 +1457,9 @@ public final class CarBridgeEngine {
                                 + " (第 " + attempts + "/" + maxAttempts + " 次)...");
                             BluetoothSocket socket = preAssistBt.connectBootstrap(adapter, carDevice, useSdp);
                             log.event("RFCOMM_CONNECTED", "direction=outgoing；前置" + (useSdp ? "SDP通道" : "通道4") + "已连接，发起 iAP2 握手");
+                            String btSlot = HeadunitProfileRegistry.resolveHapPairingSlot(false, carDevice != null ? carDevice.getAddress() : null, effProfile.id);
+                            dev.carbridge.probe.domain.IdentityProbe.activeSessionDeviceUuid =
+                                dev.carbridge.probe.domain.DeviceUuidSession.resolveForSlot(btSlot, null);
                             return LinkProbeSession.run(socket.getInputStream(), socket.getOutputStream(),
                                 true, false, false, true, true, 18_000L,
                                 () -> token.get() || preStop.get() || stopped.getAsBoolean(),
@@ -1547,6 +1564,9 @@ public final class CarBridgeEngine {
             if (sf != null) sf.cancel(false);
             preAssist.close();
             postEvent(ticket, "RFCOMM_CONNECTED", "direction=incoming；前置蓝牙 CarPlay 通道已连入");
+            String btSlot = HeadunitProfileRegistry.resolveHapPairingSlot(false, carDevice != null ? carDevice.getAddress() : null, effProfile.id);
+            dev.carbridge.probe.domain.IdentityProbe.activeSessionDeviceUuid =
+                dev.carbridge.probe.domain.DeviceUuidSession.resolveForSlot(btSlot, null);
             btRes = LinkProbeSession.run(inSock.getInputStream(), inSock.getOutputStream(),
                 false, false, false, true, true, 18_000L,
                 () -> token.get() || preStop.get(),
@@ -1806,16 +1826,24 @@ public final class CarBridgeEngine {
                 && !CarDisplayController.isVirtualDisplayActive()) {
             return;
         }
+        final BluetoothTransport oldTransport;
+        final AssistedBootstrap oldBootstrap;
+        final BluetoothTransport oldHeldTransport;
+        final AssistedBootstrap oldHeldBootstrap;
+        final AtomicBoolean oldHeldStop;
         synchronized (btStateLock) {
             generation++;
             autoResumeDispatchedForSession = false;
             newVehiclePairingMode = false;
             currentMode = null;
             if (canceled != null) canceled.set(true);
-            if (transport != null) { transport.close(); transport = null; }
-            if (bootstrap != null) { bootstrap.close(); bootstrap = null; }
+            oldTransport = transport; transport = null;
+            oldBootstrap = bootstrap; bootstrap = null;
             activeAssistTransport = null;
-            releaseHeldBluetooth();
+            oldHeldStop = heldBtStandbyStop; heldBtStandbyStop = null;
+            if (oldHeldStop != null) oldHeldStop.set(true);
+            oldHeldBootstrap = heldBootstrap; heldBootstrap = null;
+            oldHeldTransport = heldTransport; heldTransport = null;
         }
         if (sdpTimeout != null) main.removeCallbacks(sdpTimeout);
         sdpDevice = null;
@@ -1830,50 +1858,114 @@ public final class CarBridgeEngine {
         }
         if (wasBusy) {
             event("CANCELED", reason);
-            finish(reason, "投屏已停止", StatusTone.INFO);
+            finish(reason, "投屏已停止", StatusTone.INFO, oldTransport, oldBootstrap, oldHeldTransport, oldHeldBootstrap);
         } else {
-            CarDisplayController.detachAndRelease(null);
-            CarPlayAccessibilityService.setForceLandscape(false, null);
-            ScreenCaptureService.stopCapture(appContext);
-            CarPlaySessionService.stop(appContext);
+            final int teardownGen = generation;
             streamingStartedElapsedMs = 0L;
             phase = OnboardingEvaluator.ConnectionPhase.IDLE;
             setStatus("已停止投屏并释放蓝牙链路", StatusTone.INFO);
+            teardownExec.execute(() -> {
+                closeQuietly(oldTransport, oldBootstrap, oldHeldTransport, oldHeldBootstrap);
+                if (teardownGen != generation) return;
+                CarDisplayController.detachAndRelease(null);
+                if (teardownGen != generation) return;
+                CarPlayAccessibilityService.setForceLandscape(false, null);
+                ScreenCaptureService.stopCapture(appContext);
+                CarPlaySessionService.stop(appContext);
+            });
         }
     }
 
+    private static void closeQuietly(
+            BluetoothTransport t1,
+            AssistedBootstrap b1,
+            BluetoothTransport t2,
+            AssistedBootstrap b2) {
+        if (b1 != null) { try { b1.close(); } catch (Throwable ignored) {} }
+        if (t1 != null) { try { t1.close(); } catch (Throwable ignored) {} }
+        if (b2 != null && b2 != b1) { try { b2.close(); } catch (Throwable ignored) {} }
+        if (t2 != null && t2 != t1) { try { t2.close(); } catch (Throwable ignored) {} }
+    }
+
     private void finish(String result, String message, StatusTone tone) {
+        finish(result, message, tone, null, null, null, null);
+    }
+
+    private void finish(
+            String result,
+            String message,
+            StatusTone tone,
+            BluetoothTransport preDetachedTransport,
+            AssistedBootstrap preDetachedBootstrap,
+            BluetoothTransport preDetachedHeldTransport,
+            AssistedBootstrap preDetachedHeldBootstrap) {
         if (ticker != null) { ticker.cancel(false); ticker = null; }
         if (deadline != null) { deadline.cancel(false); deadline = null; }
-        if (!"CARPLAY_WIFI_CONFIG_RECEIVED".equals(result)) {
-            ProbeSession.Log syncDisconnectLog = reports::event;
-            CarDisplayController.detachAndRelease(syncDisconnectLog);
-            CarPlayAccessibilityService.setForceLandscape(false, null);
-            ScreenCaptureService.stopCapture(appContext);
-            CarPlaySessionService.stop(appContext);
-            if (bootstrap != null) { bootstrap.close(); bootstrap = null; }
-            if (transport != null) { transport.close(); transport = null; }
-            activeAssistTransport = null;
-            releaseHeldBluetooth();
+        boolean isWifiHandoff = "CARPLAY_WIFI_CONFIG_RECEIVED".equals(result);
+        final BluetoothTransport oldTransport;
+        final AssistedBootstrap oldBootstrap;
+        final BluetoothTransport oldHeldTransport;
+        final AssistedBootstrap oldHeldBootstrap;
+        if (!isWifiHandoff) {
+            synchronized (btStateLock) {
+                oldTransport = transport != null ? transport : preDetachedTransport;
+                transport = null;
+                oldBootstrap = bootstrap != null ? bootstrap : preDetachedBootstrap;
+                bootstrap = null;
+                activeAssistTransport = null;
+                AtomicBoolean stopFlag = heldBtStandbyStop;
+                heldBtStandbyStop = null;
+                if (stopFlag != null) stopFlag.set(true);
+                oldHeldBootstrap = heldBootstrap != null ? heldBootstrap : preDetachedHeldBootstrap;
+                heldBootstrap = null;
+                oldHeldTransport = heldTransport != null ? heldTransport : preDetachedHeldTransport;
+                heldTransport = null;
+            }
             streamingStartedElapsedMs = 0L;
             phase = OnboardingEvaluator.ConnectionPhase.IDLE;
         } else {
-            if (bootstrap != null && bootstrap != heldBootstrap) bootstrap.close();
-            bootstrap = null;
-            if (transport != null && transport != heldTransport) transport.close();
+            oldTransport = (transport != null && transport != heldTransport) ? transport : null;
             transport = null;
+            oldBootstrap = (bootstrap != null && bootstrap != heldBootstrap) ? bootstrap : null;
+            bootstrap = null;
             if (activeAssistTransport != null && activeAssistTransport != heldTransport) activeAssistTransport = null;
+            oldHeldTransport = null;
+            oldHeldBootstrap = null;
             phase = OnboardingEvaluator.ConnectionPhase.CONNECTING_WIFI;
         }
         activeInboundDone = null;
         activeAssistDone = null;
         newVehiclePairingMode = false;
         currentMode = null;
+        final int teardownGen = generation;
         rtspProbeRunning = false;
         rtspBtPreflightFallback = false;
         busy = false;
-        reports.finish(result);
         setStatus(message, tone);
+        if (!isWifiHandoff) {
+            teardownExec.execute(() -> {
+                closeQuietly(oldTransport, oldBootstrap, oldHeldTransport, oldHeldBootstrap);
+                if (teardownGen != generation) return;
+                ProbeSession.Log asyncDisconnectLog = (stage, detail) -> {
+                    if (teardownGen == generation) {
+                        reports.event(stage, detail);
+                    }
+                };
+                CarDisplayController.detachAndRelease(asyncDisconnectLog);
+                if (teardownGen != generation) return;
+                CarPlayAccessibilityService.setForceLandscape(false, null);
+                ScreenCaptureService.stopCapture(appContext);
+                CarPlaySessionService.stop(appContext);
+                if (teardownGen == generation) {
+                    reports.finish(result);
+                }
+            });
+        } else {
+            closeQuietly(oldTransport, oldBootstrap, null, null);
+            if (teardownGen == generation) {
+                reports.finish(result);
+            }
+        }
     }
 
     private void releaseHeldBluetooth() {

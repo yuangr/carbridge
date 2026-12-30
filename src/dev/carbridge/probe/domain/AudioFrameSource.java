@@ -44,6 +44,14 @@ public interface AudioFrameSource {
     /** Requests a short smooth fade-in on the next captured PCM chunk (e.g. after stall recovery). */
     default void requestRecoveryFadeIn() {}
 
+    /**
+     * Monotonic capture timestamp ({@link System#nanoTime()} base) of the frame most recently
+     * returned by {@link #nextAacFrame(long)}, or {@code 0} when unavailable.
+     */
+    default long lastFrameCaptureNanoTime() {
+        return 0L;
+    }
+
     /** Optional windowed PCM level summary (non-PII telemetry only) drained on pump log ticks. */
     default String drainLevelSummary() {
         return null;
@@ -54,6 +62,11 @@ public interface AudioFrameSource {
     /** Releases capture/codec resources for an in-session telephony handoff without sending disconnect media pause. */
     default void releaseForTelephonyHandoff() {
         release();
+    }
+
+    /** Releases local codec/pipe for a 102 <-> 100 hot-swap while keeping daemon REMOTE_SUBMIX alive. */
+    default void releaseForHotSwap() {
+        releaseForTelephonyHandoff();
     }
 
     /** Factory creating per-session audio capture sources after CarPlay video/audio negotiation. */

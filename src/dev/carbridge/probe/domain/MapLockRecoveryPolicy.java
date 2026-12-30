@@ -85,6 +85,11 @@ public final class MapLockRecoveryPolicy {
         return RecoveryAction.NONE;
     }
 
+    public synchronized void cancelPendingRecovery() {
+        inProgress = false;
+        recoveryGeneration++;
+    }
+
     public synchronized void reset() {
         lastFrameMs = 0L;
         lastUnlockTriggeredMs = 0L;

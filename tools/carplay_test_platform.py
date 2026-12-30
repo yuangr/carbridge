@@ -478,6 +478,7 @@ class LiveVideoHub:
             self.encrypted = False
             self.codec = "h264"
             self.stream_conn_id = 1
+            self.stream_peer: Optional[str] = None
             self.video_config_count = 0
             self.video_config_dims: Optional[List[int]] = None
             self.video_config_flags: Optional[int] = None
@@ -615,6 +616,7 @@ class LiveVideoHub:
                 "encrypted": self.encrypted,
                 "codec": self.codec,
                 "stream_conn_id": self.stream_conn_id,
+                "stream_peer": self.stream_peer,
                 "video_config_count": self.video_config_count,
                 "video_config_dims": self.video_config_dims,
                 "video_config_flags": self.video_config_flags,
@@ -1360,6 +1362,13 @@ class CarPlayTestPlatform:
                     }
                 ],
             }
+            if getattr(self.args, "ix_cluster_safe_area", False):
+                disp_cluster["viewAreas"][0]["safeArea"] = {
+                    "widthPixels": 612,
+                    "heightPixels": 526,
+                    "originXPixels": 514,
+                    "originYPixels": 192,
+                }
             disp_hud = {
                 "uuid": "513c7fee-d270-4ee2-8c85-514d425899e4",
                 "type": 111,
@@ -2209,9 +2218,10 @@ class CarPlayTestPlatform:
             "ended_utc": None,
         }
 
-        def record_step(name: str, ok: bool, detail: str) -> None:
+        def record_step(name: str, ok: Optional[bool], detail: str) -> None:
             s.scenario_state["steps"].append({"name": name, "ok": ok, "detail": detail})
-            self.log("INFO" if ok else "WARN", "BMW_SCENARIO", f"{name}: {'PASS' if ok else 'FAIL'} - {detail}")
+            result = "SKIP" if ok is None else "PASS" if ok else "FAIL"
+            self.log("WARN" if ok is False else "INFO", "BMW_SCENARIO", f"{name}: {result} - {detail}")
 
         def worker() -> None:
             try:
@@ -2227,7 +2237,21 @@ class CarPlayTestPlatform:
                         f"ack={bool(res1.get('ok'))}, stream_setup_count={s.stream_setup_count} (expected {prev_setup1})",
                     )
                 else:
-                    record_step("1. forceKeyFrame 启动推流", True, f"already streaming (rx_frames={self.video_hub.video_frames_rx})")
+                    hub = self.video_hub
+                    key_types = ("19", "20", "21") if hub.codec == "hevc" else ("5",)
+                    before = sum(hub.nal_type_counts.get(kind, 0) for kind in key_types)
+                    prev_setup1 = s.stream_setup_count
+                    res1 = self.send_event_to_active_session("forceKeyFrame", {"uuid": DISPLAY_UUID_PRIMARY})
+                    deadline = time.monotonic() + 2.5
+                    after = before
+                    while time.monotonic() < deadline and s.connected:
+                        after = sum(hub.nal_type_counts.get(kind, 0) for kind in key_types)
+                        if after > before:
+                            break
+                        time.sleep(0.05)
+                    record_step("1. forceKeyFrame 已建流刷新关键帧",
+                                bool(res1.get("ok")) and after > before and s.stream_setup_count == prev_setup1,
+                                f"key_nals={before}->{after}, setups={prev_setup1}->{s.stream_setup_count}")
                 if not s.connected:
                     return
 
@@ -2374,27 +2398,31 @@ class CarPlayTestPlatform:
                 # Step 7: re-entry requestUI -> fresh SETUP /1 with higher connId + VideoConfig + IDR
                 prev_setup7 = s.stream_setup_count
                 prev_conn7 = s.stream_conn_id
+                prev_peer7 = self.video_hub.stream_peer
                 res7 = self.send_event_to_active_session("requestUI", {"url": ""})
                 deadline = time.monotonic() + 2.5
                 reentry_ready = False
+                reentry_cfg_count = 0
                 while time.monotonic() < deadline and s.connected:
-                    if (
-                        s.stream_setup_count > prev_setup7
-                        and s.stream_conn_id > prev_conn7
-                        and self.video_hub.stream_conn_id == s.stream_conn_id
-                        and self.video_hub.video_config_count == 1
-                        and self.video_hub.first_frame_has_idr is True
-                        and self.video_hub.video_frames_rx > 0
-                    ):
-                        reentry_ready = True
-                        break
+                    if s.stream_setup_count > prev_setup7 and s.stream_conn_id > prev_conn7:
+                        if (
+                            self.video_hub.stream_conn_id == s.stream_conn_id
+                            and self.video_hub.stream_peer is not None
+                            and self.video_hub.stream_peer != prev_peer7
+                        ):
+                            current_cfg_count = self.video_hub.video_config_count
+                            if current_cfg_count > 0 and self.video_hub.video_frames_rx > 0:
+                                reentry_cfg_count = current_cfg_count
+                                reentry_ready = self.video_hub.first_frame_has_idr is True
+                                break
                     time.sleep(0.08)
-                ok7 = bool(res7.get("ok")) and reentry_ready
+                ok7 = bool(res7.get("ok")) and reentry_ready and reentry_cfg_count == 1
                 record_step(
                     "7. 退屏重入重建新流",
                     ok7,
                     f"setup_cnt {prev_setup7}->{s.stream_setup_count}, connId {prev_conn7}->{s.stream_conn_id}, "
-                    f"avcC={self.video_hub.video_config_count}, first_idr={self.video_hub.first_frame_has_idr}, rx={self.video_hub.video_frames_rx}",
+                    f"peer={prev_peer7}->{self.video_hub.stream_peer}, startup_avcC={reentry_cfg_count}, "
+                    f"first_idr={self.video_hub.first_frame_has_idr}, rx={self.video_hub.video_frames_rx}",
                 )
 
                 # Step 8: verify no unsupported SETUP /1 (type=130) after RECORD. disableBluetooth is
@@ -2420,13 +2448,17 @@ class CarPlayTestPlatform:
                     prev_alt_cfg9 = self.alt_video_hub.video_config_count
                     self.send_event_to_active_session("requestUI", {"url": "nowplaying:"})
                     time.sleep(0.25)
-                    self.send_event_to_active_session("stopUI", {"uuid": DISPLAY_UUID_ALT_BMW_IC})
-                    time.sleep(1.2)
+                    stop_ack = self.send_event_to_active_session("stopUI", {"uuid": DISPLAY_UUID_ALT_BMW_IC})
+                    time.sleep(0.3)
+                    quiet_start = self.alt_video_hub.video_frames_rx
+                    time.sleep(0.9)
                     paused_alt_rx = self.alt_video_hub.video_frames_rx
+                    paused_alt_dec = self.alt_video_hub.decoded_frames
                     paused_alt_active = self.alt_video_hub.active
                     paused_alt_cid = self.alt_video_hub.stream_conn_id
                     paused_td_cnt = s.stream_teardown_count
-                    self.send_event_to_active_session(
+                    resume_start = time.monotonic()
+                    show_ack = self.send_event_to_active_session(
                         "showUI",
                         {
                             "uuid": DISPLAY_UUID_ALT_BMW_IC,
@@ -2434,7 +2466,7 @@ class CarPlayTestPlatform:
                         },
                     )
                     time.sleep(0.01)
-                    self.send_event_to_active_session("forceKeyFrame", {"uuid": DISPLAY_UUID_ALT_BMW_IC})
+                    key_ack = self.send_event_to_active_session("forceKeyFrame", {"uuid": DISPLAY_UUID_ALT_BMW_IC})
                     time.sleep(0.25)
                     self.send_event_to_active_session("requestUI", {"url": "maps:"})
                     resumed = False
@@ -2444,19 +2476,23 @@ class CarPlayTestPlatform:
                             and self.alt_video_hub.stream_conn_id == prev_alt_cid
                             and self.alt_video_hub.video_frames_rx >= paused_alt_rx + 2
                             and self.alt_video_hub.video_config_count > prev_alt_cfg9
+                            and self.alt_video_hub.decoded_frames > paused_alt_dec
+                            and self.alt_video_hub._last_stats_ts >= resume_start
+                            and self.alt_video_hub.all_black is False
+                            and self.video_hub.video_frames_rx > prev_main_rx9
                         ):
                             resumed = True
                             break
                         time.sleep(0.1)
                     ok9 = (
-                        paused_alt_active
+                        all(ack.get("ok") for ack in (stop_ack, show_ack, key_ack))
+                        and paused_alt_active
+                        and paused_alt_rx == quiet_start
                         and paused_alt_cid == prev_alt_cid
-                        and paused_td_cnt == prev_td_cnt9
+                        and paused_td_cnt == prev_td_cnt9 == s.stream_teardown_count
                         and resumed
-                        and self.alt_video_hub.all_black is False
                         and not self.alt_video_hub.decode_errors
                         and self.video_hub.active
-                        and self.video_hub.video_frames_rx >= prev_main_rx9
                     )
                     record_step(
                         "9. 仪表盘多媒体切回地图(stopUI保活暂停->showUI+forceKeyFrame同流恢复)无黑屏且主屏不断流",
@@ -2464,22 +2500,24 @@ class CarPlayTestPlatform:
                         f"alt_connId {prev_alt_cid}->{self.alt_video_hub.stream_conn_id}, "
                         f"td {prev_td_cnt9}->{s.stream_teardown_count}, "
                         f"alt_cfg {prev_alt_cfg9}->{self.alt_video_hub.video_config_count}, "
-                        f"alt_rx {paused_alt_rx}->{self.alt_video_hub.video_frames_rx}, "
-                        f"alt_dec={self.alt_video_hub.decoded_frames}, alt_black={self.alt_video_hub.all_black}, "
+                        f"quiet_rx {quiet_start}->{paused_alt_rx}, alt_rx {paused_alt_rx}->{self.alt_video_hub.video_frames_rx}, "
+                        f"alt_dec={paused_alt_dec}->{self.alt_video_hub.decoded_frames}, alt_black={self.alt_video_hub.all_black}, "
                         f"main_active={self.video_hub.active}, main_rx {prev_main_rx9}->{self.video_hub.video_frames_rx}",
                     )
                 else:
                     record_step(
                         "9. 仪表盘多媒体切回地图(stopUI->showUI)无黑屏且主屏不断流",
-                        True,
+                        None,
                         "skipped (altScreen type=111 not active in current mode/settings)",
                     )
             except Exception as exc:
                 record_step("scenario_exception", False, f"{type(exc).__name__}: {exc}")
             finally:
-                all_ok = len(s.scenario_state["steps"]) == 9 and all(st["ok"] for st in s.scenario_state["steps"])
+                steps = s.scenario_state["steps"]
+                failed = len(steps) != 9 or any(step["ok"] is False for step in steps)
+                skipped = any(step["ok"] is None for step in steps)
                 s.scenario_state["running"] = False
-                s.scenario_state["status"] = "pass" if all_ok else "fail"
+                s.scenario_state["status"] = "fail" if failed else "partial" if skipped else "pass"
                 s.scenario_state["ended_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 self._save_session_report(s)
                 self._scenario_lock.release()
@@ -2535,6 +2573,7 @@ class CarPlayTestPlatform:
 
         conn.settimeout(30.0)
         self.video_hub.reset_stream_stats()
+        self.alt_video_hub.reset_stream_stats()
         self.audio_hub.reset_session(None, 0)
         self.telephony_hub.reset_session()
         self.log("INFO", "RTSP_CONNECT", f"Session #{s.session_num} connected from {peer}")
@@ -2634,6 +2673,11 @@ class CarPlayTestPlatform:
                 }
                 encrypt_secret: Optional[bytes] = None
                 resp_bytes = b""
+                setup = plistlib.loads(msg["body"]) if method == "SETUP" and msg["body"] else {}
+                streams_list = setup.get("streams") if isinstance(setup.get("streams"), list) else []
+                is_alt_screen_setup = any(
+                    isinstance(item, dict) and item.get("type") == 111 for item in streams_list
+                )
 
                 if method == "OPTIONS":
                     resp_bytes = self._build_rtsp_response(
@@ -2659,8 +2703,8 @@ class CarPlayTestPlatform:
                     resp_bytes = self._build_rtsp_response(
                         proto, "200 OK", cseq, "application/x-apple-binary-plist", self._info_bplist(s)
                     )
-                elif method == "SETUP" and path == "/":
-                    pl = plistlib.loads(msg["body"]) if msg["body"] else {}
+                elif method == "SETUP" and path == "/" and not is_alt_screen_setup:
+                    pl = setup
                     s.session_setup_seen = True
                     s.session_uuid = str(pl.get("sessionUUID", ""))
                     if isinstance(pl.get("features"), list):
@@ -2685,9 +2729,8 @@ class CarPlayTestPlatform:
                     )
                     self.log("INFO", "RTSP_SETUP", f"Session SETUP / OK (mode={mode}, keys={rec_entry['keys']})")
                 elif method == "SETUP":
-                    pl = plistlib.loads(msg["body"]) if msg["body"] else {}
+                    pl = setup
                     rec_entry["keys"] = sorted(pl.keys())
-                    streams_list = pl.get("streams") if isinstance(pl.get("streams"), list) else []
                     is_iap2_tunnel_setup = any(
                         isinstance(it, dict) and it.get("type") == 130 for it in streams_list
                     )
@@ -2705,9 +2748,6 @@ class CarPlayTestPlatform:
                     )
                     is_audio_setup = any(
                         isinstance(it, dict) and it.get("type") == 102 for it in streams_list
-                    )
-                    is_alt_screen_setup = any(
-                        isinstance(it, dict) and it.get("type") == 111 for it in streams_list
                     )
                     if is_iap2_tunnel_setup:
                         resp_bytes = self._handle_iap2_tunnel_setup(s, proto, cseq, pl)
@@ -2760,8 +2800,6 @@ class CarPlayTestPlatform:
                                     s.protocol_findings.append(finding)
                             s.seen_stream_conn_ids.append(conn_id)
                             s.stream_conn_id = conn_id
-                            with self.video_hub.cond:
-                                self.video_hub.stream_conn_id = conn_id
 
                             stream_desc: Dict[str, Any] = {"type": stream_type, "dataPort": self.ports_bound["data"]}
                             if not omit_id:
@@ -3106,16 +3144,11 @@ class CarPlayTestPlatform:
         log_prefix: str,
     ) -> None:
         conn.settimeout(3.0)
-        hub.reset_stream_stats()
         aead: Optional[ChaCha20Poly1305] = None
         if shared_secret is not None:
             salt = f"DataStream-Salt{conn_id}".encode("ascii")
             key = hkdf_sha512(shared_secret, salt, b"DataStream-Output-Encryption-Key", 32)
             aead = ChaCha20Poly1305(key)
-        with hub.cond:
-            hub.encrypted = aead is not None
-            hub.stream_conn_id = conn_id
-
         self.log("INFO", f"{log_prefix}_TCP_CONNECT", f"DataStream connected from {peer} (connId={conn_id}, aead={aead is not None})")
         with sock_lock:
             prev_sock = getattr(self, sock_attr, None)
@@ -3125,6 +3158,11 @@ class CarPlayTestPlatform:
                 except OSError:
                     pass
             setattr(self, sock_attr, conn)
+            hub.reset_stream_stats()
+        with hub.cond:
+            hub.encrypted = aead is not None
+            hub.stream_conn_id = conn_id
+            hub.stream_peer = peer
         h264_fh = open(h264_path, "wb")
         codec_ctx: Optional[av.CodecContext] = None
         sps_pps_annexb = b""
@@ -3134,6 +3172,9 @@ class CarPlayTestPlatform:
 
         try:
             while not self.stop_event.is_set():
+                with sock_lock:
+                    if getattr(self, sock_attr, None) is not conn:
+                        break
                 try:
                     hdr = recv_exact(conn, 128)
                 except socket.timeout:
@@ -3147,6 +3188,9 @@ class CarPlayTestPlatform:
                         hub.stream_errors.append(f"Payload too big: {body_size}")
                     break
                 body = recv_exact(conn, body_size) if body_size > 0 else b""
+                with sock_lock:
+                    if getattr(self, sock_attr, None) is not conn:
+                        break
                 with hub.cond:
                     hub.wire_bytes += 128 + body_size
 
@@ -3203,7 +3247,9 @@ class CarPlayTestPlatform:
                         self.log(
                             "INFO",
                             f"{log_prefix}_CONFIG",
-                            f"hvc1/hvcC #{hub.video_config_count}: {cfg_dims[0]}x{cfg_dims[1]} flags=0x{sp1:02x} profile={hvcc_info['profileIndication']} level={hvcc_info['levelIndication']}",
+                            f"peer={peer} connId={conn_id} hvc1/hvcC #{hub.video_config_count}: "
+                            f"{cfg_dims[0]}x{cfg_dims[1]} flags=0x{sp1:02x} "
+                            f"profile={hvcc_info['profileIndication']} level={hvcc_info['levelIndication']}",
                         )
                     else:
                         try:
@@ -3258,7 +3304,9 @@ class CarPlayTestPlatform:
                         self.log(
                             "INFO",
                             f"{log_prefix}_CONFIG",
-                            f"avcC #{hub.video_config_count}: {cfg_dims[0]}x{cfg_dims[1]} flags=0x{sp1:02x} profile={avcc_info['profileIndication']} level={avcc_info['levelIndication']}",
+                            f"peer={peer} connId={conn_id} avcC #{hub.video_config_count}: "
+                            f"{cfg_dims[0]}x{cfg_dims[1]} flags=0x{sp1:02x} "
+                            f"profile={avcc_info['profileIndication']} level={avcc_info['levelIndication']}",
                         )
 
                 elif opcode == 0:  # VideoFrame
@@ -3355,6 +3403,9 @@ class CarPlayTestPlatform:
                 conn.close()
             except OSError:
                 pass
+            with sock_lock:
+                if getattr(self, sock_attr, None) is conn:
+                    setattr(self, sock_attr, None)
             if log_prefix == "VIDEO":
                 self._save_session_report(s)
             self.log("INFO", f"{log_prefix}_TCP_CLOSE", f"Stream closed (rx_frames={hub.video_frames_rx}, decoded={hub.decoded_frames})")
@@ -4546,7 +4597,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="card">
       <h2>模拟宝马 MGU-48 事件注入（TCP 5001 EventChannel）</h2>
       <div class="btn-row">
-        <button class="primary" onclick="runBmwScenario()">一键回放宝马 MGU-48 全场景 (8步含退屏重入)</button>
+        <button class="primary" onclick="runBmwScenario()">一键回放宝马 MGU-48 全场景 (9步含退屏重入、仪表恢复)</button>
         <button onclick="sendEv('forceKeyFrame')">forceKeyFrame</button>
         <button onclick="sendEv('requestSiri',{siriAction:2})">测试方向盘语音键 (requestSiri)</button>
         <button onclick="sendEv('requestUI',{url:'mobilephone:'})">requestUI</button>
@@ -4626,9 +4677,9 @@ async function sendEv(type, params) {
 }
 async function runBmwScenario() {
   const el = document.getElementById('evStatus');
-  el.textContent = '正在执行 BMW MGU-48 8步全场景回放...';
+  el.textContent = '正在执行 BMW MGU-48 9步全场景回放...';
   const res = await postJson('/api/run_bmw_scenario', {});
-  el.textContent = res.ok ? '已启动 8 步全场景回放...' : ('无法执行: ' + res.error);
+  el.textContent = res.ok ? '已启动 9 步全场景回放...' : ('无法执行: ' + res.error);
   refresh();
 }
 async function hudSubscribe() {
@@ -5001,10 +5052,10 @@ async function refresh() {
     }).join('');
 
     const scen = s.scenario || {};
-    const stepLines = (scen.steps || []).map(st => `${st.ok ? '[PASS]' : '[FAIL]'} ${st.name}: ${st.detail}`);
+    const stepLines = (scen.steps || []).map(st => `${st.ok == null ? '[SKIP]' : st.ok ? '[PASS]' : '[FAIL]'} ${st.name}: ${st.detail}`);
     document.getElementById('scenarioPre').textContent = scen.status && scen.status !== 'idle'
       ? `状态: ${scen.status.toUpperCase()} (${scen.started_utc || ''} -> ${scen.ended_utc || '...'})\n` + stepLines.join('\n')
-      : '尚未运行 6 步全场景回放';
+      : '尚未运行 9 步全场景回放';
 
     const checks = [
       ['Pair-Setup M1-M6', sess.pair_setup_ok ? 'PASS' : 'IDLE/SKIP'],
@@ -5060,6 +5111,8 @@ def main() -> int:
     parser.add_argument("--keepalive-port", type=int, default=5020)
     parser.add_argument("--web-port", type=int, default=8765)
     parser.add_argument("--mode", choices=["baseline", "viewareas"], default="baseline")
+    parser.add_argument("--ix-cluster-safe-area", action="store_true",
+                        help="Use the BMW iX instrument safe area 612x526+514+192 in viewareas mode")
     parser.add_argument("--omit-echo-conn-id", action="store_true")
     parser.add_argument("--strict-reject-nonstandard", action="store_true")
     parser.add_argument("--no-auto-events", dest="auto_events", action="store_false")

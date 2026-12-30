@@ -42,9 +42,20 @@ public final class VoipCallAudioPolicy {
     public static final long HFP_SCO_GRACE_MS = 650L;
     public static final long VOIP_WATCH_TIMEOUT_MS = 90_000L;
     public static final long VOIP_WATCH_POLL_INTERVAL_MS = 200L;
+    public static final long CALL_END_SETTLE_RECHECK_DELAY_MS = 650L;
 
     public static final int CALL_STYLE_INCOMING = 1;
     public static final int CALL_STYLE_ONGOING = 2;
+
+    /**
+     * Returns whether the daemon/bridge should schedule a delayed mode re-read after a call ends
+     * so an AudioManager transition lag (e.g., CALL_STATE_IDLE arriving before MODE_NORMAL) cannot
+     * leave {@code commPolicy} stuck in {@code suspended_voip}.
+     */
+    public static boolean shouldScheduleCallEndRecheck(int currentAudioMode, boolean commOverlaySuspended) {
+        return commOverlaySuspended
+            && (currentAudioMode == AUDIO_MODE_IN_CALL || currentAudioMode == AUDIO_MODE_NORMAL);
+    }
 
     private VoipCallAudioPolicy() {}
 
@@ -184,7 +195,26 @@ public final class VoipCallAudioPolicy {
             boolean ongoing,
             boolean insistent,
             int callStyleType) {
-        if (!AppCatalog.PKG_WECHAT.equals(pkg)) {
+        return classifyVoipCallNotification(
+            pkg,
+            java.util.Collections.singleton(AppCatalog.PKG_WECHAT),
+            category,
+            channelId,
+            ongoing,
+            insistent,
+            callStyleType);
+    }
+
+    /** Classifies incoming/ongoing call notifications for any user-enabled VoIP package. */
+    public static WechatNotifState classifyVoipCallNotification(
+            String pkg,
+            java.util.Set<String> enabledVoipPackages,
+            String category,
+            String channelId,
+            boolean ongoing,
+            boolean insistent,
+            int callStyleType) {
+        if (pkg == null || enabledVoipPackages == null || !enabledVoipPackages.contains(pkg)) {
             return WechatNotifState.NONE;
         }
         if (callStyleType == CALL_STYLE_INCOMING) {
@@ -204,7 +234,52 @@ public final class VoipCallAudioPolicy {
         if ("call".equals(category) && ongoing && insistent && isVoipRingtoneChannel) {
             return WechatNotifState.INCOMING;
         }
+        if ("call".equals(category)) {
+            if (!ongoing && insistent) {
+                return WechatNotifState.INCOMING;
+            }
+            if (ongoing && !insistent) {
+                return WechatNotifState.ONGOING;
+            }
+        }
         return WechatNotifState.NONE;
+    }
+
+    /** Returns true when a yielded PSTN call should reclaim CarPlay audio after BT HFP SCO disconnects. */
+    public static boolean shouldReclaimFromHfpYield(
+            int audioMode,
+            int modeInCallConst,
+            boolean hfpYielded,
+            boolean scoNowActive,
+            boolean telephonyBridgeEnabled) {
+        return hfpYielded && !scoNowActive && telephonyBridgeEnabled && audioMode == modeInCallConst;
+    }
+
+    /** Selects the highest-priority VoIP target UID, honoring notification hint UID before defaults. */
+    public static int selectTargetVoipUid(
+            int activeRecUid,
+            int ringPlayUid,
+            int commPlayUid,
+            int notifHintUid,
+            int[] configuredVoipUids) {
+        if (activeRecUid > 0) return activeRecUid;
+        if (ringPlayUid > 0) return ringPlayUid;
+        if (commPlayUid > 0) return commPlayUid;
+        if (notifHintUid > 0) return notifHintUid;
+        if (configuredVoipUids != null && configuredVoipUids.length > 0 && configuredVoipUids[0] > 0) {
+            return configuredVoipUids[0];
+        }
+        return -1;
+    }
+
+    /** Returns true when an unattached VoIP prep targets the wrong UID while another VoIP app is recording. */
+    public static boolean shouldAbortMismatchedVoipPrep(
+            boolean prepRunning,
+            boolean pipesAttached,
+            int activePrepUid,
+            int activeVoipRecUid) {
+        return prepRunning && !pipesAttached && activePrepUid > 0
+            && activeVoipRecUid > 0 && activeVoipRecUid != activePrepUid;
     }
 
     /** Returns whether two audio endpoints are paired on the same non-empty remote submix address. */
@@ -224,5 +299,31 @@ public final class VoipCallAudioPolicy {
     /** VoIP redirection must only run when both downlink and uplink endpoints are active. */
     public static boolean shouldAcceptVoipDuplexSession(boolean dlOk, boolean ulOk) {
         return dlOk && ulOk;
+    }
+
+    /**
+     * Classifies whether a posted notification represents an active incoming call ringtone
+     * rather than an ongoing/screening call notification updated in place.
+     */
+    public static boolean isIncomingCallNotification(
+            String category,
+            int callStyleType,
+            boolean hasFullScreenIntent,
+            boolean insistent,
+            boolean ongoing,
+            String channelId) {
+        if (callStyleType == 2 || callStyleType == 3) {
+            return false;
+        }
+        if (callStyleType == 1 && "call".equals(category)) {
+            return true;
+        }
+        if (channelId != null && channelId.contains("voip_ringtone_channel")) {
+            return !ongoing;
+        }
+        if (callStyleType == 0 && "call".equals(category)) {
+            return !ongoing && (insistent || hasFullScreenIntent);
+        }
+        return false;
     }
 }

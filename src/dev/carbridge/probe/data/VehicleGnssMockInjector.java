@@ -43,6 +43,10 @@ public final class VehicleGnssMockInjector {
     private boolean refDeniedLogged = false;
     private boolean driftRejectLogged = false;
     private boolean datumWaitingLogged = false;
+    private boolean cachedDatumAttempted = false;
+    private boolean cachedDatumPrimed = false;
+    private long consecutiveDrSinceMs = 0L;
+    private boolean drPausedLogged = false;
     private long lastInjectedFixReceivedAtMs = 0L;
     private long injectedCount = 0L;
     private long lastStatusLogMs = 0L;
@@ -86,20 +90,45 @@ public final class VehicleGnssMockInjector {
             return;
         }
 
-        if (datumCalibrator.getMode() == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING) {
+        String profileId = AppPreferences.loadHeadunitProfileId(appContext);
+        if (!cachedDatumAttempted) {
+            cachedDatumAttempted = true;
+            String cachedName = AppPreferences.loadCachedVehicleGnssDatum(appContext, profileId);
+            if (Iap2VehicleLocationHelper.GnssDatumMode.WGS84.name().equals(cachedName)) {
+                datumCalibrator.primeCachedMode(Iap2VehicleLocationHelper.GnssDatumMode.WGS84);
+                cachedDatumPrimed = datumCalibrator.isProvisional();
+            } else if (Iap2VehicleLocationHelper.GnssDatumMode.GCJ02_TO_WGS84.name().equals(cachedName)) {
+                datumCalibrator.primeCachedMode(Iap2VehicleLocationHelper.GnssDatumMode.GCJ02_TO_WGS84);
+                cachedDatumPrimed = datumCalibrator.isProvisional();
+            }
+            if (cachedDatumPrimed && log != null) {
+                log.event("VEHICLE_GNSS_DATUM_CACHE_PRIMED",
+                    "mode=" + datumCalibrator.getMode().name());
+            }
+        }
+        if (datumCalibrator.getMode() == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING
+                || datumCalibrator.isProvisional()) {
             refreshNativeReference(lm, nowMs, log);
         }
         long refAgeMs = hasNativeRef ? Math.max(0L, nowMs - nativeRefTimeMs) : Long.MAX_VALUE;
         Iap2VehicleLocationHelper.DatumCalibrationDecision cal = datumCalibrator.evaluate(
             fix.latitudeDeg, fix.longitudeDeg,
             hasNativeRef, nativeRefLat, nativeRefLon, nativeRefAccM, refAgeMs);
-        if (cal.justLocked && log != null) {
-            log.event("VEHICLE_GNSS_DATUM_CALIBRATED", String.format(Locale.ROOT,
-                "mode=%s ref=%s refAcc=%.0fm refAgeMs=%d rawDeltaM=%.0f convDeltaM=%.0f",
-                cal.mode.name(), nativeRefProvider, nativeRefAccM, refAgeMs,
-                cal.rawDeltaM, cal.convertedDeltaM));
+        if (cal.justLocked) {
+            cachedDatumPrimed = false;
+            AppPreferences.saveCachedVehicleGnssDatum(appContext, profileId, cal.mode.name());
+            if (log != null) {
+                log.event("VEHICLE_GNSS_DATUM_CALIBRATED", String.format(Locale.ROOT,
+                    "mode=%s ref=%s refAcc=%.0fm refAgeMs=%d rawDeltaM=%.0f convDeltaM=%.0f",
+                    cal.mode.name(), nativeRefProvider, nativeRefAccM, refAgeMs,
+                    cal.rawDeltaM, cal.convertedDeltaM));
+            }
         }
         if (cal.rejected) {
+            if (cachedDatumPrimed && cal.mode == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING) {
+                cachedDatumPrimed = false;
+                AppPreferences.saveCachedVehicleGnssDatum(appContext, profileId, "");
+            }
             if (cal.mode == Iap2VehicleLocationHelper.GnssDatumMode.AUTO_PENDING && !hasNativeRef) {
                 if (!datumWaitingLogged && log != null) {
                     datumWaitingLogged = true;
@@ -119,6 +148,21 @@ public final class VehicleGnssMockInjector {
             if (!ensureTestProvider(lm, log)) {
                 return;
             }
+        }
+        if (fix.fixQuality == 6) {
+            if (consecutiveDrSinceMs == 0L) {
+                consecutiveDrSinceMs = nowMs;
+            } else if ((nowMs - consecutiveDrSinceMs) >= 45_000L) {
+                if (!drPausedLogged && log != null) {
+                    drPausedLogged = true;
+                    log.event("VEHICLE_GNSS_DR_PAUSED",
+                        "heldMs=" + (nowMs - consecutiveDrSinceMs) + " action=keep_phone_gnss");
+                }
+                return;
+            }
+        } else if (fix.fixQuality == 1 || fix.fixQuality == 2) {
+            consecutiveDrSinceMs = 0L;
+            drPausedLogged = false;
         }
         try {
             Location loc = new Location(LocationManager.GPS_PROVIDER);
@@ -199,11 +243,14 @@ public final class VehicleGnssMockInjector {
                 }
                 long t = last.getTime();
                 long ageMs = nowMs - t;
-                if (t <= 0L || ageMs < 0L || ageMs > 180_000L) {
+                boolean isNetwork = LocationManager.NETWORK_PROVIDER.equals(provider);
+                long maxAgeMs = isNetwork ? 30_000L : 180_000L;
+                float maxAccM = isNetwork ? 30f : 120f;
+                if (t <= 0L || ageMs < 0L || ageMs > maxAgeMs) {
                     continue;
                 }
                 float acc = last.hasAccuracy() ? last.getAccuracy() : 100f;
-                if (acc <= 0f || acc > 120f) {
+                if (acc <= 0f || acc > maxAccM) {
                     continue;
                 }
                 if (!hasNativeRef || acc < nativeRefAccM || t > nativeRefTimeMs) {
@@ -301,6 +348,10 @@ public final class VehicleGnssMockInjector {
         refDeniedLogged = false;
         driftRejectLogged = false;
         datumWaitingLogged = false;
+        cachedDatumAttempted = false;
+        cachedDatumPrimed = false;
+        consecutiveDrSinceMs = 0L;
+        drPausedLogged = false;
         lastInjectedFixReceivedAtMs = 0L;
         injectedCount = 0L;
         lastStatusLogMs = 0L;

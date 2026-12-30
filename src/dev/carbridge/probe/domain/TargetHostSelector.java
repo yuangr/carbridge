@@ -188,6 +188,62 @@ public final class TargetHostSelector {
         return out;
     }
 
+    /**
+     * Returns true when a late mDNS + multi-port discovery pass should run after all primary
+     * candidates failed with {@code RTSP_CONNECT_FAILED} (e.g. a BMW iDrive 9 head unit whose
+     * Bluetooth name matched {@code bmw_mgu} with {@code preferMdnsAirplay=false}).
+     */
+    public static boolean shouldRunLateMdnsFallback(
+            boolean loopbackOverride,
+            String hostOverride,
+            boolean alreadyTriedMdns,
+            String lastError) {
+        return !loopbackOverride
+            && (hostOverride == null || hostOverride.trim().isEmpty())
+            && !alreadyTriedMdns
+            && "RTSP_CONNECT_FAILED".equals(lastError);
+    }
+
+    /**
+     * Builds deduplicated late-fallback candidates prioritizing any newly discovered mDNS endpoint
+     * followed by {@code [7000, 7001, 7100]} on top hosts, skipping pairs already attempted.
+     */
+    public static List<EndpointCandidate> buildLateFallbackCandidates(
+            List<String> hostCandidates,
+            String mdnsHost,
+            int mdnsPort,
+            List<EndpointCandidate> alreadyTried) {
+        List<EndpointCandidate> out = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        if (alreadyTried != null) {
+            for (EndpointCandidate prev : alreadyTried) {
+                if (prev != null) seen.add(prev.key());
+            }
+        }
+        if (mdnsHost != null && !mdnsHost.trim().isEmpty()
+                && mdnsPort > 0 && mdnsPort <= 65535) {
+            addUnique(out, seen, mdnsHost.trim(), mdnsPort, "late_mdns");
+        }
+        int[] extraPorts = new int[] { 7000, 7001, 7100 };
+        List<String> hosts = new ArrayList<>();
+        if (mdnsHost != null && !mdnsHost.trim().isEmpty()) {
+            hosts.add(mdnsHost.trim());
+        }
+        if (hostCandidates != null) {
+            for (String h : hostCandidates) {
+                if (h != null && !h.trim().isEmpty() && !hosts.contains(h.trim()) && hosts.size() < 2) {
+                    hosts.add(h.trim());
+                }
+            }
+        }
+        for (int p : extraPorts) {
+            for (String h : hosts) {
+                addUnique(out, seen, h, p, "late_port_fallback");
+            }
+        }
+        return out;
+    }
+
     private static void addUnique(
             List<EndpointCandidate> out,
             Set<String> seen,

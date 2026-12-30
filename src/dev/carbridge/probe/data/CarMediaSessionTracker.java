@@ -20,6 +20,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.KeyEvent;
 
+import dev.carbridge.probe.domain.AppCatalog;
 import dev.carbridge.probe.domain.MediaControlPolicy;
 import dev.carbridge.probe.domain.MusicLyricsHelper;
 
@@ -35,6 +36,250 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * Apple CarPlay "Now Playing" metadata (album art, title, artist, playback state, and progress).
  */
 public final class CarMediaSessionTracker {
+    private static volatile Handoff currentHandoff;
+
+    static synchronized void startHandoff(Context context) {
+        stopHandoff();
+        if (context == null) return;
+        Handoff handoff = new Handoff(context.getApplicationContext());
+        currentHandoff = handoff;
+        Thread worker = new Thread(handoff, "CarBridge-MediaHandoff");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    static synchronized void stopHandoff() {
+        Handoff prev = currentHandoff;
+        currentHandoff = null;
+        userMusicYieldVideoPkg = "";
+        if (prev != null) {
+            prev.unregisterLyricCallback();
+        }
+        dev.carbridge.probe.domain.StreamSetupProbe.updatePlayingVideo("");
+    }
+
+    private static final class Handoff implements Runnable {
+        private final Context context;
+        private String previous = "";
+        private String music = "";
+        private String video = "";
+        private String musicYieldVideoPkg = "";
+        private boolean prevOtherMusicPlaying = false;
+        private long lastMusicPauseAttemptMs = 0L;
+        private MediaController verifyPause;
+        private long lastSample;
+        private MediaController observedController;
+        private MediaSession.Token observedToken;
+        private final MediaController.Callback lyricCallback = new MediaController.Callback() {
+            @Override
+            public void onMetadataChanged(MediaMetadata metadata) {
+                notifyChanged();
+            }
+
+            @Override
+            public void onPlaybackStateChanged(PlaybackState state) {
+                notifyChanged();
+            }
+        };
+
+        void unregisterLyricCallback() {
+            final MediaController mc = observedController;
+            observedController = null;
+            observedToken = null;
+            if (mc != null) {
+                MAIN_HANDLER.post(() -> {
+                    try { mc.unregisterCallback(lyricCallback); } catch (Throwable ignored) {}
+                });
+            }
+        }
+
+        private void syncLyricCallback(List<MediaController> sessions) {
+            MediaController target = null;
+            if (sessions != null) {
+                for (MediaController mc : sessions) {
+                    if (mc == null) continue;
+                    String pkg = mc.getPackageName();
+                    if (!AppCatalog.isEligibleMediaCardPackage(pkg)) continue;
+                    PlaybackState ps = mc.getPlaybackState();
+                    if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) {
+                        target = mc;
+                        break;
+                    }
+                }
+            }
+            MediaSession.Token nextTok = target != null ? target.getSessionToken() : null;
+            if ((observedToken == null && nextTok == null)
+                    || (observedToken != null && observedToken.equals(nextTok))) {
+                return;
+            }
+            final MediaController oldMc = observedController;
+            final MediaController newMc = target;
+            observedController = newMc;
+            observedToken = nextTok;
+            MAIN_HANDLER.post(() -> {
+                if (oldMc != null) {
+                    try { oldMc.unregisterCallback(lyricCallback); } catch (Throwable ignored) {}
+                }
+                if (newMc != null && currentHandoff == Handoff.this) {
+                    try { newMc.registerCallback(lyricCallback, MAIN_HANDLER); } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        Handoff(Context context) {
+            this.context = context;
+        }
+
+        private boolean active(String pkg) {
+            return currentHandoff == this && CarDisplayController.isVirtualDisplaySessionMounted()
+                && pkg.equals(dev.carbridge.probe.domain.StreamSetupProbe.getForegroundPrimaryPackage());
+        }
+
+        @Override public void run() {
+            MediaSessionManager manager = context.getSystemService(MediaSessionManager.class);
+            AudioManager audio = context.getSystemService(AudioManager.class);
+            ComponentName listener = new ComponentName(context, CarMediaNotificationListener.class);
+            while (currentHandoff == this) {
+                try {
+                    String pkg = dev.carbridge.probe.domain.StreamSetupProbe.getForegroundPrimaryPackage();
+                    if (manager != null && audio != null && audio.getMode() == AudioManager.MODE_NORMAL) {
+                        sample(pkg, manager.getActiveSessions(listener), audio.isMusicActive());
+                    }
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastSample >= 30000L && active(pkg)) {
+                        lastSample = now;
+                        Runtime runtime = Runtime.getRuntime();
+                        android.os.PowerManager power = context.getSystemService(android.os.PowerManager.class);
+                        CarDisplayController.logSessionEvent("SESSION_LOAD", "heapMiB="
+                            + ((runtime.totalMemory() - runtime.freeMemory()) / 1048576L)
+                            + " thermal=" + power.getCurrentThermalStatus());
+                    }
+                } catch (RuntimeException error) {
+                    if (currentHandoff == this) dev.carbridge.probe.domain.StreamSetupProbe.updatePlayingVideo("");
+                }
+                try {
+                    Thread.sleep(450L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
+        private void sample(String pkg, List<MediaController> sessions, boolean systemMusicActive) {
+            if (!active(pkg)) return;
+            if (verifyPause != null) {
+                PlaybackState checked = verifyPause.getPlaybackState();
+                CarDisplayController.logSessionEvent("MEDIA_HANDOFF_VERIFY", "state="
+                    + (checked == null ? -1 : checked.getState()));
+                verifyPause = null;
+            }
+            boolean changed = !previous.equals(pkg);
+            boolean playing = false;
+            boolean otherMusicPlaying = false;
+            for (MediaController controller : sessions) {
+                String name = controller.getPackageName();
+                PlaybackState state = controller.getPlaybackState();
+                if (state == null) continue;
+                int pbState = state.getState();
+                boolean isPlaying = (pbState == PlaybackState.STATE_PLAYING);
+                boolean isBuffering = (pbState == PlaybackState.STATE_BUFFERING);
+                if (!isPlaying && !isBuffering) continue;
+                if (name.equals(pkg) && AppCatalog.isKnownVideoPackage(name)) playing = true;
+                if (isPlaying && AppCatalog.isEligibleMediaCardPackage(name)) {
+                    music = name;
+                    if (!name.equals(pkg)) {
+                        otherMusicPlaying = true;
+                    }
+                }
+            }
+            if (!active(pkg)) return;
+            syncLyricCallback(sessions);
+            long now = SystemClock.elapsedRealtime();
+            boolean recentMusicPlay = (now - lastUserMusicPlayRequestMs) < 3000L;
+            if (changed || playing) {
+                musicYieldVideoPkg = "";
+                if (changed || (playing && !recentMusicPlay)) {
+                    userMusicYieldVideoPkg = "";
+                }
+            }
+            if (recentMusicPlay && AppCatalog.isKnownVideoPackage(pkg)
+                    && pkg.equals(userMusicYieldVideoPkg)) {
+                musicYieldVideoPkg = pkg;
+            }
+            boolean effectiveVideoPlaying = MediaControlPolicy.isForegroundVideoActivelyPlaying(
+                pkg, playing, otherMusicPlaying, systemMusicActive);
+            dev.carbridge.probe.domain.StreamSetupProbe.updatePlayingVideo(effectiveVideoPlaying ? pkg : "");
+
+            // Case A: Music just started/resumed playing while a video app is foregrounded.
+            if (!changed && MediaControlPolicy.shouldPauseForegroundVideoForMusicResume(
+                    pkg, otherMusicPlaying, prevOtherMusicPlaying)) {
+                musicYieldVideoPkg = pkg;
+                userMusicYieldVideoPkg = pkg;
+                boolean pausedVideoController = false;
+                for (MediaController controller : sessions) {
+                    String name = controller.getPackageName();
+                    if (!AppCatalog.isKnownVideoPackage(name)) continue;
+                    PlaybackState state = controller.getPlaybackState();
+                    if (state != null && (state.getState() == PlaybackState.STATE_PLAYING
+                            || state.getState() == PlaybackState.STATE_BUFFERING) && active(pkg)) {
+                        pauseControllerReliably(controller);
+                        verifyPause = controller;
+                        pausedVideoController = true;
+                    }
+                }
+                if (!pausedVideoController && !recentMusicPlay) {
+                    pauseSpecificPackageReliably(context, pkg);
+                }
+                CarDisplayController.logSessionEvent("MEDIA_HANDOFF",
+                    "pause_video=" + pkg + " reason=music_resumed");
+                video = "";
+            } else {
+                // Case B: Video app is foregrounded while background music is playing.
+                boolean musicYieldedForPkg = pkg.equals(musicYieldVideoPkg);
+                if (MediaControlPolicy.shouldPauseBackgroundMusicForForegroundVideo(
+                        pkg, otherMusicPlaying, recentMusicPlay, musicYieldedForPkg, playing)
+                        && (changed || playing || (now - lastMusicPauseAttemptMs) >= 2500L)) {
+                    for (MediaController controller : sessions) {
+                        String name = controller.getPackageName();
+                        if (name.equals(pkg) || !AppCatalog.isEligibleMediaCardPackage(name)) continue;
+                        PlaybackState state = controller.getPlaybackState();
+                        if (state != null && (state.getState() == PlaybackState.STATE_PLAYING
+                                || state.getState() == PlaybackState.STATE_BUFFERING) && active(pkg)) {
+                            pauseControllerReliably(controller);
+                            verifyPause = controller;
+                            CarDisplayController.logSessionEvent("MEDIA_HANDOFF",
+                                "pause=" + name + " reason=video_fg");
+                        }
+                    }
+                    lastMusicPauseAttemptMs = now;
+                    video = pkg;
+                } else {
+                    boolean returnToMusic = changed && AppCatalog.isEligibleMediaCardPackage(pkg)
+                        && !video.isEmpty();
+                    if ((playing && !pkg.equals(video)) || returnToMusic) {
+                        for (MediaController controller : sessions) {
+                            String name = controller.getPackageName();
+                            if (name.equals(pkg) || (!name.equals(video) && !name.equals(music))) continue;
+                            PlaybackState state = controller.getPlaybackState();
+                            if (state != null && state.getState() == PlaybackState.STATE_PLAYING && active(pkg)) {
+                                pauseControllerReliably(controller);
+                                verifyPause = controller;
+                                CarDisplayController.logSessionEvent("MEDIA_HANDOFF", "pause=" + name);
+                            }
+                        }
+                        if (returnToMusic) {
+                            video = "";
+                        } else {
+                            video = pkg;
+                        }
+                    }
+                }
+            }
+            prevOtherMusicPlaying = otherMusicPlaying;
+            previous = pkg;
+        }
+    }
 
     public interface Listener {
         void onMediaSessionChanged();
@@ -505,7 +750,7 @@ public final class CarMediaSessionTracker {
                 if (!clean.isEmpty()) {
                     String src = "ucar.media.metadata.LYRICS_LINE".equals(key)
                         ? "ucar_line" : "meta_line";
-                    return new ResolvedLyric(clean, 1_000L, src, 1, diag);
+                    return new ResolvedLyric(clean, 400L, src, 1, diag);
                 }
             }
         }
@@ -620,7 +865,7 @@ public final class CarMediaSessionTracker {
             for (MediaController mc : list) {
                 if (mc == null) continue;
                 String mcPkg = mc.getPackageName();
-                if (MediaControlPolicy.isNonMusicSystemPackage(mcPkg)) continue;
+                if (!MediaControlPolicy.isEligibleMediaCardPackage(mcPkg)) continue;
                 PlaybackState ps = mc.getPlaybackState();
                 MediaMetadata meta = mc.getMetadata();
                 if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) {
@@ -640,7 +885,7 @@ public final class CarMediaSessionTracker {
             MediaController chosen = fallback;
             if (chosen == null) {
                 for (MediaController mc : list) {
-                    if (mc != null && !MediaControlPolicy.isNonMusicSystemPackage(mc.getPackageName())) {
+                    if (mc != null && MediaControlPolicy.isEligibleMediaCardPackage(mc.getPackageName())) {
                         chosen = mc;
                         break;
                     }
@@ -657,6 +902,57 @@ public final class CarMediaSessionTracker {
         } catch (SecurityException se) {
             return null;
         } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static MediaController resolveAutoResumeController(Context ctx) {
+        if (ctx == null) return null;
+        try {
+            MediaSessionManager msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (msm == null) return null;
+            ComponentName cn = new ComponentName(ctx, CarMediaNotificationListener.class);
+            List<MediaController> list = msm.getActiveSessions(cn);
+            if (list == null || list.isEmpty()) return null;
+            MediaController knownMusicWithMeta = null;
+            MediaController knownMusicAny = null;
+            MediaController otherWithMeta = null;
+            MediaController otherAny = null;
+            for (MediaController mc : list) {
+                if (mc == null) continue;
+                String mcPkg = mc.getPackageName();
+                if (!MediaControlPolicy.isEligibleMediaCardPackage(mcPkg)) continue;
+                PlaybackState ps = mc.getPlaybackState();
+                if (ps != null && (ps.getState() == PlaybackState.STATE_PLAYING
+                        || ps.getState() == PlaybackState.STATE_BUFFERING)) {
+                    if (mcPkg != null && !mcPkg.isEmpty()) {
+                        lastActiveMediaPackage = mcPkg;
+                        AppPreferences.saveLastMediaPackage(ctx, mcPkg);
+                    }
+                    return mc;
+                }
+                MediaMetadata meta = mc.getMetadata();
+                boolean hasTitle = meta != null && !safeMetaStr(meta, MediaMetadata.METADATA_KEY_TITLE).isEmpty();
+                if (AppCatalog.isKnownMediaPackage(mcPkg)) {
+                    if (hasTitle && knownMusicWithMeta == null) knownMusicWithMeta = mc;
+                    if (knownMusicAny == null) knownMusicAny = mc;
+                } else {
+                    if (hasTitle && otherWithMeta == null) otherWithMeta = mc;
+                    if (otherAny == null) otherAny = mc;
+                }
+            }
+            MediaController chosen = knownMusicWithMeta != null ? knownMusicWithMeta
+                : (knownMusicAny != null ? knownMusicAny
+                : (otherWithMeta != null ? otherWithMeta : otherAny));
+            if (chosen != null) {
+                String p = chosen.getPackageName();
+                if (p != null && !p.isEmpty()) {
+                    lastActiveMediaPackage = p;
+                    AppPreferences.saveLastMediaPackage(ctx, p);
+                }
+            }
+            return chosen;
+        } catch (Throwable ignored) {
             return null;
         }
     }
@@ -871,6 +1167,50 @@ public final class CarMediaSessionTracker {
         }
     }
 
+    public static boolean seekRelativeMs(Context ctx, long deltaMs) {
+        if (ctx == null || deltaMs == 0L) return false;
+        try {
+            MediaSessionManager msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (msm == null) return false;
+            ComponentName cn = new ComponentName(ctx, CarMediaNotificationListener.class);
+            List<MediaController> list = msm.getActiveSessions(cn);
+            if (list == null || list.isEmpty()) return false;
+            String fgPkg = dev.carbridge.probe.domain.StreamSetupProbe.getForegroundPrimaryPackage();
+            MediaController target = null;
+            for (MediaController mc : list) {
+                if (mc != null && fgPkg != null && !fgPkg.isEmpty() && fgPkg.equals(mc.getPackageName())) {
+                    target = mc;
+                    break;
+                }
+            }
+            if (target == null) {
+                target = resolveBestController(ctx);
+            }
+            if (target == null) return false;
+            PlaybackState ps = target.getPlaybackState();
+            if (ps != null && ps.getPosition() >= 0L) {
+                long pos = ps.getPosition();
+                if (ps.getState() == PlaybackState.STATE_PLAYING) {
+                    long deltaElapsed = SystemClock.elapsedRealtime() - ps.getLastPositionUpdateTime();
+                    if (deltaElapsed > 0L) {
+                        pos += Math.round(deltaElapsed * Math.max(0.25f, ps.getPlaybackSpeed()));
+                    }
+                }
+                long seekTarget = Math.max(0L, pos + deltaMs);
+                target.getTransportControls().seekTo(seekTarget);
+                return true;
+            }
+            if (deltaMs > 0L) {
+                target.getTransportControls().fastForward();
+            } else {
+                target.getTransportControls().rewind();
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static void playPause(Context ctx) {
         playPauseWithRoute(ctx);
     }
@@ -914,6 +1254,82 @@ public final class CarMediaSessionTracker {
      * Pauses any currently playing media sessions (never toggles/starts paused playback).
      * Returns a non-empty summary when a pause action was dispatched, or empty string otherwise.
      */
+    private static volatile long lastUserMusicPlayRequestMs = 0L;
+    private static volatile String userMusicYieldVideoPkg = "";
+
+    /** Notes that the user explicitly requested music playback (e.g. Right Media Card Play). */
+    public static void noteUserRequestedMusicPlay() {
+        noteUserRequestedMusicPlay("");
+    }
+
+    /** Notes that the user explicitly requested music playback while a video package is foregrounded. */
+    public static void noteUserRequestedMusicPlay(String fgVideoPkg) {
+        lastUserMusicPlayRequestMs = SystemClock.elapsedRealtime();
+        userMusicYieldVideoPkg = (fgVideoPkg != null && AppCatalog.isKnownVideoPackage(fgVideoPkg))
+            ? fgVideoPkg : "";
+    }
+
+    /**
+     * Pauses only the specified package using its active MediaController or a package-scoped
+     * {@code ACTION_MEDIA_BUTTON} broadcast (never an untargeted global media key that could
+     * accidentally pause the newly resumed music player).
+     */
+    public static boolean pauseSpecificPackageReliably(Context ctx, String targetPkg) {
+        if (ctx == null || targetPkg == null || targetPkg.isEmpty()) return false;
+        boolean pausedController = false;
+        try {
+            MediaSessionManager msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (msm != null) {
+                ComponentName cn = new ComponentName(ctx, CarMediaNotificationListener.class);
+                List<MediaController> list = msm.getActiveSessions(cn);
+                if (list != null) {
+                    for (MediaController mc : list) {
+                        if (mc == null || !targetPkg.equals(mc.getPackageName())) continue;
+                        PlaybackState ps = mc.getPlaybackState();
+                        if (ps != null && (ps.getState() == PlaybackState.STATE_PLAYING
+                                || ps.getState() == PlaybackState.STATE_BUFFERING)) {
+                            pauseControllerReliably(mc);
+                            pausedController = true;
+                        }
+                    }
+                }
+            }
+        } catch (SecurityException ignored) {
+        } catch (Throwable ignored) {}
+        if (pausedController) {
+            return true;
+        }
+        try {
+            long now = SystemClock.uptimeMillis();
+            android.content.Intent down = new android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON);
+            down.setPackage(targetPkg);
+            down.putExtra(android.content.Intent.EXTRA_KEY_EVENT,
+                new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0));
+            ctx.sendBroadcast(down);
+            android.content.Intent up = new android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON);
+            up.setPackage(targetPkg);
+            up.putExtra(android.content.Intent.EXTRA_KEY_EVENT,
+                new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0));
+            ctx.sendBroadcast(up);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void pauseControllerReliably(MediaController mc) {
+        if (mc == null) return;
+        String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
+        String tag = safeControllerTag(mc);
+        if (MediaControlPolicy.prefersNotificationOrSystemKey(pkg, tag)) {
+            CarMediaNotificationListener.dispatchMediaNotificationAction(
+                pkg, MediaControlPolicy.Command.PAUSE);
+        }
+        try {
+            mc.getTransportControls().pause();
+        } catch (Throwable ignored) {}
+    }
+
     public static String pauseAllPlaying(Context ctx) {
         disconnectNeteaseLyricsBrowser();
         if (ctx == null) return "";
@@ -999,22 +1415,101 @@ public final class CarMediaSessionTracker {
      * 3) Dispatch system-level {@code KEYCODE_MEDIA_PLAY} and verify playback started.
      * 4) Send targeted {@code ACTION_MEDIA_BUTTON} to the persisted last music app package.
      */
+    private static final java.util.concurrent.atomic.AtomicBoolean PENDING_UNLOCK_AUTO_RESUME =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    public static boolean consumePendingUnlockAutoResume() {
+        return PENDING_UNLOCK_AUTO_RESUME.getAndSet(false);
+    }
+
+    private static boolean isKeyguardLockedSafe(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            android.app.KeyguardManager km =
+                (android.app.KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean tryMediaBrowserDirectPlay(Context ctx, String targetPkg) {
+        if (ctx == null || targetPkg == null || targetPkg.isEmpty()) return false;
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            android.content.Intent mbsIntent = new android.content.Intent("android.media.browse.MediaBrowserService");
+            mbsIntent.setPackage(targetPkg);
+            List<android.content.pm.ResolveInfo> services = pm.queryIntentServices(mbsIntent, 0);
+            if (services == null || services.isEmpty() || services.get(0).serviceInfo == null) {
+                return false;
+            }
+            ComponentName cn = new ComponentName(
+                services.get(0).serviceInfo.packageName, services.get(0).serviceInfo.name);
+            final Context appCtx = ctx.getApplicationContext();
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicBoolean ok = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final MediaBrowser[] holder = new MediaBrowser[1];
+            android.os.Handler mainH = new android.os.Handler(android.os.Looper.getMainLooper());
+            mainH.post(() -> {
+                try {
+                    MediaBrowser mb = new MediaBrowser(appCtx, cn, new MediaBrowser.ConnectionCallback() {
+                        @Override
+                        public void onConnected() {
+                            try {
+                                MediaBrowser b = holder[0];
+                                if (b != null && b.isConnected()) {
+                                    MediaController ctrl = new MediaController(appCtx, b.getSessionToken());
+                                    ctrl.getTransportControls().play();
+                                    ok.set(true);
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                latch.countDown();
+                            }
+                        }
+                        @Override
+                        public void onConnectionFailed() { latch.countDown(); }
+                        @Override
+                        public void onConnectionSuspended() { latch.countDown(); }
+                    }, null);
+                    holder[0] = mb;
+                    mb.connect();
+                } catch (Throwable ignored) {
+                    latch.countDown();
+                }
+            });
+            latch.await(1200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            mainH.postDelayed(() -> {
+                MediaBrowser b = holder[0];
+                if (b != null) {
+                    try { b.disconnect(); } catch (Throwable ignored) {}
+                }
+            }, 1500L);
+            return ok.get();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static String autoResumePlayback(Context ctx) {
         if (ctx == null) return "no_context";
         try {
             AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
             if (am != null && am.isMusicActive()) {
+                PENDING_UNLOCK_AUTO_RESUME.set(false);
                 return "already_playing:audio";
             }
         } catch (Throwable ignored) {}
 
-        MediaController mc = resolveBestController(ctx);
+        MediaController mc = resolveAutoResumeController(ctx);
         if (mc != null) {
             String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
             try {
                 PlaybackState ps = mc.getPlaybackState();
                 if (ps != null && (ps.getState() == PlaybackState.STATE_PLAYING
                         || ps.getState() == PlaybackState.STATE_BUFFERING)) {
+                    PENDING_UNLOCK_AUTO_RESUME.set(false);
                     return "already_playing:" + pkg;
                 }
             } catch (Throwable ignored) {}
@@ -1022,45 +1517,85 @@ public final class CarMediaSessionTracker {
             if (MediaControlPolicy.prefersNotificationOrSystemKey(pkg, tag)) {
                 if (CarMediaNotificationListener.dispatchMediaNotificationAction(
                         pkg, MediaControlPolicy.Command.PLAY)) {
-                    return "notif_play:" + pkg;
+                    try { Thread.sleep(260L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    if (isAnyMediaPlaying(ctx)) {
+                        PENDING_UNLOCK_AUTO_RESUME.set(false);
+                        return "notif_play:" + pkg;
+                    }
+                }
+                if (CarDisplayController.dispatchDaemonMediaSessionPlay()) {
+                    try { Thread.sleep(240L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    if (isAnyMediaPlaying(ctx)) {
+                        PENDING_UNLOCK_AUTO_RESUME.set(false);
+                        return "cmd_media_session:" + pkg;
+                    }
                 }
                 if (CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)) {
-                    return "daemon_play:" + pkg;
+                    try { Thread.sleep(220L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    if (isAnyMediaPlaying(ctx)) {
+                        PENDING_UNLOCK_AUTO_RESUME.set(false);
+                        return "daemon_play:" + pkg;
+                    }
                 }
                 if (dispatchMediaButtonToController(mc, KeyEvent.KEYCODE_MEDIA_PLAY)) {
+                    PENDING_UNLOCK_AUTO_RESUME.set(false);
                     return "media_btn:" + pkg;
                 }
             }
             try {
                 mc.getTransportControls().play();
-                return "controller_play:" + pkg;
+                try { Thread.sleep(220L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                if (isAnyMediaPlaying(ctx)) {
+                    PENDING_UNLOCK_AUTO_RESUME.set(false);
+                    return "controller_play:" + pkg;
+                }
             } catch (Throwable ignored) {}
+        }
+
+        if (CarDisplayController.dispatchDaemonMediaSessionPlay()) {
+            try { Thread.sleep(240L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            if (isAnyMediaPlaying(ctx)) {
+                PENDING_UNLOCK_AUTO_RESUME.set(false);
+                return "cmd_media_session";
+            }
         }
 
         boolean sysSent = CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY);
         if (sysSent) {
-            try {
-                Thread.sleep(220L);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            }
+            try { Thread.sleep(220L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
             if (isAnyMediaPlaying(ctx)) {
+                PENDING_UNLOCK_AUTO_RESUME.set(false);
                 return "system_key";
             }
         }
 
         String targetPkg = lastActiveMediaPackage;
         if (targetPkg == null || targetPkg.isEmpty()
-                || MediaControlPolicy.isNonMusicSystemPackage(targetPkg)) {
+                || !MediaControlPolicy.isEligibleMediaCardPackage(targetPkg)) {
             targetPkg = AppPreferences.loadLastMediaPackage(ctx);
         }
-        if (MediaControlPolicy.isNonMusicSystemPackage(targetPkg)) {
+        if (!MediaControlPolicy.isEligibleMediaCardPackage(targetPkg)) {
             targetPkg = "";
         }
         if (targetPkg != null && !targetPkg.isEmpty()) {
-            if (sendTargetedMediaButtonPlay(ctx, targetPkg)) {
-                return "targeted_broadcast:" + targetPkg;
+            if (tryMediaBrowserDirectPlay(ctx, targetPkg)) {
+                try { Thread.sleep(240L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                if (isAnyMediaPlaying(ctx)) {
+                    PENDING_UNLOCK_AUTO_RESUME.set(false);
+                    return "media_browser_play:" + targetPkg;
+                }
             }
+            if (sendTargetedMediaButtonPlay(ctx, targetPkg)) {
+                try { Thread.sleep(220L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                if (isAnyMediaPlaying(ctx)) {
+                    PENDING_UNLOCK_AUTO_RESUME.set(false);
+                    return "targeted_broadcast:" + targetPkg;
+                }
+            }
+        }
+        if (isKeyguardLockedSafe(ctx)) {
+            PENDING_UNLOCK_AUTO_RESUME.set(true);
+            return "deferred_unlock:" + (targetPkg != null ? targetPkg : "");
         }
         CarDisplayController.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY);
         return sysSent ? "system_key_unverified" : "fallback_key";

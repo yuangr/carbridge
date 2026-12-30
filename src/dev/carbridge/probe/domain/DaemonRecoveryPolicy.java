@@ -26,6 +26,52 @@ public final class DaemonRecoveryPolicy {
     public static final int MAX_VIRTUAL_SURFACE_DIM = 4096;
     /** Thermal-safe VirtualDisplay pixel cap (cuts ~58-61% GPU fill-rate vs 4K oversampling). */
     public static final int MAX_THERMAL_VIRTUAL_SURFACE_DIM = 2560;
+    /** Pixel cap for host-DPI LARGE split mode (preserves native DPI without raising tablet thermal cap). */
+    public static final int MAX_HOST_DENSITY_LARGE_SURFACE_DIM = 3200;
+    /** Thermal-safe pixel cap for ultrawide fullscreen native-DPI mode (keeps height consistent with split). */
+    public static final int MAX_THERMAL_FULLSCREEN_SURFACE_DIM = 3600;
+    /** 3-tier map display scale preserving native host DPI (adjusts logical map view/font size without breaking nav). */
+    public static final int MAP_DISPLAY_SCALE_LARGE = 0;
+    public static final int MAP_DISPLAY_SCALE_BALANCED = 1;
+    public static final int MAP_DISPLAY_SCALE_COMPACT = 2;
+
+    /** Resolves max pixel dimension cap for host-DPI-matched map displays by user scale tier. */
+    public static int resolveHostDensitySurfaceCap(int mapDisplayScaleTier, boolean ultrawideFullscreen) {
+        if (mapDisplayScaleTier == MAP_DISPLAY_SCALE_COMPACT) {
+            return MAX_VIRTUAL_SURFACE_DIM;
+        }
+        if (mapDisplayScaleTier == MAP_DISPLAY_SCALE_BALANCED) {
+            return ultrawideFullscreen ? MAX_VIRTUAL_SURFACE_DIM : 3904;
+        }
+        return ultrawideFullscreen ? MAX_THERMAL_FULLSCREEN_SURFACE_DIM : MAX_HOST_DENSITY_LARGE_SURFACE_DIM;
+    }
+
+    private static int resolveHostDensityBaseDpi(int requestedDpi, int mapDisplayScaleTier) {
+        int base = requestedDpi > 0 ? requestedDpi : 200;
+        if (mapDisplayScaleTier == MAP_DISPLAY_SCALE_COMPACT) {
+            return Math.max(MIN_VIRTUAL_DENSITY_DPI, Math.min(base, 160));
+        }
+        if (mapDisplayScaleTier == MAP_DISPLAY_SCALE_BALANCED) {
+            return Math.max(MIN_VIRTUAL_DENSITY_DPI, Math.min(base, 176));
+        }
+        return base;
+    }
+
+    /** Returns true when a split toggle may resize the background primary map display (avoid shrinking map while viewing appDisplay). */
+    public static boolean shouldResizePrimaryMapOnSplitToggle(boolean showingAppDisplay) {
+        return !showingAppDisplay;
+    }
+
+    /** Returns true when returning to a map app on the primary display should restore split mode. */
+    public static boolean shouldRestoreSplitWhenReturningToMap(
+            boolean wasShowingAppDisplay,
+            boolean splitPrefEnabled,
+            boolean currentlySplitMode,
+            boolean supportsSplit) {
+        return wasShowingAppDisplay && splitPrefEnabled && !currentlySplitMode && supportsSplit;
+    }
+    /** Maximum logical aspect ratio for the dedicated App Display so ultrawide head units never clip video controls/subtitles. */
+    public static final float MAX_APP_DISPLAY_ASPECT_RATIO = 2.05f;
     /** Lower bound for VirtualDisplay density (dpi). */
     public static final int MIN_VIRTUAL_DENSITY_DPI = 160;
     /** Upper bound for VirtualDisplay density (dpi) to match high-DPI flagship displays (e.g. 450–640). */
@@ -54,6 +100,60 @@ public final class DaemonRecoveryPolicy {
     public static final long STATIC_REPAINT_INTERVAL_MS = 1000L;
     /** Cluster map GL compositor cadence (~24 fps) balancing smooth guidance with lower GPU/encoder heat. */
     public static final long CLUSTER_FRAME_INTERVAL_NS = 41_600_000L;
+    /** Smooth low-FPS (~6.7 fps) cluster live-map cadence while main screen plays video after lock-on. */
+    public static final long CLUSTER_VIDEO_BACKGROUND_INTERVAL_NS = 150_000_000L;
+    /** Full (~24 fps) cluster live-map cadence while main screen displays another non-video app on appDisplay. */
+    public static final long CLUSTER_APP_BACKGROUND_INTERVAL_NS = CLUSTER_FRAME_INTERVAL_NS;
+    /** Periodic IDR refresh interval during low-FPS video background cluster streaming. */
+    public static final long CLUSTER_LOW_FPS_IDR_INTERVAL_MS = 2_500L;
+    /** Warmup guard after cluster SETUP before allowing dynamic encoder bitrate changes. */
+    public static final long CLUSTER_BITRATE_WARMUP_MS = 2_000L;
+    /** Pacing delay after iAP2 0x5200 subscription before initial RouteGuidance burst. */
+    public static final long INITIAL_ROUTE_GUIDANCE_PACING_MS = 250L;
+
+    public static boolean shouldReportTurnByTurnActive(boolean navActiveNow, boolean routeGuidanceSubscribed) {
+        return navActiveNow && routeGuidanceSubscribed;
+    }
+
+    public static boolean shouldDeferInitialRouteGuidance(
+            boolean routeGuidanceInitialPending,
+            boolean sentOtherIap2ThisTick,
+            long elapsedSinceSubscribeMs) {
+        if (!routeGuidanceInitialPending) {
+            return false;
+        }
+        if (sentOtherIap2ThisTick) {
+            return true;
+        }
+        return elapsedSinceSubscribeMs >= 0L && elapsedSinceSubscribeMs < INITIAL_ROUTE_GUIDANCE_PACING_MS;
+    }
+
+    public static long resolveClusterLiveMapIntervalNs(
+            boolean showingAppDisplay,
+            boolean mainVideoActive,
+            boolean clusterBoostActive) {
+        if (clusterBoostActive) {
+            return CLUSTER_FRAME_INTERVAL_NS;
+        }
+        if (mainVideoActive) {
+            return CLUSTER_VIDEO_BACKGROUND_INTERVAL_NS;
+        }
+        if (showingAppDisplay) {
+            return CLUSTER_APP_BACKGROUND_INTERVAL_NS;
+        }
+        return CLUSTER_FRAME_INTERVAL_NS;
+    }
+
+    public static boolean shouldRequestPeriodicClusterKeyFrame(
+            boolean mainVideoActive,
+            boolean showUiReceived,
+            boolean paused,
+            long lastIdrSentMs,
+            long nowMs) {
+        return mainVideoActive && showUiReceived && !paused
+            && lastIdrSentMs > 0L && nowMs >= lastIdrSentMs
+            && (nowMs - lastIdrSentMs) >= CLUSTER_LOW_FPS_IDR_INTERVAL_MS;
+    }
     /** Interrupt-driven MediaCodec dequeueOutputBuffer wait (20ms): zero latency on active frames, 3x fewer idle wakeups. */
     public static final long VIDEO_DEQUEUE_POLL_TIMEOUT_US = 20_000L;
     /** Brief sleep after an empty MediaCodec video pump poll to keep CPU cores out of busy-spin. */
@@ -64,6 +164,156 @@ public final class DaemonRecoveryPolicy {
     public static final long DISPLAY_GUARD_COOLDOWN_MS = 350L;
     /** Delay after stopping REMOTE_SUBMIX so AudioPolicyManager settles routing back to speaker before restoring volume. */
     public static final long AUDIO_ROUTE_SETTLE_DELAY_MS = 220L;
+    public static final long DISCONNECT_MEDIA_QUIET_WAIT_MS = 600L;
+    public static final long AUDIO_VOLUME_RESTORE_MAX_WAIT_MS = 2000L;
+    public static final long ALT_SCREEN_NAV_END_TEARDOWN_DEBOUNCE_MS = 3_000L;
+    public static final long NAV_RETURN_BACK_GUARD_MS = 1_800L;
+
+    public static boolean shouldGuardBackPressOnActiveNav(
+            boolean topIsMap,
+            boolean turnByTurnActive,
+            long returnedToMapAtMs,
+            long nowMs) {
+        return topIsMap && turnByTurnActive
+            && returnedToMapAtMs > 0L
+            && nowMs >= returnedToMapAtMs
+            && (nowMs - returnedToMapAtMs) < NAV_RETURN_BACK_GUARD_MS;
+    }
+
+    public static boolean shouldTeardownClusterOnNavEnd(
+            boolean altScreenActive,
+            boolean turnByTurnActive,
+            boolean navWasEverActive,
+            long navEndedSinceMs,
+            long nowMs) {
+        return altScreenActive && !turnByTurnActive && navWasEverActive
+            && navEndedSinceMs > 0L && (nowMs - navEndedSinceMs) >= ALT_SCREEN_NAV_END_TEARDOWN_DEBOUNCE_MS;
+    }
+
+    public static boolean shouldReopenClusterOnNavStart(
+            boolean altScreenActive,
+            boolean altScreenSetupAttempted,
+            boolean altScreenTeardownPending,
+            boolean altScreenEnabled,
+            boolean altScreenFeatureNegotiated,
+            boolean closedByStopUi,
+            boolean tornDownOnNavEnd) {
+        return !altScreenActive && altScreenSetupAttempted && !altScreenTeardownPending
+            && altScreenEnabled && altScreenFeatureNegotiated
+            && !closedByStopUi && tornDownOnNavEnd;
+    }
+
+    public static boolean shouldWaitForMediaBeforeVolumeRestore(boolean disconnected, boolean outputActive) {
+        return shouldWaitForMediaBeforeVolumeRestore(disconnected, outputActive, 0L);
+    }
+
+    public static boolean shouldWaitForMediaBeforeVolumeRestore(
+            boolean disconnected, boolean outputActive, long waitedMs) {
+        return disconnected && outputActive && Math.max(0L, waitedMs) < AUDIO_VOLUME_RESTORE_MAX_WAIT_MS;
+    }
+
+    public static boolean shouldReuseCarTask(String pkg, int taskDisplay, int targetDisplay) {
+        return !AppCatalog.PKG_NETEASE_MUSIC.equals(pkg) || taskDisplay == targetDisplay;
+    }
+
+    /** Routes non-map apps (video, music, social) to the dedicated 290dpi tablet-landscape App Display. */
+    public static boolean shouldRoutePackageToAppDisplay(String pkg, int appDisplayId) {
+        if (appDisplayId <= 0 || pkg == null) return false;
+        String clean = pkg.trim();
+        if (clean.isEmpty() || "dev.carbridge.probe".equals(clean)) return false;
+        return !ClusterMapLayout.isNavigationMapPackage(clean);
+    }
+
+    /** Returns true when unlock-triggered MAP_LOCK_RECOVERY must be suppressed (e.g. head unit borrowed screen). */
+    public static boolean shouldSuppressMapLockRecovery(boolean mainScreenBorrowed) {
+        return mainScreenBorrowed;
+    }
+
+    public static VirtualSurfaceSpec sessionAppSpec(CarDisplayLayout.SplitGeometry geometry,
+            int hostDpi, boolean compact) {
+        if (geometry.supportsAppSplit()) {
+            CarDisplayLayout.CardRect media = geometry.withSplitMode(true).withAppDisplaySplit(true).splitSecondaryCard;
+            int width = compact ? 1600 : 1920;
+            int height = compact ? 900 : 1080;
+            return new VirtualSurfaceSpec(width, height, CarDisplayLayout.computeLargeScreenDpi(height,
+                height * 160 / CarDisplayLayout.TARGET_LARGE_SCREEN_SW_DP),
+                width / (float) media.width, height / (float) media.height);
+        }
+        CarDisplayLayout.CardRect card = geometry.activePrimaryCard();
+        return computeAppDisplaySurfaceSpec(card.width, card.height,
+            CarDisplayLayout.computeLargeScreenDpi(card.height, 0), hostDpi, 0);
+    }
+
+    public static VirtualSurfaceSpec pairedMapSpec(CarDisplayLayout.SplitGeometry geometry,
+            VirtualSurfaceSpec current, int mapScaleTier) {
+        if (!geometry.appDisplaySplit || current == null) return current;
+        CarDisplayLayout.CardRect map = geometry.splitPrimaryCard;
+        float maxScale = mapScaleTier == MAP_DISPLAY_SCALE_LARGE ? 2.0f
+            : mapScaleTier == MAP_DISPLAY_SCALE_COMPACT ? 3.25f : 2.68f;
+        int cap = Math.min(resolveHostDensitySurfaceCap(mapScaleTier, false), Math.round(map.width * maxScale));
+        int rawBaseDpi = CarDisplayLayout.computeLargeScreenDpi(map.height, 0);
+        VirtualSurfaceSpec fitted;
+        if (mapScaleTier == MAP_DISPLAY_SCALE_COMPACT) {
+            int targetDpi = Math.min(rawBaseDpi, 138);
+            if (current.dpi < MIN_VIRTUAL_DENSITY_DPI || current.dpi > MAX_VIRTUAL_DENSITY_DPI
+                    || current.dpi <= targetDpi) {
+                fitted = computeDensityMatchedSurface(map.width, map.height, rawBaseDpi, current.dpi, cap);
+            } else {
+                int safeW = Math.max(240, map.width) & ~1;
+                int safeH = Math.max(240, map.height) & ~1;
+                int effectiveCap = Math.max(Math.max(safeW, safeH), Math.min(MAX_VIRTUAL_SURFACE_DIM, cap));
+                float ratio = (float) current.dpi / (float) targetDpi;
+                float desiredW = safeW * ratio;
+                float desiredH = safeH * ratio;
+                float maxDim = Math.max(desiredW, desiredH);
+                if (maxDim > effectiveCap) {
+                    float clamp = (float) effectiveCap / maxDim;
+                    desiredW *= clamp;
+                    desiredH *= clamp;
+                }
+                int outW = Math.max(240, Math.round(desiredW)) & ~1;
+                int outH = Math.max(240, Math.round(desiredH)) & ~1;
+                fitted = new VirtualSurfaceSpec(outW, outH, current.dpi,
+                    (float) outW / (float) safeW, (float) outH / (float) safeH);
+            }
+        } else {
+            int baseDpi = mapScaleTier == MAP_DISPLAY_SCALE_LARGE
+                ? resolveHostDensityBaseDpi(rawBaseDpi, mapScaleTier)
+                : Math.min(rawBaseDpi, 168);
+            fitted = computeDensityMatchedSurface(map.width, map.height, baseDpi, current.dpi, cap);
+        }
+        return fitted.width == current.width && fitted.height == current.height && fitted.dpi == current.dpi
+            ? current : fitted;
+    }
+
+    public static boolean validReattach(boolean sameSessionAndBinder, boolean alive,
+            int uid, int protocol, int createdId, int activeId, boolean needsApp, int appId) {
+        return sameSessionAndBinder && isValidDaemonHandshake(alive, uid, protocol)
+            && createdId > 0 && createdId == activeId && (!needsApp || (appId > 0 && appId != createdId));
+    }
+
+    /** Computes thermal-capped sw>=600dp tablet-landscape surface spec for the dedicated App Display. */
+    public static VirtualSurfaceSpec computeAppDisplaySurfaceSpec(
+            int cardWidth, int cardHeight, int requestedDpi, int hostDensityDpi, int lockedAppDpi) {
+        int safeH = Math.max(240, cardHeight) & ~1;
+        int maxLogicalW = Math.max(safeH, Math.round(safeH * MAX_APP_DISPLAY_ASPECT_RATIO)) & ~1;
+        int effectiveW = Math.max(240, Math.min(Math.max(240, cardWidth), maxLogicalW)) & ~1;
+        return computeThermalCappedSessionSurfaceSpec(
+            AppCatalog.KNOWN_VIDEO_PACKAGES[0], effectiveW, safeH, requestedDpi, hostDensityDpi,
+            false, lockedAppDpi, false, false);
+    }
+
+    public static boolean shouldMarkIdrSentAfterShowUi(int idrSent) { return idrSent > 0; }
+
+    public static boolean shouldReanchorOnDrop(long lastReanchorNs, long nowNs, boolean firstFrame) {
+        return firstFrame || lastReanchorNs <= 0L || nowNs - lastReanchorNs >= 2_500_000_000L;
+    }
+
+    public static boolean shouldIgnoreAltScreenEventUuid(String expectedUuid, String requestUuid) {
+        return expectedUuid != null && !expectedUuid.trim().isEmpty()
+            && requestUuid != null && !requestUuid.trim().isEmpty()
+            && !expectedUuid.equalsIgnoreCase(requestUuid);
+    }
     /** Delayed re-verification window after audio restore to catch late route-switch volume commits. */
     public static final long AUDIO_VOLUME_REVERIFY_DELAY_MS = 450L;
     /** Late safety re-verification window to catch delayed OEM AudioPolicyManager volume commits. */
@@ -393,18 +643,67 @@ public final class DaemonRecoveryPolicy {
             int lockedDisplayDpi,
             boolean preserveHostDensity,
             boolean useNativeCarMode) {
-        if (useNativeCarMode) {
+        return computeThermalCappedSessionSurfaceSpec(
+            pkg, cardWidth, cardHeight, requestedDpi, hostDensityDpi,
+            carLargeMode, lockedDisplayDpi, preserveHostDensity, useNativeCarMode,
+            MAP_DISPLAY_SCALE_LARGE);
+    }
+
+    public static VirtualSurfaceSpec computeThermalCappedSessionSurfaceSpec(
+            String pkg,
+            int cardWidth,
+            int cardHeight,
+            int requestedDpi,
+            int hostDensityDpi,
+            boolean carLargeMode,
+            int lockedDisplayDpi,
+            boolean preserveHostDensity,
+            boolean useNativeCarMode,
+            int mapDisplayScaleTier) {
+        VirtualSurfaceSpec spec = computeBaseSessionSurfaceSpec(pkg, cardWidth, cardHeight, requestedDpi,
+            hostDensityDpi, carLargeMode, lockedDisplayDpi, preserveHostDensity, useNativeCarMode,
+            mapDisplayScaleTier);
+        if (!AppCatalog.PKG_NETEASE_MUSIC.equals(pkg)) return spec;
+        int shortSide = Math.min(spec.width, spec.height);
+        int maxShortSide = spec.dpi * 540 / 160;
+        if (shortSide <= maxShortSide) return spec;
+        int width = (spec.width * maxShortSide / shortSide) & ~1;
+        int height = (spec.height * maxShortSide / shortSide) & ~1;
+        return new VirtualSurfaceSpec(width, height, spec.dpi,
+            (float) width / Math.max(1, cardWidth), (float) height / Math.max(1, cardHeight));
+    }
+
+    private static VirtualSurfaceSpec computeBaseSessionSurfaceSpec(
+            String pkg,
+            int cardWidth,
+            int cardHeight,
+            int requestedDpi,
+            int hostDensityDpi,
+            boolean carLargeMode,
+            int lockedDisplayDpi,
+            boolean preserveHostDensity,
+            boolean useNativeCarMode,
+            int mapDisplayScaleTier) {
+        if (useNativeCarMode && (!preserveHostDensity || CarDisplayLayout.PKG_AMAP_PHONE.equals(pkg))) {
             return computeVirtualSurfaceSpec(cardWidth, cardHeight, requestedDpi, hostDensityDpi, true);
         }
+        int hostCap = resolveHostDensitySurfaceCap(mapDisplayScaleTier, cardWidth > cardHeight * 2.6f);
+        int hostBaseDpi = preserveHostDensity ? resolveHostDensityBaseDpi(requestedDpi, mapDisplayScaleTier) : requestedDpi;
         if (lockedDisplayDpi >= MIN_VIRTUAL_DENSITY_DPI
                 && lockedDisplayDpi <= MAX_VIRTUAL_DENSITY_DPI) {
+            int effectiveLockedDpi = (preserveHostDensity
+                    && hostDensityDpi >= MIN_VIRTUAL_DENSITY_DPI
+                    && hostDensityDpi <= MAX_VIRTUAL_DENSITY_DPI)
+                ? hostDensityDpi
+                : lockedDisplayDpi;
+            int maxCap = preserveHostDensity ? hostCap : MAX_VIRTUAL_SURFACE_DIM;
             return computeDensityMatchedSurface(
-                cardWidth, cardHeight, requestedDpi, lockedDisplayDpi, MAX_VIRTUAL_SURFACE_DIM, false);
+                cardWidth, cardHeight, hostBaseDpi, effectiveLockedDpi, maxCap, false);
         }
         if (!CarDisplayLayout.isNativeAutoHeadunitPackage(pkg)) {
             if (preserveHostDensity) {
                 return computeDensityMatchedSurface(
-                    cardWidth, cardHeight, requestedDpi, hostDensityDpi, MAX_VIRTUAL_SURFACE_DIM, false);
+                    cardWidth, cardHeight, hostBaseDpi, hostDensityDpi, hostCap, false);
             }
             return computeDensityMatchedSurface(
                 cardWidth, cardHeight, requestedDpi, hostDensityDpi, MAX_THERMAL_VIRTUAL_SURFACE_DIM, true);
@@ -724,6 +1023,13 @@ public final class DaemonRecoveryPolicy {
         return "1".equals(rawBrightnessMode.trim());
     }
 
+    /** Returns true only when the daemon actually altered brightness/auto-brightness and must restore it. */
+    public static boolean shouldRestoreBrightnessOnRelease(
+            boolean brightnessModifiedByDaemon, String savedOriginalBrightnessMode) {
+        return brightnessModifiedByDaemon
+            || (savedOriginalBrightnessMode != null && !savedOriginalBrightnessMode.trim().isEmpty());
+    }
+
     /**
      * Returns true when restoring physical screen ON while the device is still on Keyguard must
      * retain the UID 2000 display wakelock so the OS lockscreen timeout (e.g. 6s) does not fire,
@@ -811,5 +1117,56 @@ public final class DaemonRecoveryPolicy {
             return -1L;
         }
         return 3_000L << n;
+    }
+
+    /** Android {@code AudioManager.MODE_NORMAL} mirrored here so domain stays pure Java. */
+    public static final int AUDIO_MODE_NORMAL = 0;
+    /** Settle delay after {@code MODE_NORMAL} before re-registering post-call {@code AudioPolicy} loopbacks. */
+    public static final long POST_TELEPHONY_MODE_NORMAL_SETTLE_MS = 350L;
+    /** Post-call watch window during which continuous digital-zero submix triggers capture hot-swap. */
+    public static final long POST_CALL_SILENT_WATCH_WINDOW_MS = 30_000L;
+    /** Continuous digital-zero duration during active playback required before refreshing capture. */
+    public static final long POST_CALL_SILENT_REFRESH_THRESHOLD_MS = 2_500L;
+    /** Maximum silent-capture hot-swaps allowed per post-call watch window. */
+    public static final int POST_CALL_SILENT_MAX_REFRESHES = 2;
+
+    public static boolean isPostCallCaptureStalled(long nowMs, long lastFrameMs, int attempts) {
+        return lastFrameMs > 0L && nowMs - lastFrameMs >= POST_CALL_SILENT_REFRESH_THRESHOLD_MS
+            && attempts < POST_CALL_SILENT_MAX_REFRESHES;
+    }
+
+    /**
+     * Returns true when post-telephony {@code type=102}/{@code type=101} audio restore must wait
+     * for Android Telecom to finish transitioning back to {@code MODE_NORMAL} and settle briefly.
+     */
+    public static boolean shouldDeferPostTelephonyAudioRestore(
+            int currentAudioMode,
+            long modeNormalSinceMs,
+            long teardownDoneMs,
+            long nowMs) {
+        if (currentAudioMode != AUDIO_MODE_NORMAL) {
+            return true;
+        }
+        return modeNormalSinceMs <= 0L
+            || nowMs - Math.max(teardownDoneMs, modeNormalSinceMs) < POST_TELEPHONY_MODE_NORMAL_SETTLE_MS;
+    }
+
+    /**
+     * Returns true when the daemon should hot-swap its loopback {@code AudioPolicy + AudioRecord}
+     * pair during the post-call watch window because active media is capturing digital-zero PCM.
+     */
+    public static boolean shouldTriggerPostCallSilentCaptureRefresh(
+            int currentAudioMode,
+            boolean mediaPlaybackActive,
+            long consecutiveSilentMs,
+            long nowMs,
+            long watchUntilMs,
+            int refreshCount) {
+        return currentAudioMode == AUDIO_MODE_NORMAL
+            && mediaPlaybackActive
+            && watchUntilMs > 0L
+            && nowMs < watchUntilMs
+            && consecutiveSilentMs >= POST_CALL_SILENT_REFRESH_THRESHOLD_MS
+            && refreshCount < POST_CALL_SILENT_MAX_REFRESHES;
     }
 }

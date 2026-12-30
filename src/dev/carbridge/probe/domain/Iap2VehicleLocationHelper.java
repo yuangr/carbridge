@@ -693,6 +693,11 @@ public final class Iap2VehicleLocationHelper {
         public static final long MAX_WHEEL_AGE_MS = 3_000L;
         public static final double MIN_BEARING_DISTANCE_M = 2.0;
         public static final double MIN_BEARING_SPEED_MPS = 0.5;
+        public static final double HIGH_SPEED_LEAD_SEC = 0.18;
+        public static final double MIN_LEAD_SPEED_MPS = 5.0;
+        private static final double BEARING_EMA_ALPHA = 0.65;
+        private static final double BEARING_SMOOTH_MIN_SPEED_MPS = 3.0;
+        private static final double BEARING_SMOOTH_MAX_DELTA_DEG = 45.0;
 
         private boolean hasAnchor = false;
         private double anchorLatDeg = 0.0;
@@ -758,6 +763,12 @@ public final class Iap2VehicleLocationHelper {
                     if (distM >= MIN_BEARING_DISTANCE_M && moving) {
                         float computed = (float) initialBearingDegrees(
                             anchorLatDeg, anchorLonDeg, snap.latitudeDeg, snap.longitudeDeg);
+                        if (hasLastBearing && hasSpeed && speedMps >= BEARING_SMOOTH_MIN_SPEED_MPS) {
+                            double delta = ((computed - lastBearingDeg + 540.0) % 360.0) - 180.0;
+                            if (Math.abs(delta) < BEARING_SMOOTH_MAX_DELTA_DEG) {
+                                computed = (float) ((lastBearingDeg + BEARING_EMA_ALPHA * delta + 360.0) % 360.0);
+                            }
+                        }
                         hasLastBearing = true;
                         lastBearingDeg = computed;
                         anchorLatDeg = snap.latitudeDeg;
@@ -784,8 +795,21 @@ public final class Iap2VehicleLocationHelper {
                 accuracyM = 8.0f;
             }
 
+            double outLat = snap.latitudeDeg;
+            double outLon = snap.longitudeDeg;
+            if (speedFromWheel && speedMps >= MIN_LEAD_SPEED_MPS && hasBearing) {
+                double leadDistM = speedMps * HIGH_SPEED_LEAD_SEC;
+                double brgRad = Math.toRadians(bearingDeg);
+                double latRad = Math.toRadians(outLat);
+                double dLatDeg = Math.toDegrees((leadDistM * Math.cos(brgRad)) / 6_371_000.0);
+                double cosLat = Math.max(0.01, Math.cos(latRad));
+                double dLonDeg = Math.toDegrees((leadDistM * Math.sin(brgRad)) / (6_371_000.0 * cosLat));
+                outLat = Math.max(-90.0, Math.min(90.0, outLat + dLatDeg));
+                outLon = Math.max(-180.0, Math.min(180.0, outLon + dLonDeg));
+            }
+
             return new FusedLocationFix(
-                snap.latitudeDeg, snap.longitudeDeg,
+                outLat, outLon,
                 snap.altitudeM, snap.hasAltitude,
                 speedMps, hasSpeed, speedFromWheel,
                 bearingDeg, hasBearing,
@@ -852,9 +876,23 @@ public final class Iap2VehicleLocationHelper {
         public static final double GROSS_DRIFT_REJECT_M = 250.0;
 
         private GnssDatumMode lockedMode = GnssDatumMode.AUTO_PENDING;
+        private boolean provisionalFromCache = false;
 
         public synchronized void reset() {
             lockedMode = GnssDatumMode.AUTO_PENDING;
+            provisionalFromCache = false;
+        }
+
+        public synchronized void primeCachedMode(GnssDatumMode cachedMode) {
+            if (lockedMode == GnssDatumMode.AUTO_PENDING
+                    && (cachedMode == GnssDatumMode.WGS84 || cachedMode == GnssDatumMode.GCJ02_TO_WGS84)) {
+                lockedMode = cachedMode;
+                provisionalFromCache = true;
+            }
+        }
+
+        public synchronized boolean isProvisional() {
+            return provisionalFromCache;
         }
 
         public synchronized GnssDatumMode getMode() {
@@ -883,20 +921,24 @@ public final class Iap2VehicleLocationHelper {
                     ? haversineMeters(refLat, refLon, wgsFromGcj[0], wgsFromGcj[1])
                     : rawDeltaM;
 
-                if (lockedMode == GnssDatumMode.AUTO_PENDING) {
+                if (lockedMode == GnssDatumMode.AUTO_PENDING || provisionalFromCache) {
                     double matchLimit = Math.max(85.0, refAccM * 1.15);
                     if (inChina && rawDeltaM >= GCJ_MIN_RAW_DELTA_M
                             && convDeltaM <= matchLimit
                             && convDeltaM < rawDeltaM * 0.40) {
                         lockedMode = GnssDatumMode.GCJ02_TO_WGS84;
+                        provisionalFromCache = false;
                         justLocked = true;
                     } else if (rawDeltaM <= Math.max(100.0, refAccM * 1.15)
                             && (!inChina || rawDeltaM < convDeltaM * 0.65)) {
                         lockedMode = GnssDatumMode.WGS84;
+                        provisionalFromCache = false;
                         justLocked = true;
                     } else if (refAgeMs <= 20_000L && refAccM <= 40.0f
                             && rawDeltaM >= GROSS_DRIFT_REJECT_M
                             && convDeltaM >= GROSS_DRIFT_REJECT_M) {
+                        lockedMode = GnssDatumMode.AUTO_PENDING;
+                        provisionalFromCache = false;
                         return new DatumCalibrationDecision(
                             lockedMode, carLat, carLon, rawDeltaM, convDeltaM, true, false);
                     }

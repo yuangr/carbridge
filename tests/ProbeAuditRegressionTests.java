@@ -1199,6 +1199,8 @@ final class ProbeAuditRegressionTests {
         AtomicInteger preEventSetup1Count = new AtomicInteger(0);
         AtomicInteger postEventSetup1Count = new AtomicInteger(0);
         AtomicInteger unsolicitedCmdCount = new AtomicInteger(0);
+        AtomicInteger startupRequestUiCount = new AtomicInteger(0);
+        AtomicInteger startupModesChangedCount = new AtomicInteger(0);
         AtomicInteger receivedVideoBytes = new AtomicInteger(0);
         AtomicReference<byte[]> shared32Ref = new AtomicReference<>();
         List<String> logs = Collections.synchronizedList(new ArrayList<>());
@@ -1232,7 +1234,7 @@ final class ProbeAuditRegressionTests {
                     return;
                 }
                 Thread.sleep(220L);
-                // Verify ZERO unsolicited SETUP /1 or POST /command occurred before forceKeyFrame!
+                // Verify startup requests the head-unit UI but does not start Track 1 before its grant.
                 byte[] shared32 = shared32Ref.get();
                 byte[] evW = HapCrypto.deriveHapKey(shared32, "Events-Salt", "Events-Write-Encryption-Key");
                 byte[] evR = HapCrypto.deriveHapKey(shared32, "Events-Salt", "Events-Read-Encryption-Key");
@@ -1367,7 +1369,16 @@ final class ProbeAuditRegressionTests {
                         srvOut.flush();
                     } else if (firstLine.startsWith("POST /command ")) {
                         if (!requestUiSent.get()) {
-                            unsolicitedCmdCount.incrementAndGet();
+                            Map<String, Object> command = BinaryPlistReader.parseRootDict(body);
+                            String commandType = command != null ? String.valueOf(command.get("type")) : "";
+                            if ("requestUI".equals(commandType)) {
+                                startupRequestUiCount.incrementAndGet();
+                            } else {
+                                unsolicitedCmdCount.incrementAndGet();
+                                if ("modesChanged".equals(commandType)) {
+                                    startupModesChangedCount.incrementAndGet();
+                                }
+                            }
                         }
                         srvOut.write(("RTSP/1.0 200 OK\r\nCSeq: " + cs + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
                         srvOut.flush();
@@ -1412,12 +1423,16 @@ final class ProbeAuditRegressionTests {
 
         ProbeTests.ok(preEventSetup1Count.get() == 0 && forceKeyFrameSent.get() && requestUiSent.get(),
             "Negative invariant: ZERO Track 1 SETUP /1 before requestUI takeover (pre-takeover forceKeyFrame deferred)");
-        ProbeTests.ok(unsolicitedCmdCount.get() == 0,
-            "Negative invariant: ZERO unsolicited POST /command sent before requestUI takeover");
+        ProbeTests.ok(unsolicitedCmdCount.get() == 0
+                && startupRequestUiCount.get() == 0
+                && startupModesChangedCount.get() == 0
+                && logs.stream().noneMatch(l -> l.startsWith("RTSP_STARTUP_REQUEST_UI_SENT"))
+                && logs.stream().noneMatch(l -> l.startsWith("RTSP_STARTUP_MODES_CHANGED_SENT")),
+            "BMW MGU startup sends zero reverse requestUI and zero unsolicited modesChanged before receiver grant");
         ProbeTests.ok(logs.stream().anyMatch(l -> l.startsWith("RTSP_STREAM_SETUP_DEFERRED_FOR_EVENT"))
                 && logs.stream().anyMatch(l -> l.startsWith("RTSP_FORCE_KEYFRAME_DEFERRED"))
                 && logs.stream().anyMatch(l -> l.startsWith("RTSP_GRANT_STREAM_SETUP_SENT")),
-            "Logs RTSP_FORCE_KEYFRAME_DEFERRED before requestUI and RTSP_GRANT_STREAM_SETUP_SENT after requestUI modesChanged");
+            "Logs deferred screen SETUP until receiver requestUI and then grants the stream");
         ProbeTests.ok(postEventSetup1Count.get() >= 1
                 && logs.stream().anyMatch(l -> l.startsWith("RTSP_MODES_CHANGED_SENT"))
                 && logs.stream().noneMatch(l -> l.startsWith("VIDEO_CODEC_CONFIG_REFRESHED")),

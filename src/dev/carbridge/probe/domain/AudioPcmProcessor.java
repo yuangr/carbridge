@@ -14,6 +14,61 @@ public final class AudioPcmProcessor {
     /** Duration of linear gain ramp applied immediately after capture stalls or drops. */
     public static final int FADE_IN_MS = 5;
 
+    /** Linear gain (-12 dB) applied locally to main music while navigation speech is active. */
+    public static final float NAV_LOCAL_DUCK_GAIN = 0.25f;
+
+    /**
+     * Smoothly ramps interleaved little-endian PCM16 gain from {@code currentGain} toward
+     * {@code targetGain} (~30ms duck down, ~120ms recover up) without clicks or remote head-unit
+     * duck-state lockups. Returns the ending gain for the next frame.
+     */
+    public static float applySmoothGainRampPcm16Le(
+            byte[] pcm,
+            int offset,
+            int lengthBytes,
+            int channels,
+            float currentGain,
+            float targetGain,
+            int sampleRate) {
+        if (pcm == null || offset < 0 || lengthBytes < 2 || offset + lengthBytes > pcm.length) {
+            return currentGain;
+        }
+        float cur = Math.max(0.0f, Math.min(1.0f, currentGain));
+        float tgt = Math.max(0.0f, Math.min(1.0f, targetGain));
+        if (cur >= 0.999f && tgt >= 0.999f) {
+            return 1.0f;
+        }
+        int ch = Math.max(1, channels);
+        int bytesPerFrame = ch * 2;
+        int frames = lengthBytes / bytesPerFrame;
+        if (frames <= 0) {
+            return cur;
+        }
+        int sr = Math.max(8000, sampleRate);
+        boolean duckingDown = tgt < cur;
+        float rampMs = duckingDown ? 30.0f : 120.0f;
+        float maxStepPerFrame = 1.0f / Math.max(1.0f, (sr * rampMs) / 1000.0f);
+        for (int f = 0; f < frames; f++) {
+            float diff = tgt - cur;
+            if (Math.abs(diff) <= maxStepPerFrame) {
+                cur = tgt;
+            } else {
+                cur += (diff > 0f ? maxStepPerFrame : -maxStepPerFrame);
+            }
+            int frameOff = offset + (f * bytesPerFrame);
+            for (int c = 0; c < ch; c++) {
+                int sOff = frameOff + (c * 2);
+                short s = (short) ((pcm[sOff] & 0xFF) | (pcm[sOff + 1] << 8));
+                int scaled = Math.round(s * cur);
+                if (scaled > Short.MAX_VALUE) scaled = Short.MAX_VALUE;
+                else if (scaled < Short.MIN_VALUE) scaled = Short.MIN_VALUE;
+                pcm[sOff] = (byte) (scaled & 0xFF);
+                pcm[sOff + 1] = (byte) ((scaled >>> 8) & 0xFF);
+            }
+        }
+        return cur;
+    }
+
     /** Soft-knee peak limiter threshold (-6 dBFS); normal music/WeChat speech passes untouched. */
     public static final int SOFT_LIMITER_THRESHOLD = 16384;
 
@@ -311,15 +366,26 @@ public final class AudioPcmProcessor {
         private long nonZeroSamples;
         private double sumSquares;
         private int peakAbs;
+        private long samplesL;
+        private long samplesR;
+        private double sumSquaresL;
+        private double sumSquaresR;
 
         public synchronized void recordPcm16Le(byte[] pcm, int offset, int lengthBytes) {
+            recordPcm16Le(pcm, offset, lengthBytes, 0);
+        }
+
+        public synchronized void recordPcm16Le(byte[] pcm, int offset, int lengthBytes, int channels) {
             if (pcm == null || offset < 0 || lengthBytes < 2 || offset + lengthBytes > pcm.length) {
                 return;
             }
             int end = offset + (lengthBytes & ~1);
+            boolean splitStereo = (channels == 2);
+            int sampleIdx = 0;
             for (int i = offset; i < end; i += 2) {
                 short sample = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
                 totalSamples++;
+                double sq = 0.0;
                 if (sample != 0) {
                     nonZeroSamples++;
                     int abs = (sample == Short.MIN_VALUE) ? 32768 : Math.abs(sample);
@@ -327,7 +393,18 @@ public final class AudioPcmProcessor {
                         peakAbs = abs;
                     }
                     double norm = sample / 32768.0;
-                    sumSquares += norm * norm;
+                    sq = norm * norm;
+                    sumSquares += sq;
+                }
+                if (splitStereo) {
+                    if ((sampleIdx & 1) == 0) {
+                        samplesL++;
+                        sumSquaresL += sq;
+                    } else {
+                        samplesR++;
+                        sumSquaresR += sq;
+                    }
+                    sampleIdx++;
                 }
             }
         }
@@ -340,11 +417,19 @@ public final class AudioPcmProcessor {
             long nz = nonZeroSamples;
             double ss = sumSquares;
             int peak = peakAbs;
+            long sL = samplesL;
+            long sR = samplesR;
+            double ssL = sumSquaresL;
+            double ssR = sumSquaresR;
 
             totalSamples = 0L;
             nonZeroSamples = 0L;
             sumSquares = 0.0;
             peakAbs = 0;
+            samplesL = 0L;
+            samplesR = 0L;
+            sumSquaresL = 0.0;
+            sumSquaresR = 0.0;
 
             long pct = Math.round((nz * 100.0) / (double) tot);
             String rmsStr;
@@ -355,7 +440,15 @@ public final class AudioPcmProcessor {
                 double dbfs = 20.0 * Math.log10(Math.max(1e-9, rms));
                 rmsStr = String.format(Locale.ROOT, "%.1f", dbfs);
             }
-            return "nonZeroPct=" + pct + " rmsDbfs=" + rmsStr + " peak=" + peak;
+            String out = "nonZeroPct=" + pct + " rmsDbfs=" + rmsStr + " peak=" + peak;
+            if (sL > 0L && sR > 0L) {
+                String lStr = ssL <= 0.0 ? "-inf"
+                    : String.format(Locale.ROOT, "%.1f", 20.0 * Math.log10(Math.max(1e-9, Math.sqrt(ssL / (double) sL))));
+                String rStr = ssR <= 0.0 ? "-inf"
+                    : String.format(Locale.ROOT, "%.1f", 20.0 * Math.log10(Math.max(1e-9, Math.sqrt(ssR / (double) sR))));
+                out = out + " rmsL=" + lStr + " rmsR=" + rStr;
+            }
+            return out;
         }
     }
 
@@ -369,15 +462,21 @@ public final class AudioPcmProcessor {
         public static final double DEFAULT_RMS_THRESHOLD_DBFS = -52.0;
 
         private final double rmsThresholdDbfs;
+        private final long silenceReleaseMs;
         private long lastActiveMs = -1L;
         private boolean active = false;
 
         public NavAudioSilenceGate() {
-            this(DEFAULT_RMS_THRESHOLD_DBFS);
+            this(DEFAULT_RMS_THRESHOLD_DBFS, SILENCE_RELEASE_MS);
         }
 
         public NavAudioSilenceGate(double rmsThresholdDbfs) {
+            this(rmsThresholdDbfs, SILENCE_RELEASE_MS);
+        }
+
+        public NavAudioSilenceGate(double rmsThresholdDbfs, long silenceReleaseMs) {
             this.rmsThresholdDbfs = rmsThresholdDbfs;
+            this.silenceReleaseMs = Math.max(0L, silenceReleaseMs);
         }
 
         public synchronized boolean onPcmFrame(byte[] pcm, int offset, int lengthBytes, long nowMs) {
@@ -387,7 +486,7 @@ public final class AudioPcmProcessor {
                 active = true;
                 return true;
             }
-            if (active && lastActiveMs >= 0L && (nowMs - lastActiveMs) < SILENCE_RELEASE_MS) {
+            if (active && lastActiveMs >= 0L && (nowMs - lastActiveMs) < silenceReleaseMs) {
                 return true;
             }
             active = false;
@@ -459,5 +558,22 @@ public final class AudioPcmProcessor {
             }
         }
         return peak;
+    }
+
+    /**
+     * Returns {@code true} when the first {@code len} bytes of {@code pcm} are all zero
+     * (digital silence), or when the buffer is null or empty.
+     */
+    public static boolean isAllZeroPcm(byte[] pcm, int len) {
+        if (pcm == null || len <= 0) {
+            return true;
+        }
+        int end = Math.min(len, pcm.length);
+        for (int i = 0; i < end; i++) {
+            if (pcm[i] != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 }

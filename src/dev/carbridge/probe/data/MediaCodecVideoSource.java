@@ -70,6 +70,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     private final boolean attachDisplay;
     private final boolean altScreenMode;
     private boolean clusterOutputAttached;
+    private long clusterSyncAfterUs;
     private final String activeMime;
     private final String codecName;
     private final MediaCodec codec;
@@ -101,8 +102,10 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     private CarDisplayGlCompositor carCompositor;
     /** True only after {@code codec.start()} succeeded; a failed start must behave as "no encoder". */
     private boolean started;
+    private int nominalConfiguredBitrateBps;
     private int activeBitrateBps;
     private volatile long droppedStaleFrames = 0L;
+    private long reportedDrops;
     private int consecutiveStaleNonIdrDrops = 0;
     private boolean awaitingSyncFrameAfterDrop;
     private long lastSyncRecoveryRequestMs;
@@ -216,6 +219,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
             boolean wantScreen = attachDisplay && !wantVirtualDisplay && ScreenCaptureService.hasActiveProjection();
             String profileTier = configureEncoderWithFallback(wantVirtualDisplay || wantScreen || altScreenMode);
             int configuredBitRate = nominalBitrateBps();
+            this.nominalConfiguredBitrateBps = configuredBitRate;
             this.activeBitrateBps = configuredBitRate;
             int configuredIFrameSec = altScreenMode
                 ? DaemonRecoveryPolicy.CLUSTER_IFRAME_INTERVAL_SEC
@@ -379,14 +383,27 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         try {
             format.setInteger(MediaFormat.KEY_PRIORITY, 0);
             format.setInteger(MediaFormat.KEY_LATENCY, 0);
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            }
             format.setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode);
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
         } catch (Throwable ignored) {}
         try {
+            String hw = android.os.Build.HARDWARE != null ? android.os.Build.HARDWARE.toLowerCase(java.util.Locale.US) : "";
+            String soc = "";
+            if (android.os.Build.VERSION.SDK_INT >= 31 && android.os.Build.SOC_MANUFACTURER != null) {
+                soc = android.os.Build.SOC_MANUFACTURER.toLowerCase(java.util.Locale.US);
+            }
+            if (hw.contains("qcom") || soc.contains("qualcomm")) {
+                format.setInteger("vendor.qti-ext-enc-low-latency.enable", 1);
+            }
+        } catch (Throwable ignored) {}
+        try {
             if (android.os.Build.VERSION.SDK_INT >= 31) {
-                // Clamp QP floor/ceiling so Qualcomm CBR does not overshoot bitrate credit on map->video cuts.
-                format.setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 24);
-                format.setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 22);
+                // Allow crisp text/map quantization while still bounding CBR spikes on map->video cuts.
+                format.setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 16);
+                format.setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 18);
                 format.setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 40);
                 format.setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 42);
             }
@@ -615,6 +632,42 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         return splitAvccNalUnits(avcc);
     }
 
+    @Override
+    public synchronized int drainAndDiscardWhilePaused() {
+        if (codec == null || released || !started) {
+            return 0;
+        }
+        int drained = 0;
+        try {
+            for (int poll = 0; poll < 8; poll++) {
+                int outputIndex = codec.dequeueOutputBuffer(info, 0L);
+                if (outputIndex >= 0) {
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 && codecConfig == null && info.size > 0) {
+                        ByteBuffer output = codec.getOutputBuffer(outputIndex);
+                        if (output != null) {
+                            output.position(info.offset);
+                            output.limit(info.offset + info.size);
+                            byte[] cfgBytes = new byte[info.size];
+                            output.get(cfgBytes);
+                            byte[] parsed = extractConfigRecord(cfgBytes);
+                            if (parsed != null) {
+                                codecConfig = parsed;
+                                logAvcCReady("codecConfigPausedDrain");
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outputIndex, false);
+                    drained++;
+                } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    handleOutputFormatChanged();
+                } else {
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return drained;
+    }
+
     /**
      * Renders one frame onto {@link #inputSurface} (or drains VirtualDisplay frames directly when
      * {@link #screenCaptureAttached}) and drains output (including INFO_OUTPUT_FORMAT_CHANGED).
@@ -675,6 +728,10 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                                 logAvcCReady("codecConfigBuffer");
                             }
                         } else {
+                            if (clusterSyncAfterUs > 0L && info.presentationTimeUs < clusterSyncAfterUs) {
+                                codec.releaseOutputBuffer(outputIndex, false);
+                                continue;
+                            }
                             if (drainBuf.length < info.size) {
                                 drainBuf = new byte[info.size + 32768];
                             }
@@ -720,8 +777,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                     awaitingSyncFrameAfterDrop = false;
                 } else if (DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(staleSkippedThisPoll, false)) {
                     if (droppedStaleFrames == staleSkippedThisPoll || (droppedStaleFrames % 50L) < staleSkippedThisPoll) {
-                        event("VIDEO_STALE_FRAMES_DROPPED",
-                            "skipped=" + staleSkippedThisPoll + " totalDropped=" + droppedStaleFrames + " idrRequested=true");
+                        reportSkippedFrames(true);
                     }
                     awaitingSyncFrameAfterDrop = true;
                     consecutiveStaleNonIdrDrops = 0;
@@ -765,7 +821,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
         ClusterMapLayout.BannerModel model = ClusterMapLayout.fromSnapshot(
             snap, true, etaClock,
             ClusterMapLayout.clusterMapLabel(CarDisplayController.getLastPrimaryPackage()));
-        CarDisplayGlCompositor.drawClusterHudBanner(canvas, layout, model, true);
+        ClusterCanvasRenderer.drawClusterHudBanner(canvas, layout, model, true);
     }
 
     private void drawSurfaceTestPattern(Canvas canvas, long idx) {
@@ -985,13 +1041,26 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     /** Asks the encoder for an IDR on the next access unit (the head unit's {@code forceKeyFrame}). */
     @Override
     public synchronized void requestKeyFrame() {
+        requestKeyFrameInternal(false);
+    }
+
+    @Override
+    public synchronized void requestKeyFrameQuiet() {
+        requestKeyFrameInternal(true);
+    }
+
+    private void requestKeyFrameInternal(boolean quiet) {
         if (codec == null || !started || released) return;
         try {
             android.os.Bundle params = new android.os.Bundle();
             params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
             codec.setParameters(params);
             if (clusterOutputAttached) {
-                CarDisplayController.requestClusterRedraw();
+                if (quiet) {
+                    CarDisplayController.requestClusterKeyFrameRedraw();
+                } else {
+                    CarDisplayController.requestClusterRedraw();
+                }
             }
         } catch (Exception e) {
             event("MEDIACODEC_SYNC_REQUEST_FAILED", "class=" + e.getClass().getSimpleName());
@@ -1051,8 +1120,18 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
     }
 
     @Override
+    public synchronized boolean reattachClusterOutput() {
+        return clusterOutputAttached && !released && inputSurface != null
+            && CarDisplayController.attachClusterOutputSurface(inputSurface, width, height, log);
+    }
+
+    @Override
     public synchronized void prepareKeyFrameRefresh() {
         drainStaleOutputBuffersLocked();
+        if (clusterOutputAttached) {
+            cachedIdrAccessUnit = null;
+            clusterSyncAfterUs = System.nanoTime() / 1000L;
+        }
         pendingFirstAccessUnit = null;
         awaitingSyncFrameAfterDrop = false;
         consecutiveStaleNonIdrDrops = 0;
@@ -1074,7 +1153,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
 
     @Override
     public synchronized int configuredBitrateBps() {
-        return (started && !released) ? activeBitrateBps : 0;
+        return (started && !released) ? nominalConfiguredBitrateBps : 0;
     }
 
     @Override
@@ -1094,6 +1173,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
 
     @Override
     public synchronized void release() {
+        reportSkippedFrames(false);
         released = true;
         if (!altScreenMode && registeredSyncFrameRequester != null) {
             CarDisplayController.clearVideoSyncFrameRequester(registeredSyncFrameRequester);
@@ -1134,6 +1214,14 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
             try { glBridge.release(); } catch (Exception ignored) {}
             glBridge = null;
         }
+    }
+
+    private void reportSkippedFrames(boolean syncRequested) {
+        long delta = droppedStaleFrames - reportedDrops;
+        if (delta <= 0L) return;
+        reportedDrops = droppedStaleFrames;
+        event("VIDEO_STALE_FRAMES_DROPPED", "skipped=" + delta + " totalDropped=" + reportedDrops
+            + " stream=" + (altScreenMode ? "cluster" : "main") + " idrRequested=" + syncRequested);
     }
 
     private void event(String stage, String detail) {

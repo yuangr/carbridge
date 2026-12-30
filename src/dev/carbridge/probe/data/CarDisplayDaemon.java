@@ -102,6 +102,8 @@ public final class CarDisplayDaemon {
     private static final int VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP = 1 << 15;
 
     private static final int INJECT_INPUT_EVENT_MODE_ASYNC = 0;
+    private static final int INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH = 2;
+    private static final int VDM_LOCK_STATE_ALWAYS_UNLOCKED = 1;
 
     private static final int MAX_DISPLAY_CONTROL_LOAD_ATTEMPTS = 3;
     private static volatile Class<?> cachedDisplayControlClass = null;
@@ -122,26 +124,42 @@ public final class CarDisplayDaemon {
     private final Method setDisplayIdMethod;
     private final CarDisplayBinder binder = new CarDisplayBinder();
     private final Set<String> compatOverriddenPackages = Collections.synchronizedSet(new LinkedHashSet<>());
+    private final Set<String> prewarmedOnlyCompatPackages = Collections.synchronizedSet(new LinkedHashSet<>());
     private final Set<Integer> freeformLandscapeTaskIds = Collections.synchronizedSet(new LinkedHashSet<>());
     private volatile String lastCompatDiag = "none";
 
     private VirtualDisplay activeVirtualDisplay;
+    private Object activeVirtualDevice;
     private int activeDisplayId = Display.INVALID_DISPLAY;
     private int activeDisplayGroupId = 0;
+    private int activeVirtualDisplayWidth = 0;
+    private int activeVirtualDisplayHeight = 0;
+    private int activeVirtualDisplayDpi = 0;
     private VirtualDisplay secondaryVirtualDisplay;
     private int secondaryDisplayId = Display.INVALID_DISPLAY;
+    private VirtualDisplay appVirtualDisplay;
+    private int appDisplayId = Display.INVALID_DISPLAY;
+    private int appVirtualDisplayWidth = 0;
+    private int appVirtualDisplayHeight = 0;
+    private int appVirtualDisplayDpi = 0;
     private String savedOriginalFontScale = null;
     private String savedOriginalBrightnessMode = null;
+    private boolean brightnessModifiedByDaemon = false;
+    private String savedOriginalBrightnessValue = null;
+    private String savedOriginalBrightnessFloat = null;
     private volatile boolean physicalDisplayForcedOff = false;
     private final Object powerLock = new Object();
     private PowerManager.WakeLock headlessDisplayWakeLock;
 
     private final Object audioLock = new Object();
-    private AudioRecord activeAudioRecord;
+    private volatile AudioRecord activeAudioRecord;
+    private Object activeMainAudioPolicy;
     private ParcelFileDescriptor audioPipeWriteEnd;
+    private volatile FileOutputStream activeAudioPipeOut;
     private Thread audioCaptureThread;
     private volatile boolean audioStopRequested;
     private volatile boolean audioCaptureActive = false;
+    private boolean audioCaptureStrictExcludeNav = false;
     private int audioCaptureSampleRate = 48_000;
     private int audioCaptureChannels = 2;
     private int audioCaptureFrameBytes = 1024 * 2 * 2;
@@ -167,7 +185,24 @@ public final class CarDisplayDaemon {
     private boolean voipMonitorRegistered = false;
     private volatile boolean voipDuplexLatched = false;
     private volatile long lastVoipRecordingSeenMs = 0L;
+    private volatile boolean postCallCaptureRefreshNeeded = false;
+    private volatile long postCallWatchUntilMs = 0L;
+    private volatile int postCallSilentRefreshCount = 0;
+    private volatile int postCallNavRefreshCount;
+    private volatile AudioRecord preCallMainRecord;
+    private volatile AudioRecord preCallNavRecord;
+    private volatile long lastMainFrameMs;
+    private volatile long lastMainSignalMs;
+    private volatile boolean postCallMainSignalConfirmed = false;
+    private volatile long lastNavFrameMs;
+    private long mediaActiveSinceMs;
     private final Runnable voipDelayedRecheckTask = () -> scheduleVoipEval("grace_timer");
+    private final Runnable postCallCaptureRefreshTask = () -> {
+        try {
+            long window = postCallWatchUntilMs;
+            voipEvalExecutor.execute(() -> runPostCallCaptureRefresh(window));
+        } catch (Exception ignored) {}
+    };
     private final ProVoipDuplexBridge voipBridge = new ProVoipDuplexBridge(new ProVoipDuplexBridge.Host() {
         @Override public Context getShellContext() { return shellContext; }
         @Override public AudioManager getShellAudioManager() { return CarDisplayDaemon.this.getShellAudioManager(); }
@@ -183,9 +218,12 @@ public final class CarDisplayDaemon {
     });
 
     private final Object navAudioLock = new Object();
-    private AudioRecord activeNavAudioRecord;
+    private volatile AudioRecord activeNavAudioRecord;
     private Object activeNavAudioPolicy;
     private ParcelFileDescriptor navAudioPipeWriteEnd;
+    private volatile FileOutputStream activeNavAudioPipeOut;
+    private int navAudioCaptureSampleRate = 48_000;
+    private int navAudioCaptureChannels = 2;
     private Thread navAudioCaptureThread;
     private volatile boolean navAudioStopRequested;
     private volatile String lastNavCaptureStatus = "uninit";
@@ -480,7 +518,17 @@ public final class CarDisplayDaemon {
             if (outVd[0] != null) {
                 activeVirtualDisplay = outVd[0];
                 activeDisplayId = outDisplayId[0];
+                activeVirtualDisplayWidth = Math.max(240, width) & ~1;
+                activeVirtualDisplayHeight = Math.max(240, height) & ~1;
+                activeVirtualDisplayDpi = Math.max(160, Math.min(640, dpi));
                 activeDisplayGroupId = detectDisplayGroupId(outVd[0].getDisplay(), activeDisplayId);
+                try {
+                    PowerManager pm = shellContext != null
+                        ? (PowerManager) shellContext.getSystemService(Context.POWER_SERVICE) : null;
+                    if (pm != null && !pm.isInteractive()) {
+                        wakeUpVirtualDisplay();
+                    }
+                } catch (Throwable ignored) {}
             }
             return tier;
         }
@@ -500,6 +548,53 @@ public final class CarDisplayDaemon {
         }
     }
 
+    private String createAppVirtualDisplay(int width, int height, int dpi, Surface surface, int[] outDisplayId) {
+        synchronized (displayLock) {
+            releaseAppDisplayLocked();
+            VirtualDisplay[] outVd = new VirtualDisplay[1];
+            String tier = createVirtualDisplayWithTiers(
+                "CarBridge-AppDisplay", width, height, dpi, surface, outDisplayId, outVd);
+            if (outVd[0] != null) {
+                appVirtualDisplay = outVd[0];
+                appDisplayId = outDisplayId[0];
+                appVirtualDisplayWidth = Math.max(240, width) & ~1;
+                appVirtualDisplayHeight = Math.max(240, height) & ~1;
+                appVirtualDisplayDpi = Math.max(160, Math.min(640, dpi));
+            }
+            return tier;
+        }
+    }
+
+    private boolean resizeAppDisplay(int width, int height, int dpi) {
+        synchronized (displayLock) {
+            if (appVirtualDisplay == null) return false;
+            try {
+                int safeW = Math.max(240, width) & ~1;
+                int safeH = Math.max(240, height) & ~1;
+                int safeDpi = Math.max(160, Math.min(640, dpi));
+                appVirtualDisplay.resize(safeW, safeH, safeDpi);
+                appVirtualDisplayWidth = safeW;
+                appVirtualDisplayHeight = safeH;
+                appVirtualDisplayDpi = safeDpi;
+                return true;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+    }
+
+    private boolean setAppDisplaySurface(Surface surface) {
+        synchronized (displayLock) {
+            if (appVirtualDisplay == null) return false;
+            try {
+                appVirtualDisplay.setSurface(surface);
+                return true;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+    }
+
     private String createVirtualDisplayWithTiers(
             String name,
             int width,
@@ -512,17 +607,33 @@ public final class CarDisplayDaemon {
         int safeH = Math.max(240, height) & ~1;
         int safeDpi = Math.max(160, Math.min(640, dpi));
 
+        // Tier 0 (Android 14+): attempt VirtualDeviceManager with LOCK_STATE_ALWAYS_UNLOCKED
+        // so the virtual display bypasses Keyguard natively across OEMs when permitted.
+        if (Build.VERSION.SDK_INT >= 34 && "CarBridge-CarDisplay".equals(name)) {
+            VirtualDisplay vdmVd = tryCreateVdmAlwaysUnlockedDisplay(name, safeW, safeH, safeDpi, surface);
+            if (vdmVd != null && vdmVd.getDisplay() != null) {
+                int did = vdmVd.getDisplay().getDisplayId();
+                outVd[0] = vdmVd;
+                outDisplayId[0] = did;
+                configureDisplayLandscapePolicy(did);
+                return "tier0_vdm_always_unlocked";
+            }
+        }
+
+        boolean isSamsung = isSamsungDevice();
         // Intentionally omit VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL so living user apps
         // (e.g. Amap navigation, music players) migrate smoothly back to Display #0 instead of
         // being destroyed when the virtual display disconnects or hot-recovers.
         // Also omit VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP (1<<15): on Android 14+, setting it
         // overrides OWN_DISPLAY_GROUP and forces the virtual display into shell's DisplayGroup 0,
         // preventing independent display-group power sleep.
+        // On Samsung One UI, omit VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS because
+        // One UI Keyguard attaches a lockscreen overlay onto displays carrying that flag.
         int tier1Flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
             | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
             | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
             | VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH
-            | VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS
+            | (isSamsung ? 0 : VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS)
             | VIRTUAL_DISPLAY_FLAG_TRUSTED
             | VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP
             | VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
@@ -535,7 +646,8 @@ public final class CarDisplayDaemon {
             | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
             | VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH
             | VIRTUAL_DISPLAY_FLAG_TRUSTED
-            | VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP;
+            | VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP
+            | VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED;
         if (Build.VERSION.SDK_INT >= 34) {
             tier2OwnGroupFlags |= VIRTUAL_DISPLAY_FLAG_OWN_FOCUS;
         }
@@ -552,7 +664,7 @@ public final class CarDisplayDaemon {
 
         int[] tiers = new int[] { tier1Flags, tier2OwnGroupFlags, tier3Flags, tier4Flags };
         String[] names = new String[] {
-            "tier1_trusted_decor",
+            isSamsung ? "tier1_trusted_samsung_unlocked" : "tier1_trusted_decor",
             "tier2_trusted_own_group",
             "tier3_trusted_core",
             "tier4_public_presentation"
@@ -581,6 +693,61 @@ public final class CarDisplayDaemon {
         return "failed";
     }
 
+    private static boolean isSamsungDevice() {
+        return HeadlessScreenState.requiresTouchBlanking(Build.MANUFACTURER);
+    }
+
+    private VirtualDisplay tryCreateVdmAlwaysUnlockedDisplay(
+            String name, int w, int h, int dpi, Surface surface) {
+        try {
+            Object vdm = shellContext.getSystemService("virtualdevice");
+            if (vdm == null) return null;
+            Class<?> paramsBuilderCls = Class.forName("android.companion.virtual.VirtualDeviceParams$Builder");
+            Object builder = paramsBuilderCls.getConstructor().newInstance();
+            paramsBuilderCls.getMethod("setName", String.class).invoke(builder, "CarBridgeVDM");
+            paramsBuilderCls.getMethod("setLockState", int.class).invoke(builder, VDM_LOCK_STATE_ALWAYS_UNLOCKED);
+            Object params = paramsBuilderCls.getMethod("build").invoke(builder);
+            Class<?> paramsCls = Class.forName("android.companion.virtual.VirtualDeviceParams");
+            Method createVd = vdm.getClass().getMethod("createVirtualDevice", int.class, paramsCls);
+            Object vdev = createVd.invoke(vdm, 0, params);
+            if (vdev == null) return null;
+            Class<?> cfgBuilderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+            Object cfgBuilder = cfgBuilderCls.getConstructor(String.class, int.class, int.class, int.class)
+                .newInstance(name, w, h, dpi);
+            int vdmFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                | VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH
+                | VIRTUAL_DISPLAY_FLAG_TRUSTED
+                | VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED;
+            cfgBuilderCls.getMethod("setFlags", int.class).invoke(cfgBuilder, vdmFlags);
+            if (surface != null) {
+                cfgBuilderCls.getMethod("setSurface", Surface.class).invoke(cfgBuilder, surface);
+            }
+            Object cfg = cfgBuilderCls.getMethod("build").invoke(cfgBuilder);
+            Class<?> cfgCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
+            Method createDisplay = vdev.getClass().getMethod(
+                "createVirtualDisplay", cfgCls, java.util.concurrent.Executor.class, VirtualDisplay.Callback.class);
+            VirtualDisplay vd = (VirtualDisplay) createDisplay.invoke(vdev, cfg, null, null);
+            if (vd != null && vd.getDisplay() != null) {
+                closeActiveVirtualDeviceLocked();
+                activeVirtualDevice = vdev;
+                return vd;
+            }
+            try { vdev.getClass().getMethod("close").invoke(vdev); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private void closeActiveVirtualDeviceLocked() {
+        if (activeVirtualDevice != null) {
+            try {
+                activeVirtualDevice.getClass().getMethod("close").invoke(activeVirtualDevice);
+            } catch (Throwable ignored) {}
+            activeVirtualDevice = null;
+        }
+    }
+
     private boolean setDisplaySurface(Surface surface) {
         synchronized (displayLock) {
             if (activeVirtualDisplay == null) return false;
@@ -597,8 +764,13 @@ public final class CarDisplayDaemon {
         synchronized (displayLock) {
             if (activeVirtualDisplay == null) return false;
             try {
-                activeVirtualDisplay.resize(Math.max(240, width) & ~1, Math.max(240, height) & ~1,
-                    Math.max(160, Math.min(640, dpi)));
+                int safeW = Math.max(240, width) & ~1;
+                int safeH = Math.max(240, height) & ~1;
+                int safeDpi = Math.max(160, Math.min(640, dpi));
+                activeVirtualDisplay.resize(safeW, safeH, safeDpi);
+                activeVirtualDisplayWidth = safeW;
+                activeVirtualDisplayHeight = safeH;
+                activeVirtualDisplayDpi = safeDpi;
                 return true;
             } catch (Throwable t) {
                 return false;
@@ -617,30 +789,66 @@ public final class CarDisplayDaemon {
         setHeadlessWakeLock(false);
         restoreOriginalFontScaleLocked();
         if (physicalDisplayForcedOff) {
-            setPhysicalDisplayPower(true);
+            setPhysicalDisplayPowerInternal(true, true);
         }
         synchronized (powerLock) {
             restoreOriginalBrightnessModeLocked();
         }
+        releaseAppDisplayLocked();
         releaseSecondaryDisplayLocked();
+        int releasingPrimaryId = activeDisplayId;
+        if (releasingPrimaryId > 0) {
+            // Reset per-display ignore-orientation-request BEFORE releasing the virtual display
+            // so Display 0 apps never inherit stale orientation state.
+            runShellCmd(800L, "/system/bin/cmd", "window", "set-ignore-orientation-request",
+                "-d", String.valueOf(releasingPrimaryId), "false");
+        }
         if (activeVirtualDisplay != null) {
             try { activeVirtualDisplay.setSurface(null); } catch (Throwable ignored) {}
             try { activeVirtualDisplay.release(); } catch (Throwable ignored) {}
             activeVirtualDisplay = null;
         }
+        closeActiveVirtualDeviceLocked();
         activeDisplayId = Display.INVALID_DISPLAY;
         activeDisplayGroupId = 0;
-        restoreFreeformLandscapeTasks();
-        resetAllCompatOverrides();
+        // Offload shell-based compat/windowing restores so TX_RELEASE_DISPLAY returns immediately.
+        Thread cleanupThread = new Thread(() -> {
+            try { restoreFreeformLandscapeTasks(); } catch (Throwable ignored) {}
+            try { resetAllCompatOverrides(); } catch (Throwable ignored) {}
+        }, "carbridge-release-cleanup");
+        cleanupThread.setDaemon(true);
+        cleanupThread.start();
     }
 
     private void releaseSecondaryDisplayLocked() {
+        int releasingSecId = secondaryDisplayId;
+        if (releasingSecId > 0) {
+            runShellCmd(600L, "/system/bin/cmd", "window", "set-ignore-orientation-request",
+                "-d", String.valueOf(releasingSecId), "false");
+        }
         if (secondaryVirtualDisplay != null) {
             try { secondaryVirtualDisplay.setSurface(null); } catch (Throwable ignored) {}
             try { secondaryVirtualDisplay.release(); } catch (Throwable ignored) {}
             secondaryVirtualDisplay = null;
         }
         secondaryDisplayId = Display.INVALID_DISPLAY;
+    }
+
+    private void releaseAppDisplayLocked() {
+        int releasingAppId = appDisplayId;
+        if (releasingAppId > 0) {
+            runShellCmd(600L, "/system/bin/cmd", "window", "set-ignore-orientation-request",
+                "-d", String.valueOf(releasingAppId), "false");
+        }
+        if (appVirtualDisplay != null) {
+            try { appVirtualDisplay.setSurface(null); } catch (Throwable ignored) {}
+            try { appVirtualDisplay.release(); } catch (Throwable ignored) {}
+            appVirtualDisplay = null;
+        }
+        appDisplayId = Display.INVALID_DISPLAY;
+        appVirtualDisplayWidth = 0;
+        appVirtualDisplayHeight = 0;
+        appVirtualDisplayDpi = 0;
     }
 
     private boolean setSessionFontScaleLocked(float scale) {
@@ -680,10 +888,58 @@ public final class CarDisplayDaemon {
      * update from the ambient light sensor immediately flips SurfaceFlinger Display 0 from
      * {@code powerMode=OFF} back to {@code powerMode=ON}.
      */
+    private void saveCurrentBrightnessValueLocked() {
+        if (savedOriginalBrightnessFloat == null) {
+            try {
+                String flt = Settings.System.getString(
+                    shellContext.getContentResolver(), "screen_brightness_float");
+                if (flt != null) {
+                    float f = Float.parseFloat(flt.trim());
+                    if (f >= 0.08f && f <= 1.0f) {
+                        savedOriginalBrightnessFloat = String.valueOf(f);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            if (savedOriginalBrightnessFloat == null) {
+                String rawFlt = readShellOutput(1200L, "/system/bin/settings", "get", "system", "screen_brightness_float");
+                if (rawFlt != null) {
+                    try {
+                        float f = Float.parseFloat(rawFlt.trim());
+                        if (f >= 0.08f && f <= 1.0f) {
+                            savedOriginalBrightnessFloat = String.valueOf(f);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        if (savedOriginalBrightnessValue != null) {
+            return;
+        }
+        try {
+            int val = Settings.System.getInt(
+                shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, -1);
+            if (val >= 20) {
+                savedOriginalBrightnessValue = String.valueOf(val);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        String raw = readShellOutput(1200L, "/system/bin/settings", "get", "system", "screen_brightness");
+        if (raw != null) {
+            String trimmed = raw.trim();
+            try {
+                int val = Integer.parseInt(trimmed);
+                if (val >= 20) {
+                    savedOriginalBrightnessValue = String.valueOf(val);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private boolean pauseAutoBrightnessLocked() {
         if (savedOriginalBrightnessMode != null) {
             return false;
         }
+        saveCurrentBrightnessValueLocked();
         try {
             int mode = Settings.System.getInt(
                 shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, -1);
@@ -695,6 +951,7 @@ public final class CarDisplayDaemon {
                     shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
                 if (ok) {
                     savedOriginalBrightnessMode = "1";
+                    brightnessModifiedByDaemon = true;
                     return true;
                 }
             }
@@ -705,23 +962,67 @@ public final class CarDisplayDaemon {
         }
         if (runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_mode", "0")) {
             savedOriginalBrightnessMode = "1";
+            brightnessModifiedByDaemon = true;
             return true;
         }
         return false;
     }
 
     private void restoreOriginalBrightnessModeLocked() {
-        String orig = savedOriginalBrightnessMode;
-        if (orig != null) {
-            savedOriginalBrightnessMode = null;
+        if (!DaemonRecoveryPolicy.shouldRestoreBrightnessOnRelease(
+                brightnessModifiedByDaemon, savedOriginalBrightnessMode)) {
+            savedOriginalBrightnessFloat = null;
+            savedOriginalBrightnessValue = null;
+            return;
+        }
+        brightnessModifiedByDaemon = false;
+        String origMode = savedOriginalBrightnessMode;
+        savedOriginalBrightnessMode = null;
+        String origFloat = savedOriginalBrightnessFloat;
+        savedOriginalBrightnessFloat = null;
+        savedOriginalBrightnessValue = null;
+
+        boolean wasAuto = "1".equals(origMode != null ? origMode.trim() : null);
+        if (wasAuto) {
+            boolean modeOk = false;
             try {
-                int mode = Integer.parseInt(orig.trim());
+                modeOk = Settings.System.putInt(
+                    shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, 1);
+            } catch (Throwable ignored) {}
+            if (!modeOk) {
+                runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_mode", "1");
+            }
+            if (origFloat != null) {
+                try {
+                    if (!Settings.System.putString(
+                            shellContext.getContentResolver(), "screen_brightness_float", origFloat)) {
+                        runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_float", origFloat);
+                    }
+                } catch (Throwable ignored) {
+                    runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_float", origFloat);
+                }
+            }
+            return;
+        }
+        if (origFloat != null) {
+            try {
+                if (!Settings.System.putString(
+                        shellContext.getContentResolver(), "screen_brightness_float", origFloat)) {
+                    runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_float", origFloat);
+                }
+            } catch (Throwable ignored) {
+                runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_float", origFloat);
+            }
+        }
+        if (origMode != null) {
+            try {
+                int mode = Integer.parseInt(origMode.trim());
                 if (Settings.System.putInt(
                         shellContext.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, mode)) {
                     return;
                 }
             } catch (Throwable ignored) {}
-            runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_mode", orig);
+            runShellCmd(1500L, "/system/bin/settings", "put", "system", "screen_brightness_mode", origMode);
         }
     }
 
@@ -752,18 +1053,50 @@ public final class CarDisplayDaemon {
                 }
                 return ok;
             }
-            if (!physicalDisplayForcedOff) {
-                restoreOriginalBrightnessModeLocked();
-                return true;
-            }
             boolean ok = setPhysicalDisplayPowerViaReflection(true);
             if (!ok) {
                 ok = runValidatedDisplayPowerCmd(2000L, "/system/bin/cmd", "display", "power-reset", "0");
             }
-            physicalDisplayForcedOff = false;
+            if (ok) physicalDisplayForcedOff = false;
             restoreOriginalBrightnessModeLocked();
+            if (!skipBrightnessSettle) {
+                wakeUpDevice();
+                nudgePhysicalDisplayBacklightAsync();
+            }
             return ok;
         }
+    }
+
+    /**
+     * Nudges Display 0 temporary brightness briefly (60ms) then clears with {@link Float#NaN}
+     * so Android 14-17 / Samsung One UI DisplayPowerController never leaves the panel stuck at
+     * 0 backlight after restoring {@code POWER_MODE_NORMAL} or unlocking.
+     */
+    private void nudgePhysicalDisplayBacklightAsync() {
+        Thread t = new Thread(() -> {
+            try {
+                Class<?> smClass = Class.forName("android.os.ServiceManager");
+                IBinder dmBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "display");
+                if (dmBinder != null) {
+                    Class<?> stubCls = Class.forName("android.hardware.display.IDisplayManager$Stub");
+                    Object dm = stubCls.getMethod("asInterface", IBinder.class).invoke(null, dmBinder);
+                    if (dm != null) {
+                        Method setTemp = null;
+                        try {
+                            setTemp = dm.getClass().getMethod("setTemporaryBrightness", int.class, float.class);
+                        } catch (Throwable ignored) {}
+                        if (setTemp != null) {
+                            setTemp.invoke(dm, 0, 0.35f);
+                            try { Thread.sleep(60L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                            setTemp.invoke(dm, 0, Float.NaN);
+                            return;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }, "CarBridge-BacklightNudge");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static boolean runValidatedDisplayPowerCmd(long timeoutMs, String... cmd) {
@@ -873,7 +1206,7 @@ public final class CarDisplayDaemon {
     }
 
     private static boolean setPhysicalDisplayPowerViaReflection(boolean on) {
-        IBinder token = null;
+        java.util.List<IBinder> tokens = new java.util.ArrayList<>();
         try {
             Class<?> dcClass = loadDisplayControlClass();
             if (dcClass == null) {
@@ -881,7 +1214,13 @@ public final class CarDisplayDaemon {
             }
             long[] ids = (long[]) dcClass.getMethod("getPhysicalDisplayIds").invoke(null);
             if (ids != null && ids.length > 0) {
-                token = (IBinder) dcClass.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+                Method getToken = dcClass.getMethod("getPhysicalDisplayToken", long.class);
+                for (long id : ids) {
+                    IBinder t = (IBinder) getToken.invoke(null, id);
+                    if (t != null && !tokens.contains(t)) {
+                        tokens.add(t);
+                    }
+                }
             }
         } catch (Throwable ignored) {}
 
@@ -891,33 +1230,53 @@ public final class CarDisplayDaemon {
         } catch (Throwable t) {
             return false;
         }
-        if (token == null) {
-            try {
-                token = (IBinder) scClass.getMethod("getInternalDisplayToken").invoke(null);
-            } catch (Throwable ignored) {}
-        }
-        if (token == null) {
+        if (tokens.isEmpty()) {
             try {
                 long[] ids = (long[]) scClass.getMethod("getPhysicalDisplayIds").invoke(null);
                 if (ids != null && ids.length > 0) {
-                    token = (IBinder) scClass.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+                    Method getToken = scClass.getMethod("getPhysicalDisplayToken", long.class);
+                    for (long id : ids) {
+                        IBinder t = (IBinder) getToken.invoke(null, id);
+                        if (t != null && !tokens.contains(t)) {
+                            tokens.add(t);
+                        }
+                    }
                 }
             } catch (Throwable ignored) {}
         }
-        if (token == null) {
+        if (tokens.isEmpty()) {
             try {
-                token = (IBinder) scClass.getMethod("getBuiltInDisplay", int.class).invoke(null, 0);
+                IBinder t = (IBinder) scClass.getMethod("getInternalDisplayToken").invoke(null);
+                if (t != null) {
+                    tokens.add(t);
+                }
             } catch (Throwable ignored) {}
         }
-        if (token == null) return false;
+        if (tokens.isEmpty()) {
+            try {
+                IBinder t = (IBinder) scClass.getMethod("getBuiltInDisplay", int.class).invoke(null, 0);
+                if (t != null) {
+                    tokens.add(t);
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (tokens.isEmpty()) return false;
+        Method setMode;
         try {
-            // POWER_MODE_OFF = 0, POWER_MODE_NORMAL = 2
-            Method setMode = scClass.getMethod("setDisplayPowerMode", IBinder.class, int.class);
-            setMode.invoke(null, token, on ? 2 : 0);
-            return true;
+            setMode = scClass.getMethod("setDisplayPowerMode", IBinder.class, int.class);
         } catch (Throwable t) {
             return false;
         }
+        // POWER_MODE_OFF = 0, POWER_MODE_NORMAL = 2
+        int mode = on ? 2 : 0;
+        boolean anyOk = false;
+        for (IBinder token : tokens) {
+            try {
+                setMode.invoke(null, token, mode);
+                anyOk = true;
+            } catch (Throwable ignored) {}
+        }
+        return anyOk;
     }
 
     /** Wakes PowerGroup 0 so virtual displays in Group 0 stay State=ON after power-button sleep. */
@@ -1008,8 +1367,8 @@ public final class CarDisplayDaemon {
             vdId = activeDisplayId;
             groupId = activeDisplayGroupId;
         }
-        setHeadlessWakeLock(true);
         if (vdId > 0 && groupId > 0) {
+            setHeadlessWakeLock(true);
             boolean woke = false;
             try {
                 PowerManager pm = (PowerManager) shellContext.getSystemService(Context.POWER_SERVICE);
@@ -1028,6 +1387,10 @@ public final class CarDisplayDaemon {
                 return CarDisplayProtocol.WAKE_MODE_INDEPENDENT_GROUP;
             }
         }
+        if (isSamsungDevice()) {
+            return CarDisplayProtocol.WAKE_MODE_SHARED_TOUCH_REQUIRED;
+        }
+        setHeadlessWakeLock(true);
         synchronized (powerLock) {
             pauseAutoBrightnessLocked();
         }
@@ -1044,10 +1407,10 @@ public final class CarDisplayDaemon {
             : CarDisplayProtocol.WAKE_MODE_FAILED;
     }
 
-    private int getLastSleepReason() {
+    private int getLastSleepReason(long eventUptimeMs) {
         String out = readShellOutput(1200L, "/system/bin/sh", "-c",
-            "dumpsys power | grep -m 3 mLastSleepReason");
-        return HeadlessScreenState.parseLastSleepReason(out);
+            "dumpsys power | grep -m 2 -E 'mLastSleep(Time|Reason)='");
+        return HeadlessScreenState.parseRecentSleepReason(out, eventUptimeMs);
     }
 
     private static int detectDisplayGroupId(Display display, int displayId) {
@@ -1083,45 +1446,78 @@ public final class CarDisplayDaemon {
         return 0;
     }
 
-    private ParcelFileDescriptor startAudioCapture(int sampleRate, int channels) {
+    private ParcelFileDescriptor startAudioCapture(int sampleRate, int channels, boolean strictExcludeNav) {
         ParcelFileDescriptor resultReadEnd = null;
         synchronized (audioLock) {
-            stopAudioCaptureLocked();
             int rate = sampleRate > 0 ? sampleRate : 48_000;
             int ch = (channels == 1) ? 1 : 2;
             int chMask = (ch == 1) ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
-            int frameBytes = 1024 * ch * 2;
+            int frameBytes = 480 * ch * 2;
+            if (activeAudioRecord != null
+                    && activeAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING
+                    && !audioStopRequested
+                    && audioCaptureThread != null && audioCaptureThread.isAlive()
+                    && audioCaptureSampleRate == rate
+                    && audioCaptureChannels == ch
+                    && audioCaptureFrameBytes == frameBytes
+                    && audioCaptureStrictExcludeNav == strictExcludeNav) {
+                ParcelFileDescriptor[] swapPipe = null;
+                try {
+                    swapPipe = ParcelFileDescriptor.createPipe();
+                    FileOutputStream newFos = new FileOutputStream(swapPipe[1].getFileDescriptor());
+                    ParcelFileDescriptor oldWrite = audioPipeWriteEnd;
+                    FileOutputStream oldFos = activeAudioPipeOut;
+                    audioPipeWriteEnd = swapPipe[1];
+                    activeAudioPipeOut = newFos;
+                    if (oldFos != null) {
+                        try { oldFos.close(); } catch (Throwable ignored) {}
+                    }
+                    if (oldWrite != null) {
+                        try { oldWrite.close(); } catch (Throwable ignored) {}
+                    }
+                    synchronized (commQueueLock) {
+                        commPcmQueue.clear();
+                    }
+                    return swapPipe[0];
+                } catch (Throwable t) {
+                    if (swapPipe != null) {
+                        try { if (swapPipe[0] != null) swapPipe[0].close(); } catch (Throwable ignored) {}
+                        try { if (swapPipe[1] != null) swapPipe[1].close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            stopAudioCaptureLocked();
             AudioRecord record = null;
+            Object strictPolicy = null;
             ParcelFileDescriptor[] pipe = null;
             try {
-                int minBuf = AudioRecord.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
-                int bufSize = Math.max(minBuf, frameBytes * 6);
-                AudioFormat af = new AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(rate)
-                    .setChannelMask(chMask)
-                    .build();
-                record = new AudioRecord.Builder()
-                    .setContext(shellContext)
-                    .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
-                    .setAudioFormat(af)
-                    .setBufferSizeInBytes(bufSize)
-                    .build();
-                if (record.getState() != AudioRecord.STATE_INITIALIZED) {
-                    record.release();
+                Object[] policyHolder = new Object[1];
+                record = openMainAudioRecordLocked(rate, ch, strictExcludeNav, policyHolder);
+                strictPolicy = policyHolder[0];
+                if (record == null || record.getState() != AudioRecord.STATE_INITIALIZED) {
+                    if (record != null) {
+                        record.release();
+                    }
+                    if (strictPolicy != null) {
+                        unregisterAudioPolicySyncQuiet(strictPolicy);
+                    }
                     return null;
                 }
                 pipe = ParcelFileDescriptor.createPipe();
                 final ParcelFileDescriptor readEnd = pipe[0];
                 final ParcelFileDescriptor writeEnd = pipe[1];
+                FileOutputStream initialFos = new FileOutputStream(writeEnd.getFileDescriptor());
                 record.startRecording();
 
                 activeAudioRecord = record;
+                activeMainAudioPolicy = strictPolicy;
                 audioPipeWriteEnd = writeEnd;
+                activeAudioPipeOut = initialFos;
                 audioStopRequested = false;
                 audioCaptureSampleRate = rate;
                 audioCaptureChannels = ch;
                 audioCaptureFrameBytes = frameBytes;
+                audioCaptureStrictExcludeNav = strictExcludeNav;
                 audioCaptureActive = true;
                 if (voipSuppressCommOverlay && !voipBridge.isPrepRunning()) {
                     AudioManager modeCheckAm = getShellAudioManager();
@@ -1138,59 +1534,14 @@ public final class CarDisplayDaemon {
                     lastCommPolicyStatus = "suspended_voip";
                 }
 
-                final AudioRecord capturedRec = record;
-                Thread t = new Thread(() -> {
-                    try {
-                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
-                    } catch (Throwable ignored) {}
-                    byte[] pcm = new byte[frameBytes];
-                    try (FileOutputStream fos = new FileOutputStream(writeEnd.getFileDescriptor())) {
-                        while (!audioStopRequested) {
-                            int filled = 0;
-                            while (!audioStopRequested && filled < frameBytes) {
-                                int n = capturedRec.read(
-                                    pcm, filled, frameBytes - filled, AudioRecord.READ_BLOCKING);
-                                if (n < 0) {
-                                    filled = -1;
-                                    break;
-                                }
-                                if (n == 0) {
-                                    continue;
-                                }
-                                filled += n;
-                            }
-                            if (filled < 0) {
-                                break;
-                            }
-                            if (filled == frameBytes) {
-                                byte[] commFrame;
-                                synchronized (commQueueLock) {
-                                    commFrame = commPcmQueue.pollFirst();
-                                }
-                                if (commFrame != null) {
-                                    AudioPcmProcessor.mixCommOverlayPcm16Le(pcm, commFrame, frameBytes, 2);
-                                } else {
-                                    long commTs = lastCommAudioActiveMs;
-                                    if (commTs > 0L && (SystemClock.elapsedRealtime() - commTs) < 350L) {
-                                        AudioPcmProcessor.attenuatePcm16Le(pcm, 0, frameBytes, 2);
-                                    }
-                                }
-                                fos.write(pcm, 0, frameBytes);
-                            }
-                        }
-                    } catch (IOException ignored) {
-                    } catch (Throwable ignored) {
-                    } finally {
-                        stopAudioCaptureIfMatches(capturedRec, writeEnd);
-                    }
-                }, "CarBridge-Audio-Submix");
-                t.setDaemon(true);
-                audioCaptureThread = t;
-                t.start();
+                spawnMainAudioCaptureThreadLocked(record, writeEnd, frameBytes, rate, ch);
                 resultReadEnd = readEnd;
             } catch (Throwable t) {
                 if (record != null) {
                     try { record.release(); } catch (Throwable ignored) {}
+                }
+                if (strictPolicy != null) {
+                    unregisterAudioPolicySyncQuiet(strictPolicy);
                 }
                 if (pipe != null) {
                     try { if (pipe[0] != null) pipe[0].close(); } catch (Throwable ignored) {}
@@ -1202,6 +1553,335 @@ public final class CarDisplayDaemon {
         syncVoipMonitorState();
         scheduleVoipEval("audio_capture_start");
         return resultReadEnd;
+    }
+
+    /**
+     * Opt-in strict main-media capture excluding installed Amap UIDs via AudioPolicy loopback
+     * {@code excludeMixRule}, returning null on any failure so callers fall back to REMOTE_SUBMIX.
+     */
+    private AudioRecord openMainAudioRecordLocked(
+            int rate,
+            int ch,
+            boolean strictExcludeNav,
+            Object[] policyOut) {
+        AudioRecord record = null;
+        Object strictPolicy = null;
+        if (strictExcludeNav) {
+            Object[] strictHolder = new Object[1];
+            record = openStrictExcludeNavAudioRecordLocked(rate, ch, strictHolder);
+            if (record != null) {
+                strictPolicy = strictHolder[0];
+            }
+        }
+        if (record == null) {
+            int chMask = (ch == 1) ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
+            int minBuf = AudioRecord.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+            int bufSize = Math.max(minBuf, 1024 * ch * 2 * 4);
+            AudioFormat af = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(rate)
+                .setChannelMask(chMask)
+                .build();
+            record = new AudioRecord.Builder()
+                .setContext(shellContext)
+                .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                .setAudioFormat(af)
+                .setBufferSizeInBytes(bufSize)
+                .build();
+        }
+        if (policyOut != null && policyOut.length > 0) {
+            policyOut[0] = strictPolicy;
+        }
+        return record;
+    }
+
+    private void spawnMainAudioCaptureThreadLocked(
+            final AudioRecord capturedRec,
+            final ParcelFileDescriptor writeEnd,
+            final int frameBytes,
+            final int rate,
+            final int ch) {
+        lastMainFrameMs = lastMainSignalMs = SystemClock.elapsedRealtime();
+        Thread t = new Thread(() -> {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+            } catch (Throwable ignored) {}
+            byte[] pcm = new byte[frameBytes];
+            long brokenPipeSinceMs = 0L;
+            try {
+                while (!audioStopRequested && activeAudioRecord == capturedRec) {
+                    int filled = 0;
+                    while (!audioStopRequested && activeAudioRecord == capturedRec && filled < frameBytes) {
+                        int n = capturedRec.read(
+                            pcm, filled, frameBytes - filled, AudioRecord.READ_BLOCKING);
+                        if (n < 0) {
+                            filled = -1;
+                            break;
+                        }
+                        if (n == 0) {
+                            continue;
+                        }
+                        filled += n;
+                    }
+                    if (filled < 0 || activeAudioRecord != capturedRec) {
+                        break;
+                    }
+                    if (filled == frameBytes) {
+                        long watchUntil = postCallWatchUntilMs;
+                        if (watchUntil > 0L) {
+                            long nowMs = SystemClock.elapsedRealtime();
+                            lastMainFrameMs = nowMs;
+                            if (!AudioPcmProcessor.isAllZeroPcm(pcm, frameBytes)) {
+                                lastMainSignalMs = nowMs;
+                                postCallMainSignalConfirmed = true;
+                            }
+                        }
+                        byte[] commFrame;
+                        synchronized (commQueueLock) {
+                            commFrame = commPcmQueue.pollFirst();
+                        }
+                        if (commFrame != null) {
+                            AudioPcmProcessor.mixCommOverlayPcm16Le(pcm, commFrame, frameBytes, 2);
+                        } else {
+                            long commTs = lastCommAudioActiveMs;
+                            if (commTs > 0L && (SystemClock.elapsedRealtime() - commTs) < 350L) {
+                                AudioPcmProcessor.attenuatePcm16Le(pcm, 0, frameBytes, 2);
+                            }
+                        }
+                        FileOutputStream fos = activeAudioPipeOut;
+                        if (fos != null) {
+                            try {
+                                fos.write(pcm, 0, frameBytes);
+                                brokenPipeSinceMs = 0L;
+                            } catch (IOException ioe) {
+                                if (audioStopRequested) {
+                                    break;
+                                }
+                                if (activeAudioPipeOut != fos) {
+                                    brokenPipeSinceMs = 0L;
+                                    continue;
+                                }
+                                long nowMs = SystemClock.elapsedRealtime();
+                                if (brokenPipeSinceMs == 0L) {
+                                    brokenPipeSinceMs = nowMs;
+                                } else if (nowMs - brokenPipeSinceMs > 3_000L) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                stopAudioCaptureIfMatches(capturedRec, writeEnd);
+            }
+        }, "CarBridge-Audio-Submix");
+        t.setDaemon(true);
+        audioCaptureThread = t;
+        t.start();
+    }
+
+    private void refreshMainAudioCaptureInPlace(AudioRecord expected, long window) {
+        synchronized (audioLock) {
+            if (activeAudioRecord != expected || !normalCallWindow(window)) return;
+            if (!audioCaptureActive || audioStopRequested
+                    || activeAudioPipeOut == null || audioPipeWriteEnd == null) {
+                return;
+            }
+            AudioRecord oldRec = activeAudioRecord;
+            Object oldPolicy = activeMainAudioPolicy;
+            int rate = audioCaptureSampleRate;
+            int ch = audioCaptureChannels;
+            int frameBytes = audioCaptureFrameBytes;
+            boolean strict = audioCaptureStrictExcludeNav;
+            ParcelFileDescriptor writeEnd = audioPipeWriteEnd;
+
+            // Release old AudioRecord and AudioPolicy synchronously BEFORE registering the
+            // replacement policy while keeping the app-facing write pipe open (zero EOF).
+            activeAudioRecord = null;
+            activeMainAudioPolicy = null;
+            if (oldRec != null) {
+                try {
+                    if (oldRec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                        oldRec.stop();
+                    }
+                } catch (Throwable ignored) {}
+                try { oldRec.release(); } catch (Throwable ignored) {}
+            }
+            if (oldPolicy != null) {
+                unregisterAudioPolicySyncQuiet(oldPolicy);
+            }
+
+            AudioRecord newRec = null;
+            Object newPolicy = null;
+            try {
+                Object[] policyHolder = new Object[1];
+                newRec = openMainAudioRecordLocked(rate, ch, strict, policyHolder);
+                newPolicy = policyHolder[0];
+                if (newRec == null || newRec.getState() != AudioRecord.STATE_INITIALIZED) {
+                    if (newRec != null) {
+                        try { newRec.release(); } catch (Throwable ignored) {}
+                    }
+                    if (newPolicy != null) {
+                        unregisterAudioPolicySyncQuiet(newPolicy);
+                    }
+                    audioStopRequested = true;
+                    audioCaptureActive = false;
+                    stopCommOverlayCaptureLocked();
+                    if (activeAudioPipeOut != null) {
+                        try { activeAudioPipeOut.close(); } catch (Throwable ignored) {}
+                        activeAudioPipeOut = null;
+                    }
+                    if (audioPipeWriteEnd != null) {
+                        try { audioPipeWriteEnd.close(); } catch (Throwable ignored) {}
+                        audioPipeWriteEnd = null;
+                    }
+                    audioCaptureThread = null;
+                    return;
+                }
+                newRec.startRecording();
+                activeAudioRecord = newRec;
+                activeMainAudioPolicy = newPolicy;
+                if (voipSuppressCommOverlay && !voipBridge.isPrepRunning()) {
+                    AudioManager modeCheckAm = getShellAudioManager();
+                    try {
+                        if (modeCheckAm != null && modeCheckAm.getMode() == AudioManager.MODE_NORMAL) {
+                            voipSuppressCommOverlay = false;
+                            voipDuplexLatched = false;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (!voipSuppressCommOverlay) {
+                    startCommOverlayCaptureLocked(rate, ch, frameBytes);
+                } else {
+                    lastCommPolicyStatus = "suspended_voip";
+                }
+                spawnMainAudioCaptureThreadLocked(newRec, writeEnd, frameBytes, rate, ch);
+            } catch (Throwable ignored) {
+                if (newRec != null) {
+                    try { newRec.release(); } catch (Throwable ignored2) {}
+                }
+                if (newPolicy != null) {
+                    unregisterAudioPolicySyncQuiet(newPolicy);
+                }
+                audioStopRequested = true;
+                audioCaptureActive = false;
+                stopCommOverlayCaptureLocked();
+                if (activeAudioPipeOut != null) {
+                    try { activeAudioPipeOut.close(); } catch (Throwable ignored2) {}
+                    activeAudioPipeOut = null;
+                }
+                if (audioPipeWriteEnd != null) {
+                    try { audioPipeWriteEnd.close(); } catch (Throwable ignored2) {}
+                    audioPipeWriteEnd = null;
+                }
+                audioCaptureThread = null;
+            }
+        }
+    }
+
+    private AudioRecord openStrictExcludeNavAudioRecordLocked(
+            int sampleRate,
+            int channels,
+            Object[] policyOut) {
+        int[] navUids = resolveInstalledPackageUids(dev.carbridge.probe.domain.AppCatalog.AMAP_PACKAGES);
+        if (navUids.length == 0) {
+            return null;
+        }
+        Object audioPolicy = null;
+        AudioRecord record = null;
+        try {
+            Class<?> apClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+            Class<?> apBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+            Class<?> mixClass = Class.forName("android.media.audiopolicy.AudioMix");
+            Class<?> mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+            Class<?> ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
+            Class<?> ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+
+            Object ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance();
+            try {
+                ruleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, 0);
+            } catch (Throwable ignored) {}
+            try {
+                ruleBuilderClass.getMethod("allowPrivilegedMediaPlaybackCapture", boolean.class)
+                    .invoke(ruleBuilder, Boolean.TRUE);
+            } catch (Throwable ignored) {}
+            Method excludeMixRule = ruleBuilderClass.getMethod("excludeMixRule", int.class, Object.class);
+            final int ruleMatchUid = 4;
+            for (int uid : navUids) {
+                excludeMixRule.invoke(ruleBuilder, ruleMatchUid, Integer.valueOf(uid));
+            }
+            try {
+                int byUsage = ruleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null);
+                int[] commUsages;
+                try {
+                    int virtualUsage = AudioAttributes.class.getField("USAGE_VIRTUAL_SOURCE").getInt(null);
+                    commUsages = new int[] {
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING,
+                        virtualUsage
+                    };
+                } catch (Throwable noVirtual) {
+                    commUsages = new int[] {
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+                    };
+                }
+                for (int u : commUsages) {
+                    AudioAttributes attr = new AudioAttributes.Builder().setUsage(u).build();
+                    if (attr.getUsage() == u) {
+                        excludeMixRule.invoke(ruleBuilder, byUsage, attr);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            Object mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder);
+
+            AudioFormat mixFmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO)
+                .build();
+            Object mixBuilder = mixBuilderClass.getDeclaredConstructor(ruleClass).newInstance(mixingRule);
+            mixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, mixFmt);
+            mixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, 2 /* ROUTE_FLAG_LOOP_BACK */);
+            Object audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder);
+
+            Object apBuilder = apBuilderClass.getDeclaredConstructor(Context.class).newInstance(shellContext);
+            try {
+                apBuilderClass.getMethod("setLooper", Looper.class).invoke(apBuilder, Looper.getMainLooper());
+            } catch (Throwable ignored) {}
+            apBuilderClass.getMethod("addMix", mixClass).invoke(apBuilder, audioMix);
+            audioPolicy = apBuilderClass.getMethod("build").invoke(apBuilder);
+
+            Object audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE);
+            if (audioManager == null) {
+                return null;
+            }
+            int regRes = (Integer) audioManager.getClass()
+                .getMethod("registerAudioPolicy", apClass)
+                .invoke(audioManager, audioPolicy);
+            if (regRes != 0) {
+                return null;
+            }
+            record = createContextBoundAudioRecordSink(audioPolicy, audioMix, sampleRate, channels, null);
+            if (record == null || record.getState() != AudioRecord.STATE_INITIALIZED) {
+                unregisterAudioPolicySyncQuiet(audioPolicy);
+                if (record != null) record.release();
+                return null;
+            }
+            if (policyOut != null && policyOut.length > 0) {
+                policyOut[0] = audioPolicy;
+            }
+            return record;
+        } catch (Throwable ignored) {
+            if (audioPolicy != null) {
+                unregisterAudioPolicySyncQuiet(audioPolicy);
+            }
+            if (record != null) {
+                try { record.release(); } catch (Throwable ignored2) {}
+            }
+            return null;
+        }
     }
 
     private void startCommOverlayCaptureLocked(int sampleRate, int channels, int frameBytes) {
@@ -1290,6 +1970,7 @@ public final class CarDisplayDaemon {
                     android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
                 } catch (Throwable ignored) {}
                 byte[] buf = new byte[frameBytes];
+                int commAudibleStreak = 0;
                 try {
                     while (!audioStopRequested && activeCommAudioRecord == commRecRef) {
                         int filled = 0;
@@ -1303,16 +1984,21 @@ public final class CarDisplayDaemon {
                             filled += n;
                         }
                         if (filled < 0) break;
-                        if (filled == frameBytes && AudioPcmProcessor.hasAudiblePcm16Le(buf, 0, frameBytes, 8)) {
-                            lastCommAudioActiveMs = SystemClock.elapsedRealtime();
-                            byte[] copy = new byte[frameBytes];
-                            System.arraycopy(buf, 0, copy, 0, frameBytes);
-                            synchronized (commQueueLock) {
-                                while (commPcmQueue.size() >= 4) {
-                                    commPcmQueue.pollFirst();
+                        if (filled == frameBytes && AudioPcmProcessor.hasAudiblePcm16Le(buf, 0, frameBytes, 128)) {
+                            commAudibleStreak++;
+                            if (commAudibleStreak >= 2) {
+                                lastCommAudioActiveMs = SystemClock.elapsedRealtime();
+                                byte[] copy = new byte[frameBytes];
+                                System.arraycopy(buf, 0, copy, 0, frameBytes);
+                                synchronized (commQueueLock) {
+                                    while (commPcmQueue.size() >= 4) {
+                                        commPcmQueue.pollFirst();
+                                    }
+                                    commPcmQueue.addLast(copy);
                                 }
-                                commPcmQueue.addLast(copy);
                             }
+                        } else {
+                            commAudibleStreak = 0;
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -1368,7 +2054,7 @@ public final class CarDisplayDaemon {
                 int chInMask = (channels == 1) ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
                 int frameBytes = 1024 * Math.max(1, channels) * 2;
                 int minBuf = AudioRecord.getMinBufferSize(sampleRate, chInMask, AudioFormat.ENCODING_PCM_16BIT);
-                int bufSize = Math.max(Math.max(minBuf, 8192), frameBytes * 8);
+                int bufSize = Math.max(Math.max(minBuf, 8192), frameBytes * 4);
                 AudioFormat recFmt = new AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(sampleRate)
@@ -1464,10 +2150,21 @@ public final class CarDisplayDaemon {
                     }
                 } catch (Throwable ignored) {}
                 try { rec.release(); } catch (Throwable ignored) {}
+                if (activeMainAudioPolicy != null) {
+                    unregisterAudioPolicySyncQuiet(activeMainAudioPolicy);
+                    activeMainAudioPolicy = null;
+                }
             }
-            if (audioPipeWriteEnd == writeEnd) {
-                audioPipeWriteEnd = null;
-                try { writeEnd.close(); } catch (Throwable ignored) {}
+            if (clearedActive) {
+                if (activeAudioPipeOut != null) {
+                    try { activeAudioPipeOut.close(); } catch (Throwable ignored) {}
+                    activeAudioPipeOut = null;
+                }
+                if (audioPipeWriteEnd != null) {
+                    ParcelFileDescriptor toClose = audioPipeWriteEnd;
+                    audioPipeWriteEnd = null;
+                    try { toClose.close(); } catch (Throwable ignored) {}
+                }
             }
         }
         if (clearedActive) {
@@ -1504,6 +2201,15 @@ public final class CarDisplayDaemon {
             try { activeAudioRecord.release(); } catch (Throwable ignored) {}
             activeAudioRecord = null;
         }
+        if (activeMainAudioPolicy != null) {
+            unregisterAudioPolicySyncQuiet(activeMainAudioPolicy);
+            activeMainAudioPolicy = null;
+        }
+        audioCaptureStrictExcludeNav = false;
+        if (activeAudioPipeOut != null) {
+            try { activeAudioPipeOut.close(); } catch (Throwable ignored) {}
+            activeAudioPipeOut = null;
+        }
         if (audioPipeWriteEnd != null) {
             try { audioPipeWriteEnd.close(); } catch (Throwable ignored) {}
             audioPipeWriteEnd = null;
@@ -1522,116 +2228,44 @@ public final class CarDisplayDaemon {
         stopNavAudioCapture();
         synchronized (navAudioLock) {
             stopNavAudioCaptureLocked();
-            int[] navUids = resolveInstalledPackageUids(dev.carbridge.probe.domain.AppCatalog.AMAP_PACKAGES);
-            if (navUids.length == 0) {
-                lastNavCaptureStatus = "no_nav_uids";
-                return null;
-            }
-            Object audioPolicy = null;
+            Object[] policyHolder = new Object[1];
             AudioRecord record = null;
+            Object audioPolicy = null;
             ParcelFileDescriptor[] pipe = null;
             try {
-                Class<?> apClass = Class.forName("android.media.audiopolicy.AudioPolicy");
-                Class<?> apBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
-                Class<?> mixClass = Class.forName("android.media.audiopolicy.AudioMix");
-                Class<?> mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
-                Class<?> ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
-                Class<?> ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
-
-                Object ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance();
-                try {
-                    ruleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, 0);
-                } catch (Throwable ignored) {}
-                try {
-                    ruleBuilderClass.getMethod("allowPrivilegedMediaPlaybackCapture", boolean.class)
-                        .invoke(ruleBuilder, Boolean.TRUE);
-                } catch (Throwable ignored) {}
-                final int ruleMatchUid = 4; // AudioMixingRule.RULE_MATCH_UID
-                Method addMixRule = ruleBuilderClass.getMethod("addMixRule", int.class, Object.class);
-                for (int uid : navUids) {
-                    addMixRule.invoke(ruleBuilder, ruleMatchUid, Integer.valueOf(uid));
-                }
-                Object mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder);
-
-                AudioFormat mixFmt = new AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO)
-                    .build();
-
-                Object mixBuilder = mixBuilderClass.getDeclaredConstructor(ruleClass).newInstance(mixingRule);
-                mixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, mixFmt);
-                mixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, 2 /* ROUTE_FLAG_LOOP_BACK */);
-                Object audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder);
-
-                Object apBuilder = apBuilderClass.getDeclaredConstructor(Context.class).newInstance(shellContext);
-                try {
-                    apBuilderClass.getMethod("setLooper", Looper.class).invoke(apBuilder, Looper.getMainLooper());
-                } catch (Throwable ignored) {}
-                apBuilderClass.getMethod("addMix", mixClass).invoke(apBuilder, audioMix);
-                audioPolicy = apBuilderClass.getMethod("build").invoke(apBuilder);
-
-                Object audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE);
-                if (audioManager == null) {
-                    lastNavCaptureStatus = "no_am";
-                    return null;
-                }
-                int regRes = (Integer) audioManager.getClass()
-                    .getMethod("registerAudioPolicy", apClass)
-                    .invoke(audioManager, audioPolicy);
-                if (regRes != 0) {
-                    lastNavCaptureStatus = "reg_err_" + regRes;
-                    return null;
-                }
                 StringBuilder sinkStatus = new StringBuilder();
-                record = createContextBoundAudioRecordSink(audioPolicy, audioMix, sampleRate, channels, sinkStatus);
+                record = openNavAudioRecordLocked(sampleRate, channels, policyHolder, sinkStatus);
+                audioPolicy = policyHolder[0];
                 if (record == null || record.getState() != AudioRecord.STATE_INITIALIZED) {
-                    unregisterAudioPolicyQuiet(audioPolicy);
-                    if (record != null) record.release();
-                    lastNavCaptureStatus = sinkStatus.length() > 0 ? sinkStatus.toString() : "sink_uninit";
+                    if (audioPolicy != null) {
+                        unregisterAudioPolicySyncQuiet(audioPolicy);
+                    }
+                    if (record != null) {
+                        record.release();
+                    }
+                    if (lastNavCaptureStatus == null || lastNavCaptureStatus.isEmpty()
+                            || "uninit".equals(lastNavCaptureStatus)) {
+                        lastNavCaptureStatus = sinkStatus.length() > 0 ? sinkStatus.toString() : "sink_uninit";
+                    }
                     return null;
                 }
 
                 pipe = ParcelFileDescriptor.createPipe();
                 final ParcelFileDescriptor readEnd = pipe[0];
                 final ParcelFileDescriptor writeEnd = pipe[1];
-                final AudioRecord capturedRec = record;
+                FileOutputStream initialFos = new FileOutputStream(writeEnd.getFileDescriptor());
                 final int frameBytes = 1024 * Math.max(1, channels) * 2;
                 activeNavAudioPolicy = audioPolicy;
-                activeNavAudioRecord = capturedRec;
+                activeNavAudioRecord = record;
                 navAudioPipeWriteEnd = writeEnd;
+                activeNavAudioPipeOut = initialFos;
+                navAudioCaptureSampleRate = sampleRate;
+                navAudioCaptureChannels = channels;
                 navAudioStopRequested = false;
-                capturedRec.startRecording();
+                record.startRecording();
                 lastNavCaptureStatus = sinkStatus.length() > 0 ? ("ok:" + sinkStatus) : "ok";
 
-                Thread t = new Thread(() -> {
-                    byte[] pcm = new byte[frameBytes];
-                    try (FileOutputStream fos = new FileOutputStream(writeEnd.getFileDescriptor())) {
-                        while (!navAudioStopRequested) {
-                            int filled = 0;
-                            while (filled < frameBytes && !navAudioStopRequested) {
-                                int n = capturedRec.read(pcm, filled, frameBytes - filled);
-                                if (n < 0) { filled = -1; break; }
-                                if (n == 0) continue;
-                                filled += n;
-                            }
-                            if (filled < 0) break;
-                            if (filled == frameBytes) {
-                                long commTs = lastCommAudioActiveMs;
-                                if (commTs > 0L && (SystemClock.elapsedRealtime() - commTs) < 600L) {
-                                    AudioPcmProcessor.attenuatePcm16Le(pcm, 0, frameBytes, 2);
-                                }
-                                fos.write(pcm, 0, frameBytes);
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        stopNavAudioCaptureIfMatches(capturedRec, writeEnd);
-                    }
-                }, "CarBridge-NavAudio-Submix");
-                t.setDaemon(true);
-                navAudioCaptureThread = t;
-                t.start();
+                spawnNavAudioCaptureThreadLocked(record, writeEnd, frameBytes);
                 return readEnd;
             } catch (Throwable t) {
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
@@ -1640,13 +2274,242 @@ public final class CarDisplayDaemon {
                 String safeMsg = cleaned.isEmpty() ? "" : cleaned.substring(0, Math.min(cleaned.length(), 48));
                 lastNavCaptureStatus = "err_" + cause.getClass().getSimpleName()
                     + (safeMsg.isEmpty() ? "" : (":" + safeMsg));
-                unregisterAudioPolicyQuiet(audioPolicy);
+                unregisterAudioPolicySyncQuiet(audioPolicy);
                 if (record != null) { try { record.release(); } catch (Throwable ignored2) {} }
                 if (pipe != null) {
                     try { if (pipe[0] != null) pipe[0].close(); } catch (Throwable ignored2) {}
                     try { if (pipe[1] != null) pipe[1].close(); } catch (Throwable ignored2) {}
                 }
                 return null;
+            }
+        }
+    }
+
+    private AudioRecord openNavAudioRecordLocked(
+            int sampleRate,
+            int channels,
+            Object[] policyOut,
+            StringBuilder sinkStatus) {
+        int[] navUids = resolveInstalledPackageUids(dev.carbridge.probe.domain.AppCatalog.AMAP_PACKAGES);
+        if (navUids.length == 0) {
+            lastNavCaptureStatus = "no_nav_uids";
+            return null;
+        }
+        Object audioPolicy = null;
+        AudioRecord record = null;
+        try {
+            Class<?> apClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+            Class<?> apBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+            Class<?> mixClass = Class.forName("android.media.audiopolicy.AudioMix");
+            Class<?> mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+            Class<?> ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
+            Class<?> ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+
+            Object ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance();
+            try {
+                ruleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, 0);
+            } catch (Throwable ignored) {}
+            try {
+                ruleBuilderClass.getMethod("allowPrivilegedMediaPlaybackCapture", boolean.class)
+                    .invoke(ruleBuilder, Boolean.TRUE);
+            } catch (Throwable ignored) {}
+            final int ruleMatchUid = 4; // AudioMixingRule.RULE_MATCH_UID
+            Method addMixRule = ruleBuilderClass.getMethod("addMixRule", int.class, Object.class);
+            for (int uid : navUids) {
+                addMixRule.invoke(ruleBuilder, ruleMatchUid, Integer.valueOf(uid));
+            }
+            Object mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder);
+
+            AudioFormat mixFmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO)
+                .build();
+
+            Object mixBuilder = mixBuilderClass.getDeclaredConstructor(ruleClass).newInstance(mixingRule);
+            mixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, mixFmt);
+            mixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, 2 /* ROUTE_FLAG_LOOP_BACK */);
+            Object audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder);
+
+            Object apBuilder = apBuilderClass.getDeclaredConstructor(Context.class).newInstance(shellContext);
+            try {
+                apBuilderClass.getMethod("setLooper", Looper.class).invoke(apBuilder, Looper.getMainLooper());
+            } catch (Throwable ignored) {}
+            apBuilderClass.getMethod("addMix", mixClass).invoke(apBuilder, audioMix);
+            audioPolicy = apBuilderClass.getMethod("build").invoke(apBuilder);
+
+            Object audioManager = shellContext.getSystemService(Context.AUDIO_SERVICE);
+            if (audioManager == null) {
+                lastNavCaptureStatus = "no_am";
+                return null;
+            }
+            int regRes = (Integer) audioManager.getClass()
+                .getMethod("registerAudioPolicy", apClass)
+                .invoke(audioManager, audioPolicy);
+            if (regRes != 0) {
+                lastNavCaptureStatus = "reg_err_" + regRes;
+                return null;
+            }
+            record = createContextBoundAudioRecordSink(audioPolicy, audioMix, sampleRate, channels, sinkStatus);
+            if (record == null || record.getState() != AudioRecord.STATE_INITIALIZED) {
+                unregisterAudioPolicySyncQuiet(audioPolicy);
+                if (record != null) {
+                    record.release();
+                }
+                lastNavCaptureStatus = (sinkStatus != null && sinkStatus.length() > 0)
+                    ? sinkStatus.toString() : "sink_uninit";
+                return null;
+            }
+            if (policyOut != null && policyOut.length > 0) {
+                policyOut[0] = audioPolicy;
+            }
+            return record;
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            String msg = cause.getMessage();
+            String cleaned = (msg != null && !msg.isEmpty()) ? msg.replaceAll("[^A-Za-z0-9_.:/-]", "_") : "";
+            String safeMsg = cleaned.isEmpty() ? "" : cleaned.substring(0, Math.min(cleaned.length(), 48));
+            lastNavCaptureStatus = "err_" + cause.getClass().getSimpleName()
+                + (safeMsg.isEmpty() ? "" : (":" + safeMsg));
+            unregisterAudioPolicySyncQuiet(audioPolicy);
+            if (record != null) {
+                try { record.release(); } catch (Throwable ignored2) {}
+            }
+            return null;
+        }
+    }
+
+    private void spawnNavAudioCaptureThreadLocked(
+            final AudioRecord capturedRec,
+            final ParcelFileDescriptor writeEnd,
+            final int frameBytes) {
+        lastNavFrameMs = SystemClock.elapsedRealtime();
+        Thread t = new Thread(() -> {
+            byte[] pcm = new byte[frameBytes];
+            long brokenPipeSinceMs = 0L;
+            try {
+                while (!navAudioStopRequested && activeNavAudioRecord == capturedRec) {
+                    int filled = 0;
+                    while (filled < frameBytes && !navAudioStopRequested && activeNavAudioRecord == capturedRec) {
+                        int n = capturedRec.read(pcm, filled, frameBytes - filled);
+                        if (n < 0) { filled = -1; break; }
+                        if (n == 0) continue;
+                        filled += n;
+                    }
+                    if (filled < 0 || activeNavAudioRecord != capturedRec) break;
+                    if (filled == frameBytes) {
+                        if (postCallWatchUntilMs > 0L) lastNavFrameMs = SystemClock.elapsedRealtime();
+                        long commTs = lastCommAudioActiveMs;
+                        if (commTs > 0L && (SystemClock.elapsedRealtime() - commTs) < 600L) {
+                            AudioPcmProcessor.attenuatePcm16Le(pcm, 0, frameBytes, 2);
+                        }
+                        FileOutputStream fos = activeNavAudioPipeOut;
+                        if (fos != null) {
+                            try {
+                                fos.write(pcm, 0, frameBytes);
+                                brokenPipeSinceMs = 0L;
+                            } catch (IOException ioe) {
+                                if (navAudioStopRequested) {
+                                    break;
+                                }
+                                if (activeNavAudioPipeOut != fos) {
+                                    brokenPipeSinceMs = 0L;
+                                    continue;
+                                }
+                                long nowMs = SystemClock.elapsedRealtime();
+                                if (brokenPipeSinceMs == 0L) {
+                                    brokenPipeSinceMs = nowMs;
+                                } else if (nowMs - brokenPipeSinceMs > 3_000L) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                stopNavAudioCaptureIfMatches(capturedRec, writeEnd);
+            }
+        }, "CarBridge-NavAudio-Submix");
+        t.setDaemon(true);
+        navAudioCaptureThread = t;
+        t.start();
+    }
+
+    private void refreshNavAudioCaptureInPlace(AudioRecord expected, long window) {
+        synchronized (navAudioLock) {
+            if (activeNavAudioRecord != expected || !normalCallWindow(window)) return;
+            if (navAudioStopRequested || activeNavAudioRecord == null
+                    || activeNavAudioPipeOut == null || navAudioPipeWriteEnd == null) {
+                return;
+            }
+            AudioRecord oldRec = activeNavAudioRecord;
+            Object oldPolicy = activeNavAudioPolicy;
+            int rate = navAudioCaptureSampleRate;
+            int ch = navAudioCaptureChannels;
+            ParcelFileDescriptor writeEnd = navAudioPipeWriteEnd;
+
+            // Release old nav AudioRecord + AudioPolicy synchronously while keeping the pipe open.
+            activeNavAudioRecord = null;
+            activeNavAudioPolicy = null;
+            try {
+                if (oldRec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    oldRec.stop();
+                }
+            } catch (Throwable ignored) {}
+            try { oldRec.release(); } catch (Throwable ignored) {}
+            if (oldPolicy != null) {
+                unregisterAudioPolicySyncQuiet(oldPolicy);
+            }
+
+            Object[] policyHolder = new Object[1];
+            StringBuilder sinkStatus = new StringBuilder();
+            AudioRecord newRec = null;
+            Object newPolicy = null;
+            try {
+                newRec = openNavAudioRecordLocked(rate, ch, policyHolder, sinkStatus);
+                newPolicy = policyHolder[0];
+                if (newRec == null || newRec.getState() != AudioRecord.STATE_INITIALIZED) {
+                    if (newRec != null) {
+                        try { newRec.release(); } catch (Throwable ignored) {}
+                    }
+                    if (newPolicy != null) {
+                        unregisterAudioPolicySyncQuiet(newPolicy);
+                    }
+                    navAudioStopRequested = true;
+                    if (activeNavAudioPipeOut != null) {
+                        try { activeNavAudioPipeOut.close(); } catch (Throwable ignored) {}
+                        activeNavAudioPipeOut = null;
+                    }
+                    if (navAudioPipeWriteEnd != null) {
+                        try { navAudioPipeWriteEnd.close(); } catch (Throwable ignored) {}
+                        navAudioPipeWriteEnd = null;
+                    }
+                    navAudioCaptureThread = null;
+                    return;
+                }
+                newRec.startRecording();
+                activeNavAudioRecord = newRec;
+                activeNavAudioPolicy = newPolicy;
+                lastNavCaptureStatus = sinkStatus.length() > 0 ? ("ok:" + sinkStatus) : "ok";
+                spawnNavAudioCaptureThreadLocked(newRec, writeEnd, 1024 * Math.max(1, ch) * 2);
+            } catch (Throwable ignored) {
+                if (newRec != null) {
+                    try { newRec.release(); } catch (Throwable ignored2) {}
+                }
+                if (newPolicy != null) {
+                    unregisterAudioPolicySyncQuiet(newPolicy);
+                }
+                navAudioStopRequested = true;
+                if (activeNavAudioPipeOut != null) {
+                    try { activeNavAudioPipeOut.close(); } catch (Throwable ignored2) {}
+                    activeNavAudioPipeOut = null;
+                }
+                if (navAudioPipeWriteEnd != null) {
+                    try { navAudioPipeWriteEnd.close(); } catch (Throwable ignored2) {}
+                    navAudioPipeWriteEnd = null;
+                }
+                navAudioCaptureThread = null;
             }
         }
     }
@@ -1782,6 +2645,13 @@ public final class CarDisplayDaemon {
 
     private void stopVoipMonitorLocked() {
         mainHandler.removeCallbacks(voipDelayedRecheckTask);
+        mainHandler.removeCallbacks(postCallCaptureRefreshTask);
+        postCallCaptureRefreshNeeded = false;
+        preCallMainRecord = null;
+        preCallNavRecord = null;
+        postCallWatchUntilMs = 0L;
+        postCallSilentRefreshCount = 0;
+        postCallMainSignalConfirmed = false;
         AudioManager am = getShellAudioManager();
         if (am != null) {
             if (voipPlaybackCallback != null) {
@@ -1853,8 +2723,31 @@ public final class CarDisplayDaemon {
         } catch (Exception ignored) {
             return;
         }
-        if (mode == AudioManager.MODE_NORMAL) {
+        if (mode == AudioManager.MODE_IN_CALL
+                || mode == 5 /* AudioManager.MODE_CALL_REDIRECT */
+                || mode == AudioManager.MODE_IN_COMMUNICATION) {
+            postCallWatchUntilMs = 0L;
+            postCallCaptureRefreshNeeded = true;
+            postCallMainSignalConfirmed = false;
+            preCallMainRecord = activeAudioRecord;
+            preCallNavRecord = activeNavAudioRecord;
+            mainHandler.removeCallbacks(postCallCaptureRefreshTask);
+        } else if (mode == AudioManager.MODE_NORMAL) {
             voipBridge.onModeNormal();
+            if (postCallCaptureRefreshNeeded) {
+                postCallCaptureRefreshNeeded = false;
+                postCallWatchUntilMs = SystemClock.elapsedRealtime()
+                    + DaemonRecoveryPolicy.POST_CALL_SILENT_WATCH_WINDOW_MS;
+                postCallSilentRefreshCount = 0;
+                postCallNavRefreshCount = 0;
+                postCallMainSignalConfirmed = false;
+                mediaActiveSinceMs = 0L;
+                lastMainFrameMs = lastMainSignalMs = lastNavFrameMs = SystemClock.elapsedRealtime();
+                mainHandler.removeCallbacks(postCallCaptureRefreshTask);
+                mainHandler.postDelayed(
+                    postCallCaptureRefreshTask,
+                    DaemonRecoveryPolicy.POST_TELEPHONY_MODE_NORMAL_SETTLE_MS);
+            }
         }
         long nowMs = SystemClock.elapsedRealtime();
 
@@ -1893,23 +2786,135 @@ public final class CarDisplayDaemon {
         boolean suspend = VoipCallAudioPolicy.shouldSuspendCommOverlay(
             mode, hasAnyVoipRec, voipDuplexLatched, voipBridge.isPrepRunning(), nowMs, lastVoipRecordingSeenMs);
         applyCommOverlayVoipSuspension(suspend);
+        if (VoipCallAudioPolicy.shouldScheduleCallEndRecheck(mode, suspend)) {
+            mainHandler.removeCallbacks(voipDelayedRecheckTask);
+            mainHandler.postDelayed(
+                voipDelayedRecheckTask, VoipCallAudioPolicy.CALL_END_SETTLE_RECHECK_DELAY_MS);
+        }
+    }
+
+    private boolean normalCallWindow(long window) {
+        if (window <= SystemClock.elapsedRealtime() || window != postCallWatchUntilMs) return false;
+        AudioManager manager = getShellAudioManager();
+        try {
+            return manager != null && manager.getMode() == AudioManager.MODE_NORMAL;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private void runPostCallCaptureRefresh(long window) {
+        if (window == 0L || window != postCallWatchUntilMs) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now >= window) {
+            postCallWatchUntilMs = 0L;
+            return;
+        }
+        mainHandler.removeCallbacks(postCallCaptureRefreshTask);
+        if (!normalCallWindow(window)) {
+            mediaActiveSinceMs = 0L;
+            if (postCallWatchUntilMs == window && SystemClock.elapsedRealtime() < window) {
+                mainHandler.postDelayed(postCallCaptureRefreshTask, 500L);
+            }
+            return;
+        }
+        voipSuppressCommOverlay = false;
+        voipDuplexLatched = false;
+        AudioRecord main = activeAudioRecord;
+        AudioRecord nav = activeNavAudioRecord;
+        if (main != null && main == preCallMainRecord) {
+            refreshMainAudioCaptureInPlace(main, window);
+            preCallMainRecord = null;
+        }
+        if (nav != null && nav == preCallNavRecord) {
+            refreshNavAudioCaptureInPlace(nav, window);
+            preCallNavRecord = null;
+        }
+        if (postCallMainSignalConfirmed && preCallMainRecord == null && preCallNavRecord == null
+                && (nav == null || (now - lastNavFrameMs) < 1_000L)) {
+            postCallWatchUntilMs = 0L;
+            mainHandler.removeCallbacks(postCallCaptureRefreshTask);
+            return;
+        }
+        boolean playing = isNonVoiceMediaPlaybackActive(getShellAudioManager());
+        if (!playing) mediaActiveSinceMs = 0L;
+        else if (mediaActiveSinceMs == 0L) mediaActiveSinceMs = now;
+        long silentMs = now - Math.max(lastMainSignalMs, mediaActiveSinceMs);
+        if (main != null && main == activeAudioRecord && (DaemonRecoveryPolicy.shouldTriggerPostCallSilentCaptureRefresh(
+                AudioManager.MODE_NORMAL, playing, silentMs, now, window, postCallSilentRefreshCount)
+                || DaemonRecoveryPolicy.isPostCallCaptureStalled(now, lastMainFrameMs, postCallSilentRefreshCount))) {
+            postCallSilentRefreshCount++;
+            refreshMainAudioCaptureInPlace(main, window);
+        }
+        if (nav != null && nav == activeNavAudioRecord
+                && DaemonRecoveryPolicy.isPostCallCaptureStalled(now, lastNavFrameMs, postCallNavRefreshCount)) {
+            postCallNavRefreshCount++;
+            refreshNavAudioCaptureInPlace(nav, window);
+        }
+        if (postCallWatchUntilMs == window && SystemClock.elapsedRealtime() < window) {
+            mainHandler.postDelayed(postCallCaptureRefreshTask, 500L);
+        }
+    }
+
+    private boolean isNonVoiceMediaPlaybackActive(AudioManager am) {
+        if (am == null) {
+            return false;
+        }
+        try {
+            if (am.isMusicActive()) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+        try {
+            List<AudioPlaybackConfiguration> configs = am.getActivePlaybackConfigurations();
+            if (configs != null) {
+                for (AudioPlaybackConfiguration cfg : configs) {
+                    if (cfg == null || !isPlaybackConfigActive(cfg)) {
+                        continue;
+                    }
+                    AudioAttributes attrs = cfg.getAudioAttributes();
+                    if (attrs == null) {
+                        continue;
+                    }
+                    int usage = attrs.getUsage();
+                    if (usage == AudioAttributes.USAGE_MEDIA
+                            || usage == AudioAttributes.USAGE_GAME
+                            || usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+                            || usage == AudioAttributes.USAGE_ASSISTANT) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     private void stopNavAudioCaptureIfMatches(AudioRecord rec, ParcelFileDescriptor writeEnd) {
         synchronized (navAudioLock) {
+            boolean clearedActive = false;
             if (activeNavAudioRecord == rec) {
                 activeNavAudioRecord = null;
                 navAudioStopRequested = true;
+                clearedActive = true;
                 try {
                     if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) rec.stop();
                 } catch (Throwable ignored) {}
                 try { rec.release(); } catch (Throwable ignored) {}
-                unregisterAudioPolicyQuiet(activeNavAudioPolicy);
-                activeNavAudioPolicy = null;
+                if (activeNavAudioPolicy != null) {
+                    unregisterAudioPolicySyncQuiet(activeNavAudioPolicy);
+                    activeNavAudioPolicy = null;
+                }
             }
-            if (navAudioPipeWriteEnd == writeEnd) {
-                navAudioPipeWriteEnd = null;
-                try { writeEnd.close(); } catch (Throwable ignored) {}
+            if (clearedActive) {
+                if (activeNavAudioPipeOut != null) {
+                    try { activeNavAudioPipeOut.close(); } catch (Throwable ignored) {}
+                    activeNavAudioPipeOut = null;
+                }
+                if (navAudioPipeWriteEnd != null) {
+                    ParcelFileDescriptor toClose = navAudioPipeWriteEnd;
+                    navAudioPipeWriteEnd = null;
+                    try { toClose.close(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -1941,8 +2946,12 @@ public final class CarDisplayDaemon {
             activeNavAudioRecord = null;
         }
         if (activeNavAudioPolicy != null) {
-            unregisterAudioPolicyQuiet(activeNavAudioPolicy);
+            unregisterAudioPolicySyncQuiet(activeNavAudioPolicy);
             activeNavAudioPolicy = null;
+        }
+        if (activeNavAudioPipeOut != null) {
+            try { activeNavAudioPipeOut.close(); } catch (Throwable ignored) {}
+            activeNavAudioPipeOut = null;
         }
         if (navAudioPipeWriteEnd != null) {
             try { navAudioPipeWriteEnd.close(); } catch (Throwable ignored) {}
@@ -1956,8 +2965,7 @@ public final class CarDisplayDaemon {
         String script = "cmd window set-ignore-orientation-request -d " + displayId + " true;"
             + " cmd window fixed-to-user-rotation -d " + displayId + " enabled;"
             + " cmd window user-rotation -d " + displayId + " lock 0;"
-            + " cmd window set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight -1;"
-            + " cmd window set-letterbox-style --aspectRatio 0";
+            + " cmd window set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight -1";
         runShellCmd(3500L, "/system/bin/sh", "-c", script);
         setDisplayImeLocalLocked(displayId);
     }
@@ -1995,28 +3003,65 @@ public final class CarDisplayDaemon {
         return true;
     }
 
+    /**
+     * Applies package-wide PlatformCompat orientation overrides only to curated navigation and video allowlists.
+     *
+     * <p>PlatformCompat state outlives both this daemon and the CarPlay session, so writing it for
+     * ordinary apps can keep altered orientation behavior after CarBridge is stopped. Keep these
+     * changes restricted to apps that need landscape compatibility on the vehicle display.</p>
+     */
     private boolean applyLandscapeCompatOverrides(String pkg, boolean allowKill) {
         if (pkg == null || pkg.isEmpty() || "dev.carbridge.probe".equals(pkg)) return false;
-        if (!isSafePackageName(pkg) || compatOverriddenPackages.contains(pkg)) return false;
-        String[] changes = (Build.VERSION.SDK_INT >= 36)
-            ? new String[] {
-                "OVERRIDE_UNDEFINED_ORIENTATION_TO_NOSENSOR",
-                "OVERRIDE_ANY_ORIENTATION",
-                "OVERRIDE_ANY_ORIENTATION_TO_USER",
-                "OVERRIDE_USE_DISPLAY_LANDSCAPE_NATURAL_ORIENTATION",
-                "FORCE_RESIZE_APP",
-                "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
-                "ENABLE_FLUID_RESIZING",
-                "UNIVERSAL_RESIZABLE_BY_DEFAULT"
-            }
-            : new String[] {
-                "OVERRIDE_UNDEFINED_ORIENTATION_TO_NOSENSOR",
-                "OVERRIDE_ANY_ORIENTATION",
-                "OVERRIDE_ANY_ORIENTATION_TO_USER",
-                "FORCE_RESIZE_APP",
-                "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
-                "ENABLE_FLUID_RESIZING"
-            };
+        boolean isNav = CarDisplayLayout.shouldApplyLandscapeCompatOverrides(pkg);
+        boolean isLightweight = !isNav && CarDisplayLayout.shouldApplyLightweightLandscapeCompatOverrides(pkg);
+        if (!isNav && !isLightweight) {
+            lastCompatDiag = "skip:" + pkg;
+            return false;
+        }
+        if (!isSafePackageName(pkg)) return false;
+        if (compatOverriddenPackages.contains(pkg)) {
+            lastCompatDiag = "cached:" + pkg;
+            return false;
+        }
+        String[] changes;
+        if (isLightweight) {
+            changes = (Build.VERSION.SDK_INT >= 36)
+                ? new String[] {
+                    "OVERRIDE_ANY_ORIENTATION",
+                    "OVERRIDE_ANY_ORIENTATION_TO_USER",
+                    "OVERRIDE_USE_DISPLAY_LANDSCAPE_NATURAL_ORIENTATION",
+                    "UNIVERSAL_RESIZABLE_BY_DEFAULT",
+                    "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
+                    "ENABLE_FLUID_RESIZING",
+                    "FORCE_RESIZE_APP"
+                }
+                : new String[] {
+                    "OVERRIDE_ANY_ORIENTATION",
+                    "OVERRIDE_ANY_ORIENTATION_TO_USER",
+                    "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
+                    "ENABLE_FLUID_RESIZING",
+                    "FORCE_RESIZE_APP"
+                };
+        } else {
+            changes = (Build.VERSION.SDK_INT >= 36)
+                ? new String[] {
+                    "OVERRIDE_UNDEFINED_ORIENTATION_TO_NOSENSOR",
+                    "OVERRIDE_ANY_ORIENTATION",
+                    "OVERRIDE_ANY_ORIENTATION_TO_USER",
+                    "OVERRIDE_USE_DISPLAY_LANDSCAPE_NATURAL_ORIENTATION",
+                    "FORCE_RESIZE_APP",
+                    "ENABLE_FLUID_RESIZING",
+                    "UNIVERSAL_RESIZABLE_BY_DEFAULT"
+                }
+                : new String[] {
+                    "OVERRIDE_UNDEFINED_ORIENTATION_TO_NOSENSOR",
+                    "OVERRIDE_ANY_ORIENTATION",
+                    "OVERRIDE_ANY_ORIENTATION_TO_USER",
+                    "FORCE_RESIZE_APP",
+                    "OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION",
+                    "ENABLE_FLUID_RESIZING"
+                };
+        }
         String cmdPrefix = allowKill ? " cmd activity compat enable " : " cmd activity compat enable --no-kill ";
         StringBuilder script = new StringBuilder("ok=0; err='';");
         for (String change : changes) {
@@ -2043,10 +3088,15 @@ public final class CarDisplayDaemon {
                 errMsg = trimmed;
             }
         }
-        lastCompatDiag = CarDisplayLayout.summarizeCompatShellOutput(errMsg, okCount, changes.length);
+        lastCompatDiag = pkg + ":" + CarDisplayLayout.summarizeCompatShellOutput(errMsg, okCount, changes.length);
         boolean applied = okCount > 0;
         if (applied) {
             compatOverriddenPackages.add(pkg);
+            if (allowKill) {
+                prewarmedOnlyCompatPackages.remove(pkg);
+            } else {
+                prewarmedOnlyCompatPackages.add(pkg);
+            }
             if (allowKill && CarDisplayLayout.shouldUseFreeformLandscape(pkg)) {
                 try {
                     Thread.sleep(120L);
@@ -2063,6 +3113,7 @@ public final class CarDisplayDaemon {
         synchronized (compatOverriddenPackages) {
             pkgs = compatOverriddenPackages.toArray(new String[0]);
             compatOverriddenPackages.clear();
+            prewarmedOnlyCompatPackages.clear();
         }
         StringBuilder sb = new StringBuilder();
         for (String p : pkgs) {
@@ -2072,6 +3123,29 @@ public final class CarDisplayDaemon {
         }
         sb.append("cmd window reset-multi-window-config");
         runShellCmd(2000L, "/system/bin/sh", "-c", sb.toString());
+    }
+
+    private void resetVideoCompatOverridesExcept(String keepPkg) {
+        java.util.List<String> toReset = new java.util.ArrayList<>();
+        synchronized (compatOverriddenPackages) {
+            for (String p : compatOverriddenPackages) {
+                if (p != null && !p.equals(keepPkg)
+                        && CarDisplayLayout.shouldApplyVideoLandscapeCompatOverrides(p)
+                        && isSafePackageName(p)) {
+                    toReset.add(p);
+                }
+            }
+            for (String p : toReset) {
+                compatOverriddenPackages.remove(p);
+                prewarmedOnlyCompatPackages.remove(p);
+            }
+        }
+        if (toReset.isEmpty()) return;
+        StringBuilder sb = new StringBuilder();
+        for (String p : toReset) {
+            sb.append("cmd activity compat reset-all --no-kill ").append(p).append(';');
+        }
+        runShellCmd(1500L, "/system/bin/sh", "-c", sb.toString());
     }
 
     private static boolean isSafePackageName(String pkg) {
@@ -2360,6 +3434,105 @@ public final class CarDisplayDaemon {
         }
     }
 
+    private boolean injectScroll(int displayId, float x, float y, float vScroll) {
+        if (inputInjector == null || injectInputEventMethod == null || setDisplayIdMethod == null) {
+            return false;
+        }
+        int targetDisplay = displayId > 0 ? displayId : activeDisplayId;
+        if (targetDisplay <= 0) return false;
+        long now = SystemClock.uptimeMillis();
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[] {
+            new MotionEvent.PointerProperties()
+        };
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[] {
+            new MotionEvent.PointerCoords()
+        };
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = 0f;
+        coords[0].size = 1f;
+        coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+        MotionEvent ev = MotionEvent.obtain(
+            now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        if (ev == null) return false;
+        try {
+            setDisplayIdMethod.invoke(ev, targetDisplay);
+            return (Boolean) injectInputEventMethod.invoke(inputInjector, ev, INJECT_INPUT_EVENT_MODE_ASYNC);
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            ev.recycle();
+        }
+    }
+
+    private boolean injectPinch(int displayId, float cx, float cy, boolean zoomIn, float spanPx) {
+        if (inputInjector == null || injectInputEventMethod == null || setDisplayIdMethod == null) {
+            return false;
+        }
+        int targetDisplay = displayId > 0 ? displayId : activeDisplayId;
+        if (targetDisplay <= 0) return false;
+        final float deltaSpan = Math.max(180f, spanPx);
+        final float startHalf = zoomIn ? 80f : (80f + deltaSpan * 0.5f);
+        final float endHalf = zoomIn ? (80f + deltaSpan * 0.5f) : 80f;
+        Thread pinchThread = new Thread(() -> {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent.PointerProperties[] p1 = new MotionEvent.PointerProperties[] { new MotionEvent.PointerProperties() };
+            p1[0].id = 0; p1[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            MotionEvent.PointerProperties[] p2 = new MotionEvent.PointerProperties[] {
+                new MotionEvent.PointerProperties(), new MotionEvent.PointerProperties()
+            };
+            p2[0].id = 0; p2[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            p2[1].id = 1; p2[1].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            MotionEvent.PointerCoords[] c1 = new MotionEvent.PointerCoords[] { new MotionEvent.PointerCoords() };
+            MotionEvent.PointerCoords[] c2 = new MotionEvent.PointerCoords[] {
+                new MotionEvent.PointerCoords(), new MotionEvent.PointerCoords()
+            };
+            try {
+                c1[0].x = cx - startHalf; c1[0].y = cy; c1[0].pressure = 1f; c1[0].size = 1f;
+                injectRawMotionEvent(targetDisplay, downTime, downTime, MotionEvent.ACTION_DOWN, 1, p1, c1);
+                long t1 = SystemClock.uptimeMillis();
+                c2[0].x = cx - startHalf; c2[0].y = cy; c2[0].pressure = 1f; c2[0].size = 1f;
+                c2[1].x = cx + startHalf; c2[1].y = cy; c2[1].pressure = 1f; c2[1].size = 1f;
+                injectRawMotionEvent(targetDisplay, downTime, t1, MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, p2, c2);
+                int steps = 6;
+                for (int i = 1; i <= steps; i++) {
+                    Thread.sleep(16L);
+                    float frac = (float) i / (float) steps;
+                    float half = startHalf + (endHalf - startHalf) * frac;
+                    c2[0].x = cx - half; c2[0].y = cy;
+                    c2[1].x = cx + half; c2[1].y = cy;
+                    injectRawMotionEvent(targetDisplay, downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, 2, p2, c2);
+                }
+                Thread.sleep(12L);
+                injectRawMotionEvent(targetDisplay, downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, p2, c2);
+                c1[0].x = cx - endHalf; c1[0].y = cy; c1[0].pressure = 0f; c1[0].size = 1f;
+                injectRawMotionEvent(targetDisplay, downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, 1, p1, c1);
+            } catch (Throwable ignored) {}
+        }, "carbridge-pinch-inject");
+        pinchThread.setDaemon(true);
+        pinchThread.start();
+        return true;
+    }
+
+    private void injectRawMotionEvent(
+            int targetDisplay, long downTime, long eventTime, int action, int count,
+            MotionEvent.PointerProperties[] props, MotionEvent.PointerCoords[] coords) {
+        MotionEvent ev = MotionEvent.obtain(
+            downTime, eventTime, action, count, props, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        if (ev == null) return;
+        try {
+            setDisplayIdMethod.invoke(ev, targetDisplay);
+            injectInputEventMethod.invoke(inputInjector, ev, INJECT_INPUT_EVENT_MODE_ASYNC);
+        } catch (Throwable ignored) {
+        } finally {
+            ev.recycle();
+        }
+    }
+
     private static boolean isGlobalMediaKeyCode(int keyCode) {
         return keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
             || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY
@@ -2372,6 +3545,10 @@ public final class CarDisplayDaemon {
 
     private boolean injectKey(int displayId, int action, int keyCode, int metaState) {
         if (inputInjector == null || injectInputEventMethod == null || setDisplayIdMethod == null || keyCode <= 0) {
+            return false;
+        }
+        if (keyCode == KeyEvent.KEYCODE_UNKNOWN && activeDisplayGroupId == 0) {
+            // Never pulse KEYCODE_UNKNOWN on shared DisplayGroup 0 (would wake physical screen).
             return false;
         }
         boolean globalMediaKey = isGlobalMediaKeyCode(keyCode) && displayId <= 0;
@@ -2390,10 +3567,176 @@ public final class CarDisplayDaemon {
             if (!globalMediaKey) {
                 setDisplayIdMethod.invoke(ev, targetDisplay);
             }
-            return (Boolean) injectInputEventMethod.invoke(inputInjector, ev, INJECT_INPUT_EVENT_MODE_ASYNC);
+            int mode = (keyCode == KeyEvent.KEYCODE_BACK && !globalMediaKey)
+                ? INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH
+                : INJECT_INPUT_EVENT_MODE_ASYNC;
+            boolean ok = (Boolean) injectInputEventMethod.invoke(inputInjector, ev, mode);
+            if (ok && !globalMediaKey && action == KeyEvent.ACTION_UP && keyCode == KeyEvent.KEYCODE_BACK) {
+                schedulePostBackLandscapeGuard(targetDisplay);
+            }
+            return ok;
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    private void focusDisplayAndTopTaskBestEffort(int targetDisplay) {
+        if (targetDisplay <= 0) return;
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder wmBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "window");
+            if (wmBinder != null) {
+                Class<?> stubCls = Class.forName("android.view.IWindowManager$Stub");
+                Object wm = stubCls.getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
+                if (wm != null) {
+                    try {
+                        wm.getClass().getMethod("setFocusedDisplay", int.class).invoke(wm, targetDisplay);
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
+            Object atm = atmClass.getMethod("getService").invoke(null);
+            if (atm == null) return;
+            java.util.List<?> tasks = queryRecentTasksBestEffort(atm, 12);
+            if (tasks == null) return;
+            for (Object taskObj : tasks) {
+                if (!(taskObj instanceof android.app.ActivityManager.RunningTaskInfo)) continue;
+                android.app.ActivityManager.RunningTaskInfo rti =
+                    (android.app.ActivityManager.RunningTaskInfo) taskObj;
+                int did = Display.INVALID_DISPLAY;
+                try { did = rti.getClass().getField("displayId").getInt(rti); } catch (Throwable ignored) {}
+                if (did != targetDisplay) continue;
+                try {
+                    atm.getClass().getMethod("setFocusedRootTask", int.class).invoke(atm, rti.taskId);
+                } catch (Throwable ignored) {}
+                break;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private String queryTopActivityComponentOnDisplay(int displayId) {
+        if (displayId <= 0) return null;
+        try {
+            Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
+            Object atm = atmClass.getMethod("getService").invoke(null);
+            java.util.List<?> tasks = queryRecentTasksBestEffort(atm, 16);
+            if (tasks != null) {
+                for (Object taskObj : tasks) {
+                    if (!(taskObj instanceof android.app.ActivityManager.RunningTaskInfo)) continue;
+                    android.app.ActivityManager.RunningTaskInfo rti =
+                        (android.app.ActivityManager.RunningTaskInfo) taskObj;
+                    int did = Display.INVALID_DISPLAY;
+                    try { did = rti.getClass().getField("displayId").getInt(rti); } catch (Throwable ignored) {}
+                    if (did == displayId && rti.topActivity != null) {
+                        return rti.topActivity.flattenToShortString();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private boolean injectBackSmart(int displayId) {
+        int targetDisplay = displayId > 0 ? displayId : activeDisplayId;
+        if (targetDisplay <= 0) return false;
+        focusDisplayAndTopTaskBestEffort(targetDisplay);
+        boolean okDown = injectKey(targetDisplay, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0);
+        boolean okUp = injectKey(targetDisplay, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0);
+        if (okDown && okUp) return true;
+        if (runShellCmd(1200L, "/system/bin/input", "-d", String.valueOf(targetDisplay), "keyevent", "4")) {
+            return true;
+        }
+        String top = queryTopActivityComponentOnDisplay(targetDisplay);
+        String topPackage = top == null ? "" : top.substring(0, top.indexOf('/') >= 0 ? top.indexOf('/') : top.length());
+        if (AppCatalog.isKnownVideoPackage(topPackage)) {
+            boolean escDown = injectKey(targetDisplay, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE, 0);
+            boolean escUp = injectKey(targetDisplay, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE, 0);
+            return escDown && escUp;
+        }
+        return false;
+    }
+
+    private boolean dispatchMediaSessionPlay() {
+        return runShellCmd(1500L, "/system/bin/cmd", "media_session", "dispatch", "play");
+    }
+
+    private void schedulePostBackLandscapeGuard(final int targetDisplay) {
+        if (targetDisplay <= 0) return;
+        Thread guard = new Thread(() -> {
+            try {
+                Thread.sleep(180L);
+                enforceLandscapeOnPortraitTaskBestEffort(targetDisplay);
+                Thread.sleep(520L);
+                if (targetDisplay == activeDisplayId) enforceLandscapeOnPortraitTaskBestEffort(targetDisplay);
+            } catch (Throwable ignored) {}
+        }, "CarBridge-BackOrientGuard");
+        guard.setDaemon(true);
+        guard.start();
+    }
+
+    private void enforceLandscapeOnPortraitTaskBestEffort(int targetDisplay) {
+        Rect landscapeBounds = resolveDisplayLandscapeBounds(targetDisplay);
+        if (landscapeBounds == null) return;
+        try {
+            Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
+            Object atm = atmClass.getMethod("getService").invoke(null);
+            if (atm == null) return;
+            java.util.List<?> tasks = queryRecentTasksBestEffort(atm, 12);
+            if (tasks == null) return;
+            for (Object taskObj : tasks) {
+                if (!(taskObj instanceof android.app.ActivityManager.RunningTaskInfo)) continue;
+                android.app.ActivityManager.RunningTaskInfo rti =
+                    (android.app.ActivityManager.RunningTaskInfo) taskObj;
+                int did = Display.INVALID_DISPLAY;
+                try { did = rti.getClass().getField("displayId").getInt(rti); } catch (Throwable ignored) {}
+                if (did != targetDisplay) continue;
+                String topPkg = rti.topActivity != null ? rti.topActivity.getPackageName() : null;
+                String basePkg = rti.baseActivity != null ? rti.baseActivity.getPackageName() : null;
+                String pkg = (topPkg != null && !topPkg.isEmpty()) ? topPkg : basePkg;
+                if (!CarDisplayLayout.shouldApplyLightweightLandscapeCompatOverrides(pkg)
+                        && !CarDisplayLayout.shouldApplyLandscapeCompatOverrides(pkg)) {
+                    break;
+                }
+                boolean portrait = false;
+                try {
+                    Field cfgField = rti.getClass().getField("configuration");
+                    Object cfg = cfgField.get(rti);
+                    if (cfg != null) {
+                        String fullCfg = cfg.toString();
+                        if (fullCfg.contains("port")) {
+                            portrait = true;
+                        } else {
+                            int bIdx = fullCfg.indexOf("mBounds=Rect(");
+                            if (bIdx >= 0) {
+                                int bEnd = fullCfg.indexOf(')', bIdx);
+                                if (bEnd > bIdx) {
+                                    String rectPart = fullCfg.substring(bIdx + "mBounds=Rect(".length(), bEnd);
+                                    String[] parts = rectPart.replace(" - ", ",").replace(" ", "").split(",");
+                                    if (parts.length == 4) {
+                                        int l = Integer.parseInt(parts[0]);
+                                        int t = Integer.parseInt(parts[1]);
+                                        int r = Integer.parseInt(parts[2]);
+                                        int b = Integer.parseInt(parts[3]);
+                                        if ((b - t) > (r - l)) {
+                                            portrait = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                if (portrait) {
+                    configureDisplayLandscapePolicy(targetDisplay);
+                    setTaskWindowingModeBestEffort(atm, rti.taskId, 1);
+                    resizeTaskBestEffort(atm, rti.taskId, landscapeBounds);
+                    resizeTaskBestEffort(atm, rti.taskId, null);
+                }
+                break;
+            }
+        } catch (Throwable ignored) {}
     }
 
     static final class PstnBridgeResult {
@@ -3076,10 +4419,74 @@ public final class CarDisplayDaemon {
         }
     }
 
-    private boolean launchActivityOnDisplay(int displayId, String pkg, String cls, boolean launcherFlags) {
+    /**
+     * Pre-applies the 6 lightweight video landscape PlatformCompat overrides with {@code --no-kill}
+     * for Bilibili packages when the virtual display starts, so Option A (preserve playback task)
+     * has the overrides in place before Bilibili is opened on the phone.
+     */
+    private void prewarmBilibiliCompatOverridesAsync() {
+        prewarmVideoCompatOverridesAsync(AppCatalog.KNOWN_VIDEO_PACKAGES);
+    }
+
+    private void prewarmVideoCompatOverridesAsync(String[] packages) {
+        if (packages == null || packages.length == 0) return;
+        final String[] copy = packages.clone();
+        Thread t = new Thread(() -> {
+            for (String pkg : copy) {
+                if (pkg == null || pkg.isEmpty() || !IpcSecurityPolicy.isSafeActivityTarget(pkg, null)) {
+                    continue;
+                }
+                if (resolveInstalledPackageUids(new String[] { pkg }).length == 0) {
+                    continue;
+                }
+                try {
+                    applyLandscapeCompatOverrides(pkg, false);
+                } catch (Throwable ignored) {}
+            }
+        }, "carbridge-video-compat-prewarm");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private String[] queryActiveVideoDecoderPackages() {
+        String out = readShellOutput(800L, "/system/bin/dumpsys", "media.resource_manager");
+        if (out == null || out.isEmpty()) return new String[0];
+        java.util.LinkedHashSet<String> pkgs = new java.util.LinkedHashSet<>();
+        String[] lines = out.split("\n");
+        String currentPkg = null;
+        for (String rawLine : lines) {
+            if (rawLine == null) continue;
+            String line = rawLine.trim();
+            if (line.contains("client_name:") || line.contains("package:")) {
+                int idx = line.indexOf(':');
+                if (idx >= 0 && idx + 1 < line.length()) {
+                    String candidate = line.substring(idx + 1).trim();
+                    int sp = candidate.indexOf(' ');
+                    if (sp > 0) candidate = candidate.substring(0, sp);
+                    int col = candidate.indexOf(':');
+                    if (col > 0) candidate = candidate.substring(0, col);
+                    if (candidate.contains(".") && !candidate.startsWith("android.") && !candidate.startsWith("com.android.")) {
+                        currentPkg = candidate;
+                    }
+                }
+            }
+            if (currentPkg != null && (line.contains("video/") || line.contains("type: 2"))) {
+                pkgs.add(currentPkg);
+            }
+        }
+        return pkgs.toArray(new String[0]);
+    }
+
+    private boolean launchActivityOnDisplay(
+            int displayId, String pkg, String cls, boolean launcherFlags, boolean forceStopPortraitVideo, boolean smartLandscape) {
         int targetDisplay = displayId > 0 ? displayId : activeDisplayId;
         if (targetDisplay <= 0 || !IpcSecurityPolicy.isSafeActivityTarget(pkg, cls)) return false;
         boolean hasTask = !"dev.carbridge.probe".equals(pkg) && hasExistingTask(pkg);
+        boolean preservePlaybackTask = CarDisplayLayout.shouldPreserveBilibiliPlaybackTask(pkg);
+        boolean videoCompat = CarDisplayLayout.shouldApplyVideoLandscapeCompatOverrides(pkg);
+        // Never reset video compat overrides mid-session: wiping them while the process is alive
+        // causes Bilibili to fall back to portrait when switched back onto the car display.
+        // resetAllCompatOverrides() cleans them up on CarPlay disconnect.
         boolean compatNewlyApplied = applyLandscapeCompatOverrides(pkg, !hasTask);
 
         // Heal any task left in WINDOWING_MODE_FREEFORM (5) by v0.8.5 so Freeform Z-order never
@@ -3092,9 +4499,10 @@ public final class CarDisplayDaemon {
         // returning from a brief daemon recovery), move that exact Task onto targetDisplay without
         // resetting its Activity stack or restarting the process.
         if (!"dev.carbridge.probe".equals(pkg)
-                && tryMoveExistingTaskToDisplay(pkg, targetDisplay, compatNewlyApplied)) {
+                && tryMoveExistingTaskToDisplay(pkg, targetDisplay, compatNewlyApplied, preservePlaybackTask, forceStopPortraitVideo, smartLandscape)) {
             return true;
         }
+        prewarmedOnlyCompatPackages.remove(pkg);
 
         // Primary path: direct Binder IPC via IActivityManager.startActivityAsUser.
         // Never use FLAG_ACTIVITY_RESET_TASK_IF_NEEDED so warm tasks preserve their top Activity.
@@ -3116,6 +4524,9 @@ public final class CarDisplayDaemon {
                 int flags = Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_NO_ANIMATION
                     | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT;
+                if (AppCatalog.PKG_NETEASE_MUSIC.equals(pkg)) {
+                    flags |= Intent.FLAG_ACTIVITY_MULTIPLE_TASK;
+                }
                 intent.addFlags(flags);
 
                 int res = -1;
@@ -3136,7 +4547,7 @@ public final class CarDisplayDaemon {
         }
 
         // Secondary fallback path: shell cmd activity start-activity (without RESET_TASK_IF_NEEDED)
-        String flagHex = "0x10030000";
+        String flagHex = AppCatalog.PKG_NETEASE_MUSIC.equals(pkg) ? "0x18030000" : "0x10030000";
         java.lang.Process p = null;
         try {
             ProcessBuilder pb;
@@ -3158,11 +4569,96 @@ public final class CarDisplayDaemon {
                     "-p", pkg);
             }
             pb.redirectErrorStream(true);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
             p = pb.start();
             boolean finished = p.waitFor(2000L, TimeUnit.MILLISECONDS);
             return finished && p.exitValue() == 0;
         } catch (Throwable t) {
             return false;
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Launches a navigation voice deep-link directly onto {@code targetDisplay} via UID 2000
+     * so Android 14–17 BAL never blocks it and the activity never pulls back to Display #0.
+     */
+    private boolean launchNavigationVoiceOnDisplay(
+            int displayId,
+            String pkg,
+            String uri,
+            boolean amapAutoBroadcast) {
+        int targetDisplay = displayId > 0 ? displayId : activeDisplayId;
+        if (targetDisplay <= 0 || !IpcSecurityPolicy.isSafePackageName(pkg)) {
+            return false;
+        }
+        boolean bcastOk = false;
+        if (amapAutoBroadcast) {
+            java.lang.Process bp = null;
+            try {
+                ProcessBuilder pb = new ProcessBuilder(
+                    "/system/bin/cmd", "activity", "broadcast",
+                    "-a", "AUTONAVI_STANDARD_BROADCAST_SEND",
+                    "-p", pkg,
+                    "--ei", "KEY_TYPE", "10034",
+                    "--ei", "EXTRA_OPERATE_TYPE", "1");
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                bp = pb.start();
+                bcastOk = bp.waitFor(1500L, TimeUnit.MILLISECONDS) && bp.exitValue() == 0;
+            } catch (Throwable ignored) {
+            } finally {
+                if (bp != null) {
+                    try { bp.destroy(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        if (uri == null || uri.isEmpty() || !IpcSecurityPolicy.isSafeNavigationVoiceUri(uri)) {
+            return bcastOk;
+        }
+        try {
+            Class<?> iAppThread = Class.forName("android.app.IApplicationThread");
+            Class<?> profInfo = Class.forName("android.app.ProfilerInfo");
+            Method startAct = activityManager.getClass().getMethod(
+                "startActivityAsUser",
+                iAppThread, String.class, Intent.class, String.class, IBinder.class, String.class,
+                int.class, int.class, profInfo, Bundle.class, int.class);
+            Intent intent = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(uri));
+            intent.setPackage(pkg);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            ActivityOptions opts = ActivityOptions.makeBasic();
+            opts.setLaunchDisplayId(targetDisplay);
+            try {
+                ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class).invoke(opts, 1);
+            } catch (Throwable ignored) {}
+            int res = (Integer) startAct.invoke(
+                activityManager,
+                null, SHELL_PACKAGE, intent, null, null, null,
+                0, 0, null, opts.toBundle(), -2 /* UserHandle.USER_CURRENT */);
+            if (res >= 0) {
+                setFocusedDisplayBestEffort(targetDisplay);
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        java.lang.Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(
+                "/system/bin/cmd", "activity", "start-activity",
+                "--display", String.valueOf(targetDisplay),
+                "--windowingMode", "1",
+                "-a", Intent.ACTION_VIEW,
+                "-d", uri,
+                "-p", pkg);
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+            p = pb.start();
+            boolean finished = p.waitFor(2000L, TimeUnit.MILLISECONDS);
+            return (finished && p.exitValue() == 0) || bcastOk;
+        } catch (Throwable ignored) {
+            return bcastOk;
         } finally {
             if (p != null) {
                 try { p.destroy(); } catch (Throwable ignored) {}
@@ -3224,7 +4720,8 @@ public final class CarDisplayDaemon {
     }
 
     @SuppressWarnings("unchecked")
-    private boolean tryMoveExistingTaskToDisplay(String pkg, int targetDisplay, boolean compatNewlyApplied) {
+    private boolean tryMoveExistingTaskToDisplay(String pkg, int targetDisplay, boolean compatNewlyApplied,
+                                                 boolean preservePlaybackTask, boolean forceStopPortraitVideo, boolean smartLandscape) {
         try {
             Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
             Object atm = atmClass.getMethod("getService").invoke(null);
@@ -3269,12 +4766,17 @@ public final class CarDisplayDaemon {
                             continue;
                         }
                     }
-                    matchedTaskId = rti.taskId;
-                    matchedTask = rti;
+                    int taskDisplayId = Display.INVALID_DISPLAY;
                     try {
                         Field df = rti.getClass().getField("displayId");
-                        matchedDisplayId = df.getInt(rti);
+                        taskDisplayId = df.getInt(rti);
                     } catch (Throwable ignored) {}
+                    if (!DaemonRecoveryPolicy.shouldReuseCarTask(pkg, taskDisplayId, targetDisplay)) {
+                        continue;
+                    }
+                    matchedTaskId = rti.taskId;
+                    matchedTask = rti;
+                    matchedDisplayId = taskDisplayId;
                     break;
                 }
             }
@@ -3282,6 +4784,22 @@ public final class CarDisplayDaemon {
 
             boolean movedAcrossDisplays = false;
             if (matchedDisplayId != targetDisplay) {
+                String topCls = matchedTask != null && matchedTask.topActivity != null
+                    ? matchedTask.topActivity.getClassName() : null;
+                boolean portrait = smartLandscape && isPortraitTask(matchedTask);
+                boolean wasPrewarmedOnly = prewarmedOnlyCompatPackages.contains(pkg);
+                if (CarDisplayLayout.shouldRestartWarmPortraitVideoTask(
+                        pkg, topCls, portrait, forceStopPortraitVideo, wasPrewarmedOnly)) {
+                    // Android ignores PlatformCompat overrides on an already-running process,
+                    // so restart warm portrait video tasks once so landscape overrides take effect.
+                    prewarmedOnlyCompatPackages.remove(pkg);
+                    runShellCmd(1500L, "/system/bin/am", "force-stop", pkg);
+                    try { Thread.sleep(120L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    return false;
+                }
+                if (preservePlaybackTask) {
+                    configureDisplayLandscapePolicy(targetDisplay);
+                }
                 boolean moved = false;
                 try {
                     Method moveRoot = atm.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class);
@@ -3295,15 +4813,54 @@ public final class CarDisplayDaemon {
                 movedAcrossDisplays = true;
             }
 
-            // Always keep tasks in WINDOWING_MODE_FULLSCREEN (1) on the virtual display so only
-            // one top app is visible/resumed and Freeform Z-order never covers switched apps.
+            // Keep ordinary tasks in WINDOWING_MODE_FULLSCREEN (1) so only one top app is
+            // visible/resumed, except when hot-migrating an actively playing portrait-locked
+            // video task (e.g. Bilibili UnitedBizDetailsActivity) across displays: use Freeform
+            // (windowingMode=5) + a 2px width nudge to force onConfigurationChanged into landscape
+            // without restarting playback. demoteFreeformTasksOnDisplayBestEffort() restores
+            // fullscreen automatically on app switch or disconnect.
             boolean taskIsFreeform = isTaskFreeform(matchedTask);
             Rect landscapeBounds = resolveDisplayLandscapeBounds(targetDisplay);
-            if (movedAcrossDisplays || compatNewlyApplied || taskIsFreeform) {
-                configureDisplayLandscapePolicy(targetDisplay);
+            if (preservePlaybackTask && movedAcrossDisplays && landscapeBounds != null) {
+                setTaskWindowingModeBestEffort(atm, matchedTaskId, 5);
+                freeformLandscapeTaskIds.add(matchedTaskId);
+                int nudgeW = Math.max(320, landscapeBounds.width() - 2);
+                Rect nudgeBounds = new Rect(
+                    landscapeBounds.left, landscapeBounds.top,
+                    landscapeBounds.left + nudgeW, landscapeBounds.bottom);
+                resizeTaskBestEffort(atm, matchedTaskId, nudgeBounds);
+                boolean didDisplayNudge = false;
+                boolean nudgedAppDisplay = (targetDisplay == appDisplayId && appDisplayId > 0);
+                int origW = nudgedAppDisplay ? appVirtualDisplayWidth : activeVirtualDisplayWidth;
+                int origH = nudgedAppDisplay ? appVirtualDisplayHeight : activeVirtualDisplayHeight;
+                int origDpi = nudgedAppDisplay ? appVirtualDisplayDpi : activeVirtualDisplayDpi;
+                if ((nudgedAppDisplay || targetDisplay == activeDisplayId)
+                        && origW >= 320 && origH >= 240 && origDpi > 0) {
+                    // Nudge DPI by 2 in addition to width: video detail activities (e.g. Bilibili
+                    // UnitedBizDetailsActivity) self-handle orientation|screenSize without recreating
+                    // their portrait ViewTree, whereas a density change triggers in-place recreation
+                    // on the landscape display while preserving playback state.
+                    int nudgeDpi = origDpi < 638 ? (origDpi + 2) : (origDpi - 2);
+                    didDisplayNudge = nudgedAppDisplay
+                        ? resizeAppDisplay(origW - 2, origH, nudgeDpi)
+                        : resizeDisplay(origW - 2, origH, nudgeDpi);
+                }
+                try { Thread.sleep(80L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                if (didDisplayNudge) {
+                    if (nudgedAppDisplay) {
+                        resizeAppDisplay(origW, origH, origDpi);
+                    } else {
+                        resizeDisplay(origW, origH, origDpi);
+                    }
+                }
+                resizeTaskBestEffort(atm, matchedTaskId, landscapeBounds);
+            } else if (movedAcrossDisplays || compatNewlyApplied || taskIsFreeform) {
+                if (!movedAcrossDisplays || !preservePlaybackTask) {
+                    configureDisplayLandscapePolicy(targetDisplay);
+                }
                 setTaskWindowingModeBestEffort(atm, matchedTaskId, 1);
                 freeformLandscapeTaskIds.remove(matchedTaskId);
-                if (landscapeBounds != null) {
+                if (landscapeBounds != null && (!preservePlaybackTask || taskIsFreeform)) {
                     resizeTaskBestEffort(atm, matchedTaskId, landscapeBounds);
                     resizeTaskBestEffort(atm, matchedTaskId, null);
                 }
@@ -3315,7 +4872,7 @@ public final class CarDisplayDaemon {
                 focusRoot.invoke(atm, matchedTaskId);
                 focused = true;
             } catch (Throwable ignored) {}
-            if (movedAcrossDisplays || compatNewlyApplied || taskIsFreeform || !focused) {
+            if (!focused || (!preservePlaybackTask && (movedAcrossDisplays || compatNewlyApplied || taskIsFreeform))) {
                 try {
                     Method startRecents = atm.getClass().getMethod("startActivityFromRecents", int.class, Bundle.class);
                     ActivityOptions opts = ActivityOptions.makeBasic();
@@ -3403,6 +4960,18 @@ public final class CarDisplayDaemon {
                 break;
             }
         } catch (Throwable ignored) {}
+    }
+
+    private static boolean isPortraitTask(android.app.ActivityManager.RunningTaskInfo task) {
+        if (task == null) return false;
+        try {
+            Object config = task.getClass().getField("configuration").get(task);
+            return config instanceof android.content.res.Configuration
+                && ((android.content.res.Configuration) config).orientation
+                    == android.content.res.Configuration.ORIENTATION_PORTRAIT;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            return false;
+        }
     }
 
     private static boolean isTaskFreeform(android.app.ActivityManager.RunningTaskInfo rti) {
@@ -3696,7 +5265,10 @@ public final class CarDisplayDaemon {
                         String pkg = data.readString();
                         String cls = data.readString();
                         boolean launcherFlags = data.readInt() != 0;
-                        boolean ok = launchActivityOnDisplay(displayId, pkg, cls, launcherFlags);
+                        boolean forceStopPortraitVideo = data.dataAvail() > 0 && data.readInt() != 0;
+                        boolean smartLandscape = data.dataAvail() > 0 && data.readInt() != 0;
+                        boolean ok = launchActivityOnDisplay(
+                            displayId, pkg, cls, launcherFlags, forceStopPortraitVideo, smartLandscape);
                         reply.writeNoException();
                         reply.writeInt(ok ? 1 : 0);
                         return true;
@@ -3720,7 +5292,8 @@ public final class CarDisplayDaemon {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
                         int sampleRate = data.readInt();
                         int channels = data.readInt();
-                        ParcelFileDescriptor pfd = startAudioCapture(sampleRate, channels);
+                        boolean strictExcludeNav = data.dataAvail() > 0 && data.readInt() != 0;
+                        ParcelFileDescriptor pfd = startAudioCapture(sampleRate, channels, strictExcludeNav);
                         reply.writeNoException();
                         if (pfd != null) {
                             reply.writeInt(1);
@@ -3739,8 +5312,9 @@ public final class CarDisplayDaemon {
                     }
                     case CarDisplayProtocol.TX_SET_PHYSICAL_SCREEN_POWER: {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
-                        boolean on = data.readInt() != 0;
-                        boolean ok = setPhysicalDisplayPower(on);
+                        int requested = data.readInt();
+                        boolean ok = requested == 2 ? setPhysicalDisplayPowerInternal(true, true)
+                            : setPhysicalDisplayPower(requested != 0);
                         reply.writeNoException();
                         reply.writeInt(ok ? 1 : 0);
                         return true;
@@ -3823,7 +5397,8 @@ public final class CarDisplayDaemon {
                     }
                     case CarDisplayProtocol.TX_GET_LAST_SLEEP_REASON: {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
-                        int reason = getLastSleepReason();
+                        long eventUptimeMs = data.readLong();
+                        int reason = getLastSleepReason(eventUptimeMs);
                         reply.writeNoException();
                         reply.writeInt(reason);
                         return true;
@@ -3908,6 +5483,10 @@ public final class CarDisplayDaemon {
                     case CarDisplayProtocol.TX_STOP_PSTN_CALL_AUDIO: {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
                         stopPstnCallAudio();
+                        scheduleVoipEval("pstn_stop");
+                        mainHandler.removeCallbacks(voipDelayedRecheckTask);
+                        mainHandler.postDelayed(
+                            voipDelayedRecheckTask, VoipCallAudioPolicy.CALL_END_SETTLE_RECHECK_DELAY_MS);
                         reply.writeNoException();
                         return true;
                     }
@@ -3940,7 +5519,8 @@ public final class CarDisplayDaemon {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
                         boolean enabled = data.readInt() != 0;
                         int sampleRate = data.readInt();
-                        boolean active = voipBridge.configure(enabled, sampleRate);
+                        String[] voipPkgs = data.dataAvail() > 0 ? data.createStringArray() : null;
+                        boolean active = voipBridge.configure(enabled, sampleRate, voipPkgs);
                         syncVoipMonitorState();
                         scheduleVoipEval("configure");
                         reply.writeNoException();
@@ -3952,7 +5532,8 @@ public final class CarDisplayDaemon {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
                         boolean incoming = data.readInt() != 0;
                         boolean ongoing = data.readInt() != 0;
-                        voipBridge.setWechatCallHint(incoming, ongoing);
+                        String hintPkg = data.dataAvail() > 0 ? data.readString() : "";
+                        voipBridge.setWechatCallHint(incoming, ongoing, hintPkg);
                         scheduleVoipEval("wechat_hint");
                         reply.writeNoException();
                         return true;
@@ -3991,7 +5572,102 @@ public final class CarDisplayDaemon {
                     case CarDisplayProtocol.TX_STOP_VOIP_CALL_AUDIO: {
                         data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
                         voipBridge.stop();
+                        scheduleVoipEval("voip_stop");
                         reply.writeNoException();
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_INJECT_SCROLL: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        int dId = data.readInt();
+                        float sx = data.readFloat();
+                        float sy = data.readFloat();
+                        float vScroll = data.readFloat();
+                        boolean ok = injectScroll(dId, sx, sy, vScroll);
+                        reply.writeNoException();
+                        reply.writeInt(ok ? 1 : 0);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_INJECT_PINCH: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        int dId = data.readInt();
+                        float cx = data.readFloat();
+                        float cy = data.readFloat();
+                        boolean zoomIn = data.readInt() != 0;
+                        float spanPx = data.readFloat();
+                        boolean ok = injectPinch(dId, cx, cy, zoomIn, spanPx);
+                        reply.writeNoException();
+                        reply.writeInt(ok ? 1 : 0);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_PREWARM_VIDEO_COMPAT: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        String[] pkgs = data.createStringArray();
+                        prewarmVideoCompatOverridesAsync(pkgs);
+                        reply.writeNoException();
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_QUERY_ACTIVE_VIDEO_PACKAGES: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        String[] activePkgs = queryActiveVideoDecoderPackages();
+                        reply.writeNoException();
+                        reply.writeStringArray(activePkgs);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_DISPATCH_MEDIA_PLAY: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        boolean ok = dispatchMediaSessionPlay();
+                        reply.writeNoException();
+                        reply.writeInt(ok ? 1 : 0);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_INJECT_BACK_SMART: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        int dId = data.readInt();
+                        boolean ok = injectBackSmart(dId);
+                        reply.writeNoException();
+                        reply.writeInt(ok ? 1 : 0);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_LAUNCH_VIEW_URI_ON_DISPLAY: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        int dId = data.readInt();
+                        String pkg = data.readString();
+                        String uri = data.readString();
+                        boolean amapAutoBroadcast = data.readInt() != 0;
+                        boolean ok = launchNavigationVoiceOnDisplay(dId, pkg, uri, amapAutoBroadcast);
+                        reply.writeNoException();
+                        reply.writeInt(ok ? 1 : 0);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_CREATE_APP_DISPLAY: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        int w = data.readInt();
+                        int h = data.readInt();
+                        int dpi = data.readInt();
+                        Surface surf = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
+                        int[] outId = new int[1];
+                        String tier = createAppVirtualDisplay(w, h, dpi, surf, outId);
+                        reply.writeNoException();
+                        reply.writeInt(outId[0]);
+                        reply.writeString(tier);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_RESIZE_APP_DISPLAY: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        int w = data.readInt();
+                        int h = data.readInt();
+                        int dpi = data.readInt();
+                        boolean ok = resizeAppDisplay(w, h, dpi);
+                        reply.writeNoException();
+                        reply.writeInt(ok ? 1 : 0);
+                        return true;
+                    }
+                    case CarDisplayProtocol.TX_SET_APP_DISPLAY_SURFACE: {
+                        data.enforceInterface(CarDisplayProtocol.DESCRIPTOR);
+                        Surface surf = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
+                        boolean ok = setAppDisplaySurface(surf);
+                        reply.writeNoException();
+                        reply.writeInt(ok ? 1 : 0);
                         return true;
                     }
                     default:

@@ -24,8 +24,17 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class CarPlayAudioStreamer {
 
+    public static final long DROP_REANCHOR_COOLDOWN_NS = 2_500_000_000L;
+
+    public static boolean shouldReanchorOnDrop(long lastReanchorNs, long nowNs, boolean firstFrame) {
+        return DaemonRecoveryPolicy.shouldReanchorOnDrop(lastReanchorNs, nowNs, firstFrame);
+    }
+
+    public static final int STREAM_TYPE_MAIN_AUDIO = 100;
     public static final int STREAM_TYPE_ALT_AUDIO = 101;
     public static final int STREAM_TYPE_MAIN_HIGH_AUDIO = 102;
+    public static final long AUDIO_FORMAT_OPUS_16K_MONO = 0x10000000L;
+    public static final long AUDIO_FORMAT_OPUS_24K_MONO = 0x20000000L;
     public static final long AUDIO_FORMAT_ALT_DEFAULT_MASK = 0x40000000L;
     public static final long AUDIO_FORMAT_OPUS_48K_MONO = 0x40000000L;
     public static final long AUDIO_FORMAT_AAC_LC_48K_STEREO = 0x00800000L;
@@ -33,11 +42,14 @@ public final class CarPlayAudioStreamer {
     public static final int COMPRESSION_TYPE_OPUS = 8;
     public static final int SAMPLES_PER_FRAME = 1024;
     public static final int OPUS_48K_SAMPLES_PER_FRAME = 960;
+    public static final int OPUS_24K_SAMPLES_PER_FRAME = 480;
+    public static final int OPUS_16K_SAMPLES_PER_FRAME = 320;
     public static final int RTP_PT_REALTIME_AUDIO = 96;
     public static final int RTP_PT_BUFFERED_AAC = 103;
-    // BMW /info reports ~191ms (9168 samples) DAC output latency; 18240 samples = 380ms total
-    // target latency leaves a ~189ms network/decode jitter-buffer margin (70ms tighter than 450ms).
-    public static final int DEFAULT_AUDIO_LATENCY_SAMPLES = 18240;
+    // Keep the RTCP D4 lead offset at the previously selected conservative 300ms setting.
+    public static final int DEFAULT_AUDIO_LATENCY_SAMPLES = 14400;
+    public static final int DEFAULT_SETUP_AUDIO_LATENCY_MS = 200;
+    public static final int DEFAULT_LOW_LATENCY_AUDIO_MS = 72;
     // BMW /info reports ~96ms (4608 samples) AltAudio (type=101) DAC latency; 9600 samples = 200ms.
     public static final int DEFAULT_NAV_AUDIO_LATENCY_SAMPLES = 9600;
 
@@ -98,6 +110,55 @@ public final class CarPlayAudioStreamer {
         }
         return null;
     }
+
+    public static final NavAudioFormatSpec LOW_LATENCY_OPUS_48K_MONO = new NavAudioFormatSpec(
+        true, AUDIO_FORMAT_OPUS_48K_MONO, COMPRESSION_TYPE_OPUS, 48_000, 1, OPUS_48K_SAMPLES_PER_FRAME);
+    public static final NavAudioFormatSpec LOW_LATENCY_OPUS_24K_MONO = new NavAudioFormatSpec(
+        true, AUDIO_FORMAT_OPUS_24K_MONO, COMPRESSION_TYPE_OPUS, 24_000, 1, OPUS_24K_SAMPLES_PER_FRAME);
+    public static final NavAudioFormatSpec LOW_LATENCY_OPUS_16K_MONO = new NavAudioFormatSpec(
+        true, AUDIO_FORMAT_OPUS_16K_MONO, COMPRESSION_TYPE_OPUS, 16_000, 1, OPUS_16K_SAMPLES_PER_FRAME);
+
+    /**
+     * Resolves the highest-fidelity supported Opus codec for low-latency {@code MainAudio (type=100,
+     * audioType=default)} from the head unit's {@code audioOutputFormats} bitmask.
+     * BMW MGU advertises {@code 0x30000000} ({@code OPUS_16 | OPUS_24}), selecting 24kHz Opus mono.
+     */
+    public static NavAudioFormatSpec resolveLowLatencyMainAudioSpec(long audioFormatMask) {
+        if ((audioFormatMask & AUDIO_FORMAT_OPUS_48K_MONO) != 0L) {
+            return LOW_LATENCY_OPUS_48K_MONO;
+        }
+        if ((audioFormatMask & AUDIO_FORMAT_OPUS_24K_MONO) != 0L) {
+            return LOW_LATENCY_OPUS_24K_MONO;
+        }
+        if ((audioFormatMask & AUDIO_FORMAT_OPUS_16K_MONO) != 0L) {
+            return LOW_LATENCY_OPUS_16K_MONO;
+        }
+        return null;
+    }
+
+    /**
+     * Computes the RTCP D4 lead offset in audio samples for low-latency {@code type=100} streaming.
+     * Adds a compact 48ms jitter margin over the head unit's reported DAC latency, clamped to [80ms, 150ms].
+     */
+    public static int computeLowLatencyLeadSamples(int sampleRateHz, int reportedLatencyMs) {
+        int sr = Math.max(8000, sampleRateHz);
+        int baseMs = reportedLatencyMs > 0 ? reportedLatencyMs : DEFAULT_LOW_LATENCY_AUDIO_MS;
+        int leadMs = Math.max(80, Math.min(150, baseMs + 48));
+        return Math.max(1, (sr * leadMs) / 1000);
+    }
+
+    /**
+     * Computes a tightened RTCP D4 lead offset in samples for stereo {@code MainHighAudio (type=102)}.
+     * Uses the head unit's advertised DAC latency plus 35 ms jitter margin clamped to [140 ms, 260 ms]
+     * (BMW MGU 191 ms -> 226 ms / 10848 samples vs legacy 300 ms / 14400 samples).
+     */
+    public static int computeMainHighLeadSamples(int sampleRateHz, int reportedLatencyMs) {
+        int sr = Math.max(8000, sampleRateHz);
+        int leadMs = (reportedLatencyMs > 0)
+            ? Math.max(140, Math.min(260, reportedLatencyMs + 35))
+            : 220;
+        return Math.max(1, (sr * leadMs) / 1000);
+    }
     public static final int RTCP_SYNC_PACKET_BYTES = 20;
     public static final int RTCP_SYNC_INTERVAL_FRAMES = 48;
     public static final int RTCP_PT_RETRANSMIT_REQ = 85;
@@ -142,12 +203,18 @@ public final class CarPlayAudioStreamer {
      * an {@code M=1} RTP marker.
      */
     public static final class RtcpClockTracker {
+        private static final long RESYNC_COOLDOWN_NS = DROP_REANCHOR_COOLDOWN_NS;
+        private static final int CONSECUTIVE_STALL_THRESHOLD = 3;
+        private static final double CATASTROPHIC_STALL_MS = 1200.0;
+
         private final int sampleRate;
         private double anchorWallMs;
         private long anchorNano;
         private long initialTs;
         private double driftOffsetMs;
         private boolean initialized;
+        private long lastResyncNano;
+        private int consecutiveStallCount;
 
         public RtcpClockTracker(int sampleRate) {
             this.sampleRate = Math.max(8000, sampleRate);
@@ -164,21 +231,36 @@ public final class CarPlayAudioStreamer {
                 initialTs = currentTs;
                 driftOffsetMs = 0.0;
                 initialized = true;
+                lastResyncNano = nowNs;
+                consecutiveStallCount = 0;
                 return new SyncDecision(0L, true, true, false, 0.0, "init");
             }
             double sampleMs = ((currentTs - initialTs) * 1000.0) / (double) sampleRate;
             double monoMs = (nowNs - anchorNano) / 1_000_000.0;
             double errMs = (monoMs - sampleMs) - driftOffsetMs;
+            boolean inCooldown = lastResyncNano > 0L && (nowNs - lastResyncNano) < RESYNC_COOLDOWN_NS;
             if (errMs > POSITIVE_STALL_RESYNC_MS) {
-                long adv = Math.max(1L, Math.round((errMs * (double) sampleRate) / 1000.0));
-                return new SyncDecision(adv, true, true, false, errMs, "stall_advance");
+                consecutiveStallCount++;
+                boolean catastrophic = errMs > CATASTROPHIC_STALL_MS;
+                if ((!inCooldown && consecutiveStallCount >= CONSECUTIVE_STALL_THRESHOLD) || catastrophic) {
+                    long adv = Math.max(1L, Math.round((errMs * (double) sampleRate) / 1000.0));
+                    lastResyncNano = nowNs;
+                    consecutiveStallCount = 0;
+                    return new SyncDecision(adv, true, true, false, errMs, "stall_advance");
+                }
+                return new SyncDecision(0L, false, false, false, errMs, "stall_hysteresis");
             }
+            consecutiveStallCount = 0;
             if (errMs < NEGATIVE_JUMP_RESYNC_MS) {
-                anchorWallMs = currentWallMs;
-                anchorNano = nowNs;
-                initialTs = currentTs;
-                driftOffsetMs = 0.0;
-                return new SyncDecision(0L, true, true, true, errMs, "negative_reanchor");
+                if (!inCooldown || errMs < -CATASTROPHIC_STALL_MS) {
+                    anchorWallMs = currentWallMs;
+                    anchorNano = nowNs;
+                    initialTs = currentTs;
+                    driftOffsetMs = 0.0;
+                    lastResyncNano = nowNs;
+                    return new SyncDecision(0L, true, true, true, errMs, "negative_reanchor");
+                }
+                return new SyncDecision(0L, false, false, false, errMs, "negative_cooldown");
             }
             return new SyncDecision(0L, false, false, false, errMs, "none");
         }
@@ -220,7 +302,7 @@ public final class CarPlayAudioStreamer {
 
     /** Builds the CarPlay {@code SETUP /1} binary plist declaring {@code MainHighAudio (type=102)}. */
     public static byte[] buildMainHighAudioSetupPlist(long streamConnectionId, byte[] sharedKey32) {
-        return buildMainHighAudioSetupPlist(streamConnectionId, sharedKey32, 0);
+        return buildMainHighAudioSetupPlist(streamConnectionId, sharedKey32, 0, DEFAULT_SETUP_AUDIO_LATENCY_MS);
     }
 
     /** Builds the CarPlay {@code SETUP /1} binary plist declaring {@code MainHighAudio (type=102)} with optional local {@code controlPort}. */
@@ -228,15 +310,67 @@ public final class CarPlayAudioStreamer {
             long streamConnectionId,
             byte[] sharedKey32,
             int localControlPort) {
+        return buildMainHighAudioSetupPlist(
+            streamConnectionId, sharedKey32, localControlPort, DEFAULT_SETUP_AUDIO_LATENCY_MS);
+    }
+
+    /**
+     * Builds the CarPlay {@code SETUP /1} binary plist declaring {@code MainHighAudio (type=102)}
+     * with optional local {@code controlPort} and explicit {@code audioLatencyMs}.
+     */
+    public static byte[] buildMainHighAudioSetupPlist(
+            long streamConnectionId,
+            byte[] sharedKey32,
+            int localControlPort,
+            int audioLatencyMs) {
         if (sharedKey32 == null || sharedKey32.length != 32) {
             throw new IllegalArgumentException("Audio shared key must be 32 bytes");
         }
+        int effLatencyMs = audioLatencyMs >= 0
+            ? Math.min(2000, audioLatencyMs)
+            : DEFAULT_SETUP_AUDIO_LATENCY_MS;
         Map<String, Object> stream = new LinkedHashMap<>();
         stream.put("type", Integer.valueOf(STREAM_TYPE_MAIN_HIGH_AUDIO));
         stream.put("audioType", "media");
         stream.put("audioFormat", Long.valueOf(AUDIO_FORMAT_AAC_LC_48K_STEREO));
         stream.put("ct", Integer.valueOf(COMPRESSION_TYPE_AAC_LC));
         stream.put("spf", Integer.valueOf(SAMPLES_PER_FRAME));
+        stream.put("audioLatencyMs", Integer.valueOf(effLatencyMs));
+        stream.put("shk", sharedKey32.clone());
+        stream.put("streamConnectionID", Long.valueOf(streamConnectionId != 0L ? streamConnectionId : 2L));
+        if (localControlPort > 0) {
+            stream.put("controlPort", Integer.valueOf(localControlPort));
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("streams", Collections.singletonList(stream));
+        return BinaryPlistWriter.write(root);
+    }
+
+    /**
+     * Builds the CarPlay {@code SETUP /1} binary plist declaring low-latency {@code MainAudio
+     * (type=100, audioType=default)} using Opus mono for reduced video-watching AV delay.
+     */
+    public static byte[] buildLowLatencyMainAudioSetupPlist(
+            long streamConnectionId,
+            byte[] sharedKey32,
+            NavAudioFormatSpec spec,
+            int localControlPort,
+            int audioLatencyMs) {
+        if (sharedKey32 == null || sharedKey32.length != 32) {
+            throw new IllegalArgumentException("Audio shared key must be 32 bytes");
+        }
+        NavAudioFormatSpec effSpec = spec != null ? spec : LOW_LATENCY_OPUS_24K_MONO;
+        int effLatencyMs = audioLatencyMs >= 0
+            ? Math.min(2000, audioLatencyMs)
+            : DEFAULT_LOW_LATENCY_AUDIO_MS;
+        Map<String, Object> stream = new LinkedHashMap<>();
+        stream.put("type", Integer.valueOf(STREAM_TYPE_MAIN_AUDIO));
+        stream.put("audioType", "default");
+        stream.put("audioFormat", Long.valueOf(effSpec.formatMask));
+        stream.put("ct", Integer.valueOf(effSpec.compressionType));
+        stream.put("spf", Integer.valueOf(effSpec.samplesPerFrame));
+        stream.put("sr", Integer.valueOf(effSpec.sampleRateHz));
+        stream.put("audioLatencyMs", Integer.valueOf(effLatencyMs));
         stream.put("shk", sharedKey32.clone());
         stream.put("streamConnectionID", Long.valueOf(streamConnectionId != 0L ? streamConnectionId : 2L));
         if (localControlPort > 0) {
@@ -276,6 +410,87 @@ public final class CarPlayAudioStreamer {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("streams", Collections.singletonList(stream));
         return BinaryPlistWriter.write(root);
+    }
+
+    /** Builds the CarPlay {@code SETUP /1} binary plist declaring {@code MainAudio (type=100, audioType=alert)}. */
+    public static byte[] buildAlertAudioSetupPlist(
+            long streamConnectionId,
+            byte[] sharedKey32,
+            long audioFormatMask,
+            int localControlPort,
+            int audioLatencyMs) {
+        if (sharedKey32 == null || sharedKey32.length != 32) {
+            throw new IllegalArgumentException("Audio shared key must be 32 bytes");
+        }
+        long effMask = (audioFormatMask & AUDIO_FORMAT_OPUS_48K_MONO) != 0L
+            ? AUDIO_FORMAT_OPUS_48K_MONO
+            : AUDIO_FORMAT_OPUS_48K_MONO;
+        Map<String, Object> stream = new LinkedHashMap<>();
+        stream.put("type", Integer.valueOf(STREAM_TYPE_MAIN_AUDIO));
+        stream.put("audioType", "alert");
+        stream.put("audioFormat", Long.valueOf(effMask));
+        stream.put("ct", Integer.valueOf(COMPRESSION_TYPE_OPUS));
+        stream.put("spf", Integer.valueOf(OPUS_48K_SAMPLES_PER_FRAME));
+        stream.put("sr", Integer.valueOf(48_000));
+        if (audioLatencyMs >= 0) {
+            stream.put("audioLatencyMs", Integer.valueOf(Math.min(2000, audioLatencyMs)));
+        }
+        stream.put("shk", sharedKey32.clone());
+        stream.put("streamConnectionID", Long.valueOf(streamConnectionId != 0L ? streamConnectionId : 4L));
+        if (localControlPort > 0) {
+            stream.put("controlPort", Integer.valueOf(localControlPort));
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("streams", Collections.singletonList(stream));
+        return BinaryPlistWriter.write(root);
+    }
+
+    /** Builds the CarPlay {@code TEARDOWN /1} binary plist for {@code MainAudio (type=100, audioType=alert)}. */
+    public static byte[] buildAlertAudioTeardownPlist(long streamConnectionId) {
+        Map<String, Object> stream = new LinkedHashMap<>();
+        stream.put("type", Integer.valueOf(STREAM_TYPE_MAIN_AUDIO));
+        if (streamConnectionId > 0L) {
+            stream.put("streamConnectionID", Long.valueOf(streamConnectionId));
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("streams", Collections.singletonList(stream));
+        return BinaryPlistWriter.write(root);
+    }
+
+    /**
+     * Synthesizes a clear dual-tone CarPlay incoming-call ringtone chime (659.25 Hz + 830.61 Hz
+     * every 2.4 seconds, continuous phase across packet boundaries) into little-endian mono PCM16.
+     */
+    public static void generateAlertRingtonePcm16Le(byte[] outMonoPcm, long startFrameIndex, int sampleRateHz) {
+        if (outMonoPcm == null || outMonoPcm.length < 2) {
+            return;
+        }
+        int sr = Math.max(8000, sampleRateHz);
+        long cycleFrames = (24L * sr) / 10L;
+        int frames = outMonoPcm.length / 2;
+        for (int i = 0; i < frames; i++) {
+            long pos = (startFrameIndex + i) % cycleFrames;
+            if (pos < 0L) pos += cycleFrames;
+            double t = pos / (double) sr;
+            double hz = 659.25;
+            if (t >= 0.36) {
+                t -= 0.36;
+                hz = 830.61;
+            }
+            int sample = 0;
+            if (t < 0.28) {
+                double atk = Math.min(1.0, t / 0.012);
+                double rel = Math.min(1.0, (0.28 - t) / 0.07);
+                double env = atk * rel * Math.exp(-2.0 * t);
+                double phase = 2.0 * Math.PI * hz * t;
+                double wave = Math.sin(phase) + 0.22 * Math.sin(2.0 * phase);
+                sample = (int) Math.round(env * wave * 20000.0);
+                if (sample > Short.MAX_VALUE) sample = Short.MAX_VALUE;
+                else if (sample < Short.MIN_VALUE) sample = Short.MIN_VALUE;
+            }
+            outMonoPcm[i * 2] = (byte) (sample & 0xFF);
+            outMonoPcm[i * 2 + 1] = (byte) ((sample >>> 8) & 0xFF);
+        }
     }
 
     /**
@@ -508,8 +723,9 @@ public final class CarPlayAudioStreamer {
 
     private interface PacketSender {
         boolean isOpen();
+        default boolean isPaused() { return false; }
         long send(byte[] frame, int seq, long ts, int ssrc, byte[] key, long nonce,
-                  SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity)
+                  SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity, boolean droppedMarker)
             throws Exception;
     }
 
@@ -534,7 +750,7 @@ public final class CarPlayAudioStreamer {
 
             @Override
             public long send(byte[] aac, int seq, long ts, int ssrc, byte[] key, long nonce,
-                             SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity)
+                             SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity, boolean droppedMarker)
                     throws Exception {
                 if (out == null) out = audioTcp.getOutputStream();
                 byte[] pkt = sealBufferedAudioPacket(aac, seq, ts, ssrc, key, nonce, spec, cipher);
@@ -607,6 +823,32 @@ public final class CarPlayAudioStreamer {
             final int latencySamples,
             final String keySourceTag,
             final RetransmitCache retransmitCache) {
+        return startAudioUdpPumpThread(
+            audioUdp, targetAddr, targetPort, sharedKey32, source, stopFlag, canceled, log,
+            audioControlUdp, remoteControlPort, latencySamples, keySourceTag, retransmitCache,
+            null, null);
+    }
+
+    /**
+     * Launches a daemon thread streaming real-time CarPlay {@code MainHighAudio (type=102)} over UDP
+     * RTP with optional head-unit borrow pause and RTCP re-sync signals.
+     */
+    public static Thread startAudioUdpPumpThread(
+            final DatagramSocket audioUdp,
+            final InetAddress targetAddr,
+            final int targetPort,
+            final byte[] sharedKey32,
+            final AudioFrameSource source,
+            final AtomicBoolean stopFlag,
+            final BooleanSupplier canceled,
+            final ProbeSession.Log log,
+            final DatagramSocket audioControlUdp,
+            final int remoteControlPort,
+            final int latencySamples,
+            final String keySourceTag,
+            final RetransmitCache retransmitCache,
+            final AtomicBoolean pausedByCar,
+            final AtomicBoolean resyncRequested) {
         final int effLatency = latencySamples > 0 ? latencySamples : DEFAULT_AUDIO_LATENCY_SAMPLES;
         final String effKeyTag = (keySourceTag != null && !keySourceTag.isEmpty()) ? keySourceTag : "shk";
         final int sampleRate = Math.max(8000, source.sampleRate());
@@ -615,6 +857,8 @@ public final class CarPlayAudioStreamer {
             private final RtcpClockTracker clockTracker = new RtcpClockTracker(sampleRate);
             private long syncCount = 0L;
             private long resyncCount = 0L;
+            private long lastDropReanchorNs = 0L;
+            private boolean wasPausedByCar = false;
 
             @Override
             public boolean isOpen() {
@@ -622,22 +866,55 @@ public final class CarPlayAudioStreamer {
             }
 
             @Override
+            public boolean isPaused() {
+                if (pausedByCar != null && pausedByCar.get()) {
+                    wasPausedByCar = true;
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
             public long send(byte[] aac, int seq, long ts, int ssrc, byte[] key, long nonce,
-                             SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity)
+                             SecretKeySpec spec, Cipher cipher, long framesSent, boolean discontinuity, boolean droppedMarker)
                     throws Exception {
+                if (pausedByCar != null && pausedByCar.get()) {
+                    wasPausedByCar = true;
+                    return ts;
+                }
+                boolean carUnpaused = wasPausedByCar;
+                if (carUnpaused) {
+                    wasPausedByCar = false;
+                }
+                boolean explicitResync = resyncRequested != null && resyncRequested.compareAndSet(true, false);
                 boolean isFirst = (framesSent == 0L);
                 long nowNs = System.nanoTime();
                 double wallMs = NtpTimingResponder.currentMonotonicEpochMillis();
-                boolean reanchor = isFirst || discontinuity;
+                boolean reanchor = isFirst || carUnpaused || explicitResync || (discontinuity
+                    && shouldReanchorOnDrop(lastDropReanchorNs, nowNs, isFirst));
+                if (reanchor && discontinuity) lastDropReanchorNs = nowNs;
+                if (!isFirst && (carUnpaused || explicitResync)) {
+                    source.requestRecoveryFadeIn();
+                }
+                double anchorCandidateWallMs = wallMs;
+                if (reanchor) {
+                    long capNs = source.lastFrameCaptureNanoTime();
+                    if (capNs > 0L) {
+                        double ageMs = (nowNs - capNs) / 1_000_000.0;
+                        if (ageMs > 0.0) {
+                            anchorCandidateWallMs = wallMs - Math.min(180.0, ageMs);
+                        }
+                    }
+                }
                 SyncDecision decision = !isMock
-                    ? clockTracker.evaluateBeforeSend(ts, nowNs, wallMs, reanchor)
+                    ? clockTracker.evaluateBeforeSend(ts, nowNs, anchorCandidateWallMs, reanchor)
                     : (reanchor
-                        ? clockTracker.evaluateBeforeSend(ts, nowNs, wallMs, true)
+                        ? clockTracker.evaluateBeforeSend(ts, nowNs, anchorCandidateWallMs, true)
                         : new SyncDecision(0L, false, false, false, 0.0, "mock"));
                 long effTs = ts + decision.advanceSamples;
                 boolean sendSync = reanchor || decision.forceFirstSync || ((framesSent % RTCP_SYNC_INTERVAL_FRAMES) == 0L);
                 boolean firstSyncHdr = reanchor || decision.forceFirstSync;
-                boolean rtpMarker = reanchor || decision.forceRtpMarker;
+                boolean rtpMarker = reanchor || droppedMarker || decision.forceRtpMarker;
                 if (audioControlUdp != null && !audioControlUdp.isClosed()
                         && remoteControlPort > 0 && targetAddr != null
                         && sendSync) {
@@ -645,7 +922,7 @@ public final class CarPlayAudioStreamer {
                         long rtpNow = (effTs - effLatency) & 0xFFFFFFFFL;
                         double syncWallMs = !isMock
                             ? clockTracker.computeSyncNtpMillis(effTs, nowNs, !isFirst && !decision.forceFirstSync)
-                            : wallMs;
+                            : anchorCandidateWallMs;
                         long ntpNow = ntpFromEpochMillisDouble(syncWallMs);
                         byte[] syncPkt = buildRtcpSyncPacket(firstSyncHdr, rtpNow, ntpNow, effTs & 0xFFFFFFFFL);
                         audioControlUdp.send(new DatagramPacket(syncPkt, syncPkt.length, targetAddr, remoteControlPort));
@@ -721,6 +998,9 @@ public final class CarPlayAudioStreamer {
                 final boolean paceUdp = "udp".equals(transportName) && !isMock;
                 final long antiBurstMinNs = 8_000_000L;
                 long lastUdpSendNs = 0L;
+                long lastDropReanchorNs = 0L;
+                long lastDropLogNs = 0L;
+                long coalescedDropped = 0L;
                 while (!stopFlag.get()
                         && (canceled == null || !canceled.getAsBoolean())
                         && sender.isOpen()) {
@@ -730,16 +1010,25 @@ public final class CarPlayAudioStreamer {
                     }
                     long dropped = source.drainDroppedFrameCount();
                     boolean discontinuity = false;
+                    boolean droppedMarker = false;
                     if (dropped > 0L) {
                         rtpTimestamp += dropped * spf;
-                        source.requestRecoveryFadeIn();
-                        discontinuity = true;
-                        if (log != null) {
+                        long dropNowNs = System.nanoTime();
+                        discontinuity = shouldReanchorOnDrop(lastDropReanchorNs, dropNowNs, framesSent == 0L);
+                        droppedMarker = !discontinuity;
+                        if (discontinuity) {
+                            lastDropReanchorNs = dropNowNs;
+                            source.requestRecoveryFadeIn();
+                        }
+                        coalescedDropped += dropped;
+                        if (log != null && (lastDropLogNs == 0L || dropNowNs - lastDropLogNs >= 500_000_000L)) {
                             log.event("AUDIO_QUEUE_DROPPED",
                                 "type=" + streamType + " transport=" + transportName
-                                + " dropped=" + dropped
+                                + " dropped=" + coalescedDropped + " reanchor=" + discontinuity
                                 + " rtpTs=" + (rtpTimestamp & 0xFFFFFFFFL)
                                 + " frames=" + framesSent);
+                            coalescedDropped = 0L;
+                            lastDropLogNs = dropNowNs;
                         }
                     }
                     if (paceUdp) {
@@ -753,7 +1042,13 @@ public final class CarPlayAudioStreamer {
                         }
                         lastUdpSendNs = System.nanoTime();
                     }
-                    long sentTs = sender.send(aac, seq & 0xFFFF, rtpTimestamp, ssrc, keyCopy, nonceCounter, keySpec, reusableCipher, framesSent, discontinuity);
+                    if (sender.isPaused()) {
+                        if (!isMock) {
+                            rtpTimestamp += spf;
+                        }
+                        continue;
+                    }
+                    long sentTs = sender.send(aac, seq & 0xFFFF, rtpTimestamp, ssrc, keyCopy, nonceCounter, keySpec, reusableCipher, framesSent, discontinuity, droppedMarker);
                     seq = (seq + 1) & 0xFFFF;
                     rtpTimestamp = sentTs + spf;
                     nonceCounter++;
@@ -771,10 +1066,18 @@ public final class CarPlayAudioStreamer {
                         "type=" + streamType + " transport=" + transportName + " frames=" + framesSent);
                 }
             } catch (Exception ex) {
+                boolean stopping = (stopFlag != null && stopFlag.get())
+                    || (canceled != null && canceled.getAsBoolean());
                 if (log != null) {
-                    log.event("AUDIO_STREAM_WARN",
-                        "type=" + streamType + " transport=" + transportName + " class=" + ex.getClass().getSimpleName()
-                        + " frames=" + framesSent);
+                    if (isExpectedTeardownSocketError(stopping, ex)) {
+                        log.event("AUDIO_STREAM_STOPPED",
+                            "type=" + streamType + " transport=" + transportName + " frames=" + framesSent
+                            + " teardownClose=true");
+                    } else {
+                        log.event("AUDIO_STREAM_WARN",
+                            "type=" + streamType + " transport=" + transportName + " class=" + ex.getClass().getSimpleName()
+                            + " frames=" + framesSent);
+                    }
                 }
             }
         }, "CarPlay-Audio-Pump");
@@ -782,5 +1085,10 @@ public final class CarPlayAudioStreamer {
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    /** Returns true when a socket error occurs strictly after stream stop/cancellation has begun. */
+    public static boolean isExpectedTeardownSocketError(boolean stopping, Throwable ex) {
+        return stopping && ex instanceof java.net.SocketException;
     }
 }

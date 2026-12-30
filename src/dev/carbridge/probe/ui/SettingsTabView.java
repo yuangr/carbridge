@@ -31,9 +31,12 @@ import dev.carbridge.probe.data.CarPlayAccessibilityService;
 import dev.carbridge.probe.data.GitHubReleaseUpdater;
 import dev.carbridge.probe.domain.CarBridgeEdition;
 import dev.carbridge.probe.domain.CarDisplayLayout;
+import dev.carbridge.probe.domain.VideoSyncDelayBuffer;
 import dev.carbridge.probe.domain.HeadunitProfileRegistry;
+import dev.carbridge.probe.domain.HeadlessScreenState;
 import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.UpdateCheckerPolicy;
+import dev.carbridge.probe.domain.VoipCallAudioPolicy;
 
 /**
  * Tab 3 (设置): Clean Material 3 two-group, 6-row settings hub plus dedicated Display, Audio,
@@ -76,6 +79,36 @@ public final class SettingsTabView extends ScrollView {
         "车载大字（推荐，按钮文字更清晰）",
         "宽视野模式（同屏显示更多内容）"
     };
+    private static final int[] AV_SYNC_MODE_VALUES = new int[]{
+        VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO,
+        VideoSyncDelayBuffer.MODE_OFF,
+        VideoSyncDelayBuffer.MODE_ALWAYS
+    };
+    private static final String[] AV_SYNC_MODE_LABELS = new String[]{
+        "仅视频 App 自动对齐（推荐，导航零延迟）",
+        "关闭（画面零延迟直出）",
+        "始终开启（所有 App 均对齐）"
+    };
+    private static final int[] AV_SYNC_DELAY_VALUES = {0, 100, 150, 180, 200, 250, 300, 350, 400, 450, 500};
+    private static final String[] AV_SYNC_DELAY_LABELS = {
+        "0 ms", "100 ms", "150 ms", "180 ms（推荐）", "200 ms", "250 ms", "300 ms",
+        "350 ms（立体声视频推荐）", "400 ms", "450 ms", "500 ms"
+    };
+    private static final String[] AUDIO_MODES = {"高音质立体声", "视频低延迟", "全程低延迟"};
+    private static final String[] AUDIO_MODE_PICKER_LABELS = {
+        "高音质立体声（仅听歌/导航推荐；看视频约有 200~350ms 音画延迟风险，需配合画面补偿）",
+        "视频低延迟（推荐：听歌导航立体声，看视频自动切低延迟防音画不同步）",
+        "全程低延迟（始终单声道低延迟，会降低音乐音质，仅排查卡顿时用）"
+    };
+    private static final String[] VOICE_ENGINES = {"系统语音助手", "高德地图语音"};
+    private static final String[] VOIP_APP_LABELS = {"微信", "企业微信", "QQ", "飞书"};
+    private static final String[] LANDSCAPE_MODES = {"智能横屏", "保留进度", "优先横屏"};
+    private static final String[] MAP_DISPLAY_SCALES = {"大字（经典）", "适中（推荐）", "紧凑（宽视野）"};
+    private static final String[] MAP_DISPLAY_SCALE_PICKER_LABELS = {
+        "大字（经典：分屏 2560px，字号最大最省电）",
+        "适中（推荐：分屏 3200px，字号与地图视野均衡）",
+        "紧凑（宽视野：分屏 3600px，字号更精致、视野最广）"
+    };
 
     private final Activity host;
     private final CarBridgeEngine engine;
@@ -113,15 +146,32 @@ public final class SettingsTabView extends ScrollView {
     private final UiTheme.SwitchRow highFpsRow;
     private final UiTheme.SwitchRow adaptiveFpsRow;
     private final UiTheme.SwitchRow autoConnectBtRow;
+    private final UiTheme.SwitchRow externalAutomationRow;
     private final UiTheme.SwitchRow autoResumeMusicRow;
+    private final UiTheme.SwitchRow autoJumpCarPlayRow;
+    private final UiTheme.SwitchRow fakeScreenOffModeRow;
     private final UiTheme.SwitchRow preferHevcRow;
     private final UiTheme.SwitchRow preserveHostDensityRow;
+    private final UiTheme.NavRow mapDisplayScaleRow;
     private final UiTheme.SwitchRow amapUcarModeRow;
+    private final UiTheme.NavRow landscapeRow;
     private final UiTheme.SwitchRow clusterMapAltScreenRow;
+    private final View clusterNavCardOnlyDivider;
     private final UiTheme.SwitchRow clusterNavCardOnlyRow;
-    private final UiTheme.SwitchRow altScreenStripSpsPpsRow;
+    private final View clusterCropOffsetDivider;
+    private final UiTheme.NavRow clusterCropOffsetRow;
+    private static final int[] CLUSTER_CROP_OFFSET_STEPS = new int[] { -12, -8, -4, 0, 4, 8, 12 };
+    private static final String[] CLUSTER_CROP_OFFSET_LABELS = new String[] {
+        "向左 -6%", "向左 -4%", "向左 -2%", "居中默认（0%）", "向右 +2%", "向右 +4%", "向右 +6%"
+    };
     private final UiTheme.SwitchRow vehicleGnssInjectRow;
 
+    private boolean displayAdvancedExpanded;
+    private final ImageView displayAdvancedChevron;
+    private final LinearLayout displayAdvancedBody;
+
+    private final View mirrorSectionTitle;
+    private final LinearLayout mirrorCard;
     private boolean mirrorCompatExpanded;
     private final TextView mirrorCompatSubtitle;
     private final ImageView mirrorCompatChevron;
@@ -134,9 +184,22 @@ public final class SettingsTabView extends ScrollView {
     private final UiTheme.SwitchRow wifiAudioRow;
     private final UiTheme.SwitchRow independentNavAudioRow;
     private final UiTheme.SwitchRow carMicUplinkRow;
+    private final UiTheme.NavRow voiceAssistEngineRow;
+    private final UiTheme.SwitchRow videoKnobControlRow;
     private final UiTheme.SwitchRow telephonyCallBridgeRow;
     private final UiTheme.SwitchRow voipCallBridgeRow;
+    private final View voipAppsDivider;
+    private final UiTheme.NavRow voipAppsRow;
     private final UiTheme.SwitchRow btHfpRow;
+    private final UiTheme.NavRow playbackRow;
+    private final View avSyncModeDivider;
+    private final UiTheme.NavRow avSyncModeRow;
+    private final View avSyncDelayDivider;
+    private final UiTheme.NavRow avSyncDelayRow;
+    private boolean audioAdvancedExpanded;
+    private final TextView audioAdvSub;
+    private final ImageView audioAdvancedChevron;
+    private final LinearLayout audioAdvancedBody;
 
     // Appearance subpage rows
     private final UiTheme.M3ListRow themeSystemRow;
@@ -275,7 +338,7 @@ public final class SettingsTabView extends ScrollView {
         // ==================== PAGE 1: DISPLAY ====================
         pageDisplayView = new LinearLayout(host);
         pageDisplayView.setOrientation(LinearLayout.VERTICAL);
-        pageDisplayView.addView(theme.sectionTitle(host, "车机桌面与排版"));
+        pageDisplayView.addView(theme.sectionTitle(host, "画面与布局"));
         LinearLayout dispCard = theme.m3ListCard(host);
 
         vdModeRow = theme.createSwitchRow(
@@ -306,7 +369,7 @@ public final class SettingsTabView extends ScrollView {
         splitModeRow = theme.createSwitchRow(
             host,
             "车机分屏显示（导航 + 音乐卡片）",
-            "左边看导航、右边切歌，需要时可在车机侧栏一键全屏",
+            "默认左侧导航、右侧音乐卡片。宽屏打开音乐或视频后，点侧栏「分屏」可与地图同屏。视频仅限驻车使用。",
             AppPreferences.loadSplitScreenEnabled(host));
         splitModeRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveSplitScreenEnabled(host, checked));
@@ -342,11 +405,9 @@ public final class SettingsTabView extends ScrollView {
         dispCard.addView(autoSplitLaunchRow.root);
         dispCard.addView(theme.divider(host));
         dispCard.addView(displayScaleRow.root);
-        dispCard.addView(theme.divider(host));
-        dispCard.addView(primaryZoomRow.root);
         pageDisplayView.addView(dispCard);
 
-        pageDisplayView.addView(theme.sectionTitle(host, "流畅度、仪表盘与定位"));
+        pageDisplayView.addView(theme.sectionTitle(host, "自动连接、仪表盘与定位"));
         LinearLayout perfCard = theme.m3ListCard(host);
         highFpsRow = theme.createSwitchRow(
             host,
@@ -374,6 +435,14 @@ public final class SettingsTabView extends ScrollView {
         autoConnectBtRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveAutoConnectOnBt(host, checked));
 
+        externalAutomationRow = theme.createSwitchRow(
+            host,
+            "允许外部自动化广播（Tasker）",
+            "默认关闭；开启后允许本机自动化工具发送 ACTION_CONNECT / ACTION_DISCONNECT 控制连接",
+            AppPreferences.loadExternalAutomationEnabled(host));
+        externalAutomationRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveExternalAutomationEnabled(host, checked));
+
         autoResumeMusicRow = theme.createSwitchRow(
             host,
             "联机自动续播音乐",
@@ -381,6 +450,27 @@ public final class SettingsTabView extends ScrollView {
             AppPreferences.loadAutoResumeMusic(host));
         autoResumeMusicRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveAutoResumeMusic(host, checked));
+
+        autoJumpCarPlayRow = theme.createSwitchRow(
+            host,
+            "连上后自动跳转 CarPlay（实验）",
+            "默认关闭：开启后连接成功自动发送主屏接管指令（不触发宝马弹回）；部分车机需手动点 CarPlay 图标时可尝试开启",
+            AppPreferences.loadAutoJumpToCarPlay(host));
+        autoJumpCarPlayRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveAutoJumpToCarPlay(host, checked));
+
+        fakeScreenOffModeRow = theme.createSwitchRow(
+            host,
+            "纯黑 OLED 假息屏模式（防闪屏与变暗）",
+            "部分机型始终使用支持双击恢复的黑屏模式（需启用无障碍）。其他手机可开启此项，用黑屏遮罩替代硬件熄屏。",
+            AppPreferences.loadFakeScreenOffMode(host));
+        fakeScreenOffModeRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveFakeScreenOffMode(host, checked));
+        if (HeadlessScreenState.requiresTouchBlanking(Build.MANUFACTURER)) {
+            fakeScreenOffModeRow.toggle.setChecked(true);
+            fakeScreenOffModeRow.toggle.setEnabled(false);
+            fakeScreenOffModeRow.subtitleView.setText("本机已自动使用黑屏遮罩，双击手机屏幕恢复（需启用无障碍）");
+        }
 
         preferHevcRow = theme.createSwitchRow(
             host,
@@ -393,10 +483,29 @@ public final class SettingsTabView extends ScrollView {
         preserveHostDensityRow = theme.createSwitchRow(
             host,
             "原生 DPI 防断导航（无缝切回手机）",
-            "默认开启：车机虚拟屏保持与手机同 DPI，手机点开高德或断连不断导航；如需更低发热可关闭切回低温模式，或将手机系统分辨率调低一档",
+            "默认开启：保持与手机同 DPI，手机高德开导航切车机或断连不断导航；如需调小高德字体，请在下方「地图视野与字号」选择适中或紧凑",
             AppPreferences.loadPreserveHostDensity(host));
-        preserveHostDensityRow.toggle.setOnCheckedChangeListener((b, checked) ->
-            AppPreferences.savePreserveHostDensity(host, checked));
+        preserveHostDensityRow.toggle.setOnCheckedChangeListener((b, checked) -> {
+            AppPreferences.savePreserveHostDensity(host, checked);
+            refresh();
+        });
+
+        mapDisplayScaleRow = theme.createNavRow(
+            host,
+            "地图视野与字号",
+            "在保持不断导航的前提下，调整主屏高德/百度地图的字体大小与视野范围",
+            MAP_DISPLAY_SCALES[AppPreferences.loadMapDisplayScale(host)],
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            () -> BottomSheetDialogHelper.showSingleChoice(
+                host, theme, "地图视野与字号",
+                "仅在开启「原生 DPI 防断导航」时生效，重连后应用",
+                MAP_DISPLAY_SCALE_PICKER_LABELS,
+                AppPreferences.loadMapDisplayScale(host),
+                which -> {
+                    AppPreferences.saveMapDisplayScale(host, which);
+                    refresh();
+                }));
 
         amapUcarModeRow = theme.createSwitchRow(
             host,
@@ -406,32 +515,56 @@ public final class SettingsTabView extends ScrollView {
         amapUcarModeRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveAmapUcarMode(host, checked));
 
+        landscapeRow = theme.createNavRow(host, "B 站横屏策略",
+            "智能模式在手机竖屏详情页迁移时可能重启应用，播放进度可能丢失",
+            LANDSCAPE_MODES[AppPreferences.landscapeMode(host)], theme.primaryContainer, theme.onPrimaryContainer,
+            () -> BottomSheetDialogHelper.showSingleChoice(host, theme, "B 站横屏策略",
+                "优先横屏可能重新启动手机上的播放页", LANDSCAPE_MODES, AppPreferences.landscapeMode(host),
+                which -> {
+                    AppPreferences.saveLandscapeMode(host, which);
+                    refresh();
+                }));
+
         clusterMapAltScreenRow = theme.createSwitchRow(
             host,
             "同步地图到汽车仪表盘",
             "主屏导航时同步路线到宝马仪表盘，默认关闭保稳定",
             AppPreferences.loadClusterMapAltScreen(host),
             true);
-        clusterMapAltScreenRow.toggle.setOnCheckedChangeListener((b, checked) ->
-            AppPreferences.saveClusterMapAltScreen(host, checked));
+        clusterMapAltScreenRow.toggle.setOnCheckedChangeListener((b, checked) -> {
+            AppPreferences.saveClusterMapAltScreen(host, checked);
+            refresh();
+        });
 
+        clusterNavCardOnlyDivider = theme.divider(host);
         clusterNavCardOnlyRow = theme.createSwitchRow(
             host,
             "仪表盘使用精简导航卡片（省电）",
             "开启后始终显示转向/车道/红绿灯卡片；关闭后高德时显示实时地图、切应用时自动切卡片",
             AppPreferences.loadClusterNavCardOnly(host),
             true);
-        clusterNavCardOnlyRow.toggle.setOnCheckedChangeListener((b, checked) ->
-            AppPreferences.saveClusterNavCardOnly(host, checked));
+        clusterNavCardOnlyRow.toggle.setOnCheckedChangeListener((b, checked) -> {
+            AppPreferences.saveClusterNavCardOnly(host, checked);
+            refresh();
+        });
 
-        altScreenStripSpsPpsRow = theme.createSwitchRow(
+        clusterCropOffsetDivider = theme.divider(host);
+        clusterCropOffsetRow = theme.createNavRow(
             host,
-            "仪表盘副屏过滤内联 SPS/PPS",
-            "副屏黑屏对照诊断开关：默认关闭（保留内联 SPS/PPS，兼容宝马仪表盘），仅排查异常车机时开启",
-            AppPreferences.loadAltScreenStripSpsPps(host),
-            true);
-        altScreenStripSpsPpsRow.toggle.setOnCheckedChangeListener((b, checked) ->
-            AppPreferences.saveAltScreenStripSpsPps(host, checked));
+            "仪表盘车标水平微调",
+            "实车车标偏左或偏右时可实时微调（默认居中 0%）",
+            formatClusterCropOffsetBadge(AppPreferences.loadClusterCropOffsetSteps(host)),
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            () -> BottomSheetDialogHelper.showSingleChoice(
+                host, theme, "仪表盘车标水平微调",
+                "向右偏移可将车标往右拉，向左偏移可将车标往左拉（0.5% 步进）",
+                CLUSTER_CROP_OFFSET_LABELS,
+                findClusterCropOffsetIndex(AppPreferences.loadClusterCropOffsetSteps(host)),
+                which -> {
+                    AppPreferences.saveClusterCropOffsetSteps(host, CLUSTER_CROP_OFFSET_STEPS[which]);
+                    refresh();
+                }));
 
         vehicleGnssInjectRow = theme.createSwitchRow(
             host,
@@ -442,31 +575,76 @@ public final class SettingsTabView extends ScrollView {
         vehicleGnssInjectRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveVehicleGnssInjection(host, checked));
 
-        perfCard.addView(highFpsRow.root);
-        perfCard.addView(theme.divider(host));
-        perfCard.addView(adaptiveFpsRow.root);
-        perfCard.addView(theme.divider(host));
         perfCard.addView(autoConnectBtRow.root);
         perfCard.addView(theme.divider(host));
         perfCard.addView(autoResumeMusicRow.root);
         perfCard.addView(theme.divider(host));
-        perfCard.addView(preferHevcRow.root);
-        perfCard.addView(theme.divider(host));
-        perfCard.addView(preserveHostDensityRow.root);
-        perfCard.addView(theme.divider(host));
-        perfCard.addView(amapUcarModeRow.root);
+        perfCard.addView(autoJumpCarPlayRow.root);
         perfCard.addView(theme.divider(host));
         perfCard.addView(clusterMapAltScreenRow.root);
-        perfCard.addView(theme.divider(host));
+        perfCard.addView(clusterNavCardOnlyDivider);
         perfCard.addView(clusterNavCardOnlyRow.root);
-        perfCard.addView(theme.divider(host));
-        perfCard.addView(altScreenStripSpsPpsRow.root);
+        perfCard.addView(clusterCropOffsetDivider);
+        perfCard.addView(clusterCropOffsetRow.root);
         perfCard.addView(theme.divider(host));
         perfCard.addView(vehicleGnssInjectRow.root);
         pageDisplayView.addView(perfCard);
 
-        pageDisplayView.addView(theme.sectionTitle(host, "直接投屏兼容设置"));
-        LinearLayout mirrorCard = theme.m3ListCard(host);
+        pageDisplayView.addView(theme.sectionTitle(host, "高级选项"));
+        LinearLayout displayAdvancedCard = theme.m3ListCard(host);
+        LinearLayout displayAdvHeader = new LinearLayout(host);
+        displayAdvHeader.setOrientation(LinearLayout.HORIZONTAL);
+        displayAdvHeader.setGravity(Gravity.CENTER_VERTICAL);
+        displayAdvHeader.setMinimumHeight(UiTheme.dp(host, 50));
+        displayAdvHeader.setPadding(UiTheme.dp(host, 8), UiTheme.dp(host, 8), UiTheme.dp(host, 8), UiTheme.dp(host, 8));
+        displayAdvHeader.setBackground(theme.rippleBg(host, Color.TRANSPARENT, Color.TRANSPARENT, 0, 14));
+
+        LinearLayout daTexts = new LinearLayout(host);
+        daTexts.setOrientation(LinearLayout.VERTICAL);
+        daTexts.addView(theme.label(host, "高级显示选项", 15, theme.textPrimary, 600));
+        TextView daSub = theme.label(host, "画面缩放、高帧率、编解码与特殊兼容（一般保持默认即可）", 12, theme.textSecondary, 400);
+        daSub.setPadding(0, UiTheme.dp(host, 2), 0, 0);
+        daTexts.addView(daSub);
+        displayAdvHeader.addView(daTexts, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        displayAdvancedChevron = new ImageView(host);
+        displayAdvancedChevron.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        displayAdvHeader.addView(displayAdvancedChevron, new LinearLayout.LayoutParams(
+            UiTheme.dp(host, 20), UiTheme.dp(host, 20)));
+        displayAdvHeader.setOnClickListener(v -> {
+            displayAdvancedExpanded = !displayAdvancedExpanded;
+            updateAdvancedVisibility();
+        });
+        displayAdvancedCard.addView(displayAdvHeader);
+
+        displayAdvancedBody = new LinearLayout(host);
+        displayAdvancedBody.setOrientation(LinearLayout.VERTICAL);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(primaryZoomRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(highFpsRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(adaptiveFpsRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(preferHevcRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(preserveHostDensityRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(mapDisplayScaleRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(amapUcarModeRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(landscapeRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(fakeScreenOffModeRow.root);
+        displayAdvancedBody.addView(theme.divider(host));
+        displayAdvancedBody.addView(externalAutomationRow.root);
+        displayAdvancedCard.addView(displayAdvancedBody);
+        pageDisplayView.addView(displayAdvancedCard);
+
+        mirrorSectionTitle = theme.sectionTitle(host, "直接投屏兼容设置");
+        pageDisplayView.addView(mirrorSectionTitle);
+        mirrorCard = theme.m3ListCard(host);
         LinearLayout mirrorHeader = new LinearLayout(host);
         mirrorHeader.setOrientation(LinearLayout.HORIZONTAL);
         mirrorHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -557,6 +735,33 @@ public final class SettingsTabView extends ScrollView {
         carMicUplinkRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.saveCarMicUplink(host, checked));
 
+        voiceAssistEngineRow = theme.createNavRow(
+            host,
+            "方向盘语音键唤醒目标",
+            "选择按方向盘语音键时唤醒系统语音助手还是直唤高德地图语音（未安装高德时自动回退系统助手）",
+            VOICE_ENGINES[AppPreferences.loadVoiceAssistEngine(host)],
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            () -> BottomSheetDialogHelper.showSingleChoice(
+                host,
+                theme,
+                "方向盘语音键唤醒目标",
+                "选择按方向盘语音键后的默认响应应用",
+                VOICE_ENGINES,
+                AppPreferences.loadVoiceAssistEngine(host),
+                which -> {
+                    AppPreferences.saveVoiceAssistEngine(host, which);
+                    refresh();
+                }));
+
+        videoKnobControlRow = theme.createSwitchRow(
+            host,
+            "视频播放旋钮快进/暂停",
+            "看 B 站等视频播放时，旋钮旋转快进/快退 15 秒、短按播放/暂停；未播放时保持正常滚动",
+            AppPreferences.loadVideoKnobControl(host));
+        videoKnobControlRow.toggle.setOnCheckedChangeListener((b, checked) ->
+            AppPreferences.saveVideoKnobControl(host, checked));
+
         telephonyCallBridgeRow = theme.createSwitchRow(
             host,
             "车机音响接听运营商电话（实验）",
@@ -569,18 +774,39 @@ public final class SettingsTabView extends ScrollView {
             AppPreferences.saveTelephonyCallBridge(host, checked));
 
         if (CarBridgeEdition.supportsVoipDuplexCallBridge()) {
+            boolean voipOsSupported = VoipCallAudioPolicy.supportsVoipDuplexRedirect(Build.VERSION.SDK_INT);
             voipCallBridgeRow = theme.createSwitchRow(
                 host,
                 "车机音响接听微信语音",
-                "Android 17+ 微信语音通话自动双向走车机扬声器与车顶麦",
-                AppPreferences.loadVoipCallBridge(host),
+                voipOsSupported
+                    ? "Android 17+ 微信语音通话自动双向走车机扬声器与车顶麦"
+                    : "需 Android 17 及以上生效；当前系统微信通话时已自动停用混音防回声（优先走原车蓝牙免提或手机本机）",
+                voipOsSupported && AppPreferences.loadVoipCallBridge(host),
                 true);
             voipCallBridgeRow.toggle.setOnCheckedChangeListener((b, checked) -> {
+                if (!VoipCallAudioPolicy.supportsVoipDuplexRedirect(Build.VERSION.SDK_INT)) {
+                    return;
+                }
                 AppPreferences.saveVoipCallBridge(host, checked);
                 dev.carbridge.probe.data.CarPlayTelephonyBridge.refreshVoipConfig(host);
+                refresh();
             });
+            if (!voipOsSupported) {
+                voipCallBridgeRow.toggle.setEnabled(false);
+            }
+            voipAppsDivider = theme.divider(host);
+            voipAppsRow = theme.createNavRow(
+                host,
+                "支持车机通话的语音应用",
+                "可按需勾选需要双向走车机扬声器与车顶麦的 VoIP 应用",
+                formatVoipAppsBadge(AppPreferences.loadEnabledVoipPackages(host)),
+                theme.primaryContainer,
+                theme.onPrimaryContainer,
+                this::showVoipAppsPicker);
         } else {
             voipCallBridgeRow = null;
+            voipAppsDivider = null;
+            voipAppsRow = null;
         }
 
         btHfpRow = theme.createSwitchRow(
@@ -591,20 +817,92 @@ public final class SettingsTabView extends ScrollView {
         btHfpRow.toggle.setOnCheckedChangeListener((b, checked) ->
             AppPreferences.savePreserveBtAudio(host, checked));
 
+        playbackRow = theme.createNavRow(host, "音频播放模式",
+            "听歌/导航用高音质立体声，看视频自动切低延迟防音画不同步",
+            AUDIO_MODES[AppPreferences.playbackMode(host)], theme.primaryContainer, theme.onPrimaryContainer,
+            () -> BottomSheetDialogHelper.showSingleChoice(host, theme, "音频播放模式",
+                "高音质立体声看视频易出现约 200~350ms 音画不同步，需配合下方画面补偿；仅听歌/导航可选高音质立体声，常看视频推荐视频低延迟",
+                AUDIO_MODE_PICKER_LABELS, AppPreferences.playbackMode(host), which -> {
+                    AppPreferences.savePlaybackMode(host, which);
+                    refresh();
+                }));
+
         audioCard.addView(wifiAudioRow.root);
+        audioCard.addView(theme.divider(host));
+        audioCard.addView(playbackRow.root);
         audioCard.addView(theme.divider(host));
         audioCard.addView(independentNavAudioRow.root);
         audioCard.addView(theme.divider(host));
-        audioCard.addView(carMicUplinkRow.root);
+        audioCard.addView(voiceAssistEngineRow.root);
         audioCard.addView(theme.divider(host));
         audioCard.addView(telephonyCallBridgeRow.root);
-        audioCard.addView(theme.divider(host));
         if (voipCallBridgeRow != null) {
-            audioCard.addView(voipCallBridgeRow.root);
             audioCard.addView(theme.divider(host));
+            audioCard.addView(voipCallBridgeRow.root);
+            if (voipAppsRow != null && voipAppsDivider != null) {
+                audioCard.addView(voipAppsDivider);
+                audioCard.addView(voipAppsRow.root);
+            }
         }
-        audioCard.addView(btHfpRow.root);
         pageAudioView.addView(audioCard);
+
+        pageAudioView.addView(theme.sectionTitle(host, "高级选项"));
+        LinearLayout audioAdvancedCard = theme.m3ListCard(host);
+        LinearLayout audioAdvHeader = new LinearLayout(host);
+        audioAdvHeader.setOrientation(LinearLayout.HORIZONTAL);
+        audioAdvHeader.setGravity(Gravity.CENTER_VERTICAL);
+        audioAdvHeader.setMinimumHeight(UiTheme.dp(host, 50));
+        audioAdvHeader.setPadding(UiTheme.dp(host, 8), UiTheme.dp(host, 8), UiTheme.dp(host, 8), UiTheme.dp(host, 8));
+        audioAdvHeader.setBackground(theme.rippleBg(host, Color.TRANSPARENT, Color.TRANSPARENT, 0, 14));
+
+        LinearLayout aaTexts = new LinearLayout(host);
+        aaTexts.setOrientation(LinearLayout.VERTICAL);
+        aaTexts.addView(theme.label(host, "高级音频与音画同步", 15, theme.textPrimary, 600));
+        audioAdvSub = theme.label(host, "音画补偿、旋钮快进、方向盘麦与蓝牙免提（一般保持默认）", 12, theme.textSecondary, 400);
+        audioAdvSub.setPadding(0, UiTheme.dp(host, 2), 0, 0);
+        aaTexts.addView(audioAdvSub);
+        audioAdvHeader.addView(aaTexts, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        audioAdvancedChevron = new ImageView(host);
+        audioAdvancedChevron.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        audioAdvHeader.addView(audioAdvancedChevron, new LinearLayout.LayoutParams(
+            UiTheme.dp(host, 20), UiTheme.dp(host, 20)));
+        audioAdvHeader.setOnClickListener(v -> {
+            audioAdvancedExpanded = !audioAdvancedExpanded;
+            updateAdvancedVisibility();
+        });
+        audioAdvancedCard.addView(audioAdvHeader);
+
+        audioAdvancedBody = new LinearLayout(host);
+        audioAdvancedBody.setOrientation(LinearLayout.VERTICAL);
+        avSyncModeDivider = theme.divider(host);
+        avSyncModeRow = theme.createNavRow(
+            host,
+            "视频音画同步模式（兜底补偿）",
+            "仅在车机不支持低延迟热切换或关闭自动切换时启用固定画面延迟，避免视频变速与丢帧",
+            formatAvSyncModeBadge(AppPreferences.loadAvSyncMode(host)),
+            theme.primaryContainer, theme.onPrimaryContainer,
+            this::showAvSyncModePicker);
+        avSyncDelayDivider = theme.divider(host);
+        avSyncDelayRow = theme.createNavRow(
+            host,
+            "音画同步补偿（毫秒）",
+            "声音比画面慢时调大，声音比画面快时调小（播放视频时可实时调节，无需重连）",
+            AppPreferences.loadAvSyncVideoDelayMs(host) + " ms",
+            theme.primaryContainer, theme.onPrimaryContainer,
+            this::showAvSyncDelayPicker);
+        audioAdvancedBody.addView(avSyncModeDivider);
+        audioAdvancedBody.addView(avSyncModeRow.root);
+        audioAdvancedBody.addView(avSyncDelayDivider);
+        audioAdvancedBody.addView(avSyncDelayRow.root);
+        audioAdvancedBody.addView(theme.divider(host));
+        audioAdvancedBody.addView(videoKnobControlRow.root);
+        audioAdvancedBody.addView(theme.divider(host));
+        audioAdvancedBody.addView(carMicUplinkRow.root);
+        audioAdvancedBody.addView(theme.divider(host));
+        audioAdvancedBody.addView(btHfpRow.root);
+        audioAdvancedCard.addView(audioAdvancedBody);
+        pageAudioView.addView(audioAdvancedCard);
         root.addView(pageAudioView);
 
         // ==================== PAGE 3: APPEARANCE ====================
@@ -910,13 +1208,33 @@ public final class SettingsTabView extends ScrollView {
         }
     }
 
+    private void updateAdvancedVisibility() {
+        displayAdvancedBody.setVisibility(displayAdvancedExpanded ? VISIBLE : GONE);
+        displayAdvancedChevron.setImageDrawable(CarBridgeIcons.create(
+            host,
+            displayAdvancedExpanded ? CarBridgeIcons.Kind.CHEVRON_UP : CarBridgeIcons.Kind.CHEVRON_DOWN,
+            18, theme.textSecondary));
+        audioAdvancedBody.setVisibility(audioAdvancedExpanded ? VISIBLE : GONE);
+        audioAdvancedChevron.setImageDrawable(CarBridgeIcons.create(
+            host,
+            audioAdvancedExpanded ? CarBridgeIcons.Kind.CHEVRON_UP : CarBridgeIcons.Kind.CHEVRON_DOWN,
+            18, theme.textSecondary));
+    }
+
     private void updateMirrorCompatVisibility() {
+        boolean vdOn = CarDisplayController.isVirtualDisplayModeEnabled();
+        boolean devUnlocked = AppPreferences.isDeveloperModeEnabled(host);
+        boolean showMirrorSection = !vdOn || devUnlocked;
+        mirrorSectionTitle.setVisibility(showMirrorSection ? VISIBLE : GONE);
+        mirrorCard.setVisibility(showMirrorSection ? VISIBLE : GONE);
+        if (!showMirrorSection) {
+            return;
+        }
         mirrorCompatBody.setVisibility(mirrorCompatExpanded ? VISIBLE : GONE);
         mirrorCompatChevron.setImageDrawable(CarBridgeIcons.create(
             host,
             mirrorCompatExpanded ? CarBridgeIcons.Kind.CHEVRON_UP : CarBridgeIcons.Kind.CHEVRON_DOWN,
             18, theme.textSecondary));
-        boolean vdOn = CarDisplayController.isVirtualDisplayModeEnabled();
         mirrorCompatSubtitle.setText(vdOn
             ? (mirrorCompatExpanded ? "当前使用独立车机屏，以下仅在改用直接投屏时生效" : "当前使用独立车机屏，通常无需调整")
             : "当前处于直接投屏模式，以下选项正在生效");
@@ -933,30 +1251,99 @@ public final class SettingsTabView extends ScrollView {
         highFpsRow.toggle.setEnabled(idle);
         adaptiveFpsRow.toggle.setEnabled(idle);
         autoConnectBtRow.toggle.setEnabled(true);
+        externalAutomationRow.toggle.setEnabled(true);
         autoResumeMusicRow.toggle.setEnabled(true);
+        autoJumpCarPlayRow.toggle.setEnabled(true);
+        fakeScreenOffModeRow.toggle.setEnabled(!HeadlessScreenState.requiresTouchBlanking(Build.MANUFACTURER));
         preferHevcRow.toggle.setEnabled(idle);
         preserveHostDensityRow.toggle.setEnabled(idle);
+        boolean hostDpiOn = AppPreferences.loadPreserveHostDensity(host);
+        mapDisplayScaleRow.valueBadge.setText(MAP_DISPLAY_SCALES[AppPreferences.loadMapDisplayScale(host)]);
+        mapDisplayScaleRow.root.setEnabled(idle && hostDpiOn);
+        mapDisplayScaleRow.root.setAlpha(hostDpiOn ? 1.0f : 0.45f);
         amapUcarModeRow.toggle.setEnabled(idle);
+        landscapeRow.valueBadge.setText(LANDSCAPE_MODES[AppPreferences.landscapeMode(host)]);
         clusterMapAltScreenRow.toggle.setEnabled(idle);
         clusterNavCardOnlyRow.toggle.setEnabled(idle);
-        altScreenStripSpsPpsRow.toggle.setEnabled(idle);
         vehicleGnssInjectRow.toggle.setEnabled(idle);
         forceLandscapeRow.toggle.setEnabled(idle);
         mirrorPhoneRow.toggle.setEnabled(idle);
         wifiAudioRow.toggle.setEnabled(idle);
         independentNavAudioRow.toggle.setEnabled(idle);
         carMicUplinkRow.toggle.setEnabled(idle);
+        voiceAssistEngineRow.valueBadge.setText(VOICE_ENGINES[AppPreferences.loadVoiceAssistEngine(host)]);
+        videoKnobControlRow.toggle.setEnabled(true);
         telephonyCallBridgeRow.toggle.setEnabled(idle);
+        boolean voipOsSupported = VoipCallAudioPolicy.supportsVoipDuplexRedirect(Build.VERSION.SDK_INT);
         if (voipCallBridgeRow != null) {
-            voipCallBridgeRow.toggle.setEnabled(idle);
+            voipCallBridgeRow.toggle.setEnabled(idle && voipOsSupported);
+        }
+        if (voipAppsRow != null) {
+            voipAppsRow.root.setEnabled(idle && voipOsSupported);
+            voipAppsRow.valueBadge.setText(formatVoipAppsBadge(AppPreferences.loadEnabledVoipPackages(host)));
         }
         btHfpRow.toggle.setEnabled(idle);
+        int pbMode = AppPreferences.playbackMode(host);
+        int syncMode = AppPreferences.loadAvSyncMode(host);
+        int syncMs = AppPreferences.loadAvSyncVideoDelayMs(host);
+        playbackRow.root.setEnabled(idle);
+        playbackRow.valueBadge.setText(AUDIO_MODES[pbMode]);
+        if (pbMode == 2) {
+            playbackRow.subtitleView.setText("全程单声道低延迟（会降低音乐音质）；画面零延迟直出，下方音画同步补偿已自动停用");
+            avSyncModeDivider.setVisibility(View.GONE);
+            avSyncModeRow.root.setVisibility(View.GONE);
+            avSyncDelayDivider.setVisibility(View.GONE);
+            avSyncDelayRow.root.setVisibility(View.GONE);
+            audioAdvSub.setText("全程低延迟无需音画补偿；内含旋钮快进、方向盘麦与蓝牙免提");
+        } else if (pbMode == 0) {
+            playbackRow.subtitleView.setText(syncMode == VideoSyncDelayBuffer.MODE_OFF || syncMs <= 0
+                ? "全程立体声，看视频存在约 200~350ms 音画延迟风险（当前未开启下方画面补偿）"
+                : ("全程立体声；看视频有约 200~350ms 音频缓冲，已联动下方画面补偿（"
+                    + formatAvSyncModeBadge(syncMode) + " · " + syncMs + " ms）"));
+            avSyncModeDivider.setVisibility(View.VISIBLE);
+            avSyncModeRow.root.setVisibility(View.VISIBLE);
+            avSyncModeRow.subtitleView.setText("已联动高音质立体声：看视频时通过延迟画面对齐声音（导航保持零延迟）");
+            boolean showDelay = syncMode != VideoSyncDelayBuffer.MODE_OFF;
+            avSyncDelayDivider.setVisibility(showDelay ? View.VISIBLE : View.GONE);
+            avSyncDelayRow.root.setVisibility(showDelay ? View.VISIBLE : View.GONE);
+            audioAdvSub.setText("已联动立体声音画补偿（"
+                + (showDelay ? (syncMs + " ms") : "未开启") + "），及旋钮快进、方向盘麦与蓝牙免提");
+        } else {
+            playbackRow.subtitleView.setText("听歌/导航用高音质立体声，看视频自动切低延迟防音画不同步（车机不支持低延迟时才启用下方兜底补偿）");
+            avSyncModeDivider.setVisibility(View.VISIBLE);
+            avSyncModeRow.root.setVisibility(View.VISIBLE);
+            avSyncModeRow.subtitleView.setText("当前已选视频低延迟：仅车机不支持低延迟通道时才自动启用此兜底画面补偿");
+            boolean showDelay = syncMode != VideoSyncDelayBuffer.MODE_OFF;
+            avSyncDelayDivider.setVisibility(showDelay ? View.VISIBLE : View.GONE);
+            avSyncDelayRow.root.setVisibility(showDelay ? View.VISIBLE : View.GONE);
+            audioAdvSub.setText("视频低延迟兜底补偿、旋钮快进、方向盘麦与蓝牙免提（一般保持默认）");
+        }
 
+        updateAdvancedVisibility();
         updateMirrorCompatVisibility();
+
+        boolean devUnlocked = AppPreferences.isDeveloperModeEnabled(host);
+        boolean clusterMapOn = AppPreferences.loadClusterMapAltScreen(host);
+        boolean clusterCardOnly = AppPreferences.loadClusterNavCardOnly(host);
+        clusterNavCardOnlyDivider.setVisibility(clusterMapOn ? View.VISIBLE : View.GONE);
+        clusterNavCardOnlyRow.root.setVisibility(clusterMapOn ? View.VISIBLE : View.GONE);
+        boolean showCropOffset = clusterMapOn && !clusterCardOnly;
+        clusterCropOffsetDivider.setVisibility(showCropOffset ? View.VISIBLE : View.GONE);
+        clusterCropOffsetRow.root.setVisibility(showCropOffset ? View.VISIBLE : View.GONE);
+        clusterCropOffsetRow.root.setEnabled(idle);
+        clusterCropOffsetRow.valueBadge.setText(
+            formatClusterCropOffsetBadge(AppPreferences.loadClusterCropOffsetSteps(host)));
+        if (voipAppsRow != null && voipAppsDivider != null) {
+            boolean showVoipApps = voipOsSupported && AppPreferences.loadVoipCallBridge(host);
+            voipAppsDivider.setVisibility(showVoipApps ? View.VISIBLE : View.GONE);
+            voipAppsRow.root.setVisibility(showVoipApps ? View.VISIBLE : View.GONE);
+        }
 
         displayScaleRow.valueBadge.setText(formatDisplayScaleBadge(AppPreferences.loadDisplayScaleMode(host)));
         primaryZoomRow.valueBadge.setText(formatPrimaryZoomBadge(AppPreferences.loadPrimaryCardZoom(host)));
         scaleModeRow.valueBadge.setText(SCALE_LABELS[AppPreferences.loadMirrorScaleIndex(host)]);
+        avSyncModeRow.valueBadge.setText(formatAvSyncModeBadge(AppPreferences.loadAvSyncMode(host)));
+        avSyncDelayRow.valueBadge.setText(AppPreferences.loadAvSyncVideoDelayMs(host) + " ms");
 
         // Appearance selection checkmarks
         int themeMode = AppPreferences.loadThemeMode(host);
@@ -1006,7 +1393,6 @@ public final class SettingsTabView extends ScrollView {
         aboutExportLogRow.trailingText.setVisibility(View.VISIBLE);
         aboutExportLogRow.trailingText.setTextColor(idle && hasLog ? theme.primary : theme.textSecondary);
 
-        boolean devUnlocked = AppPreferences.isDeveloperModeEnabled(host);
         aboutDevLabDivider.setVisibility(devUnlocked ? View.VISIBLE : View.GONE);
         aboutDevLabRow.root.setVisibility(devUnlocked ? View.VISIBLE : View.GONE);
     }
@@ -1075,6 +1461,93 @@ public final class SettingsTabView extends ScrollView {
             });
     }
 
+    private static String formatAvSyncModeBadge(int mode) {
+        if (mode == VideoSyncDelayBuffer.MODE_OFF) return "已关闭";
+        if (mode == VideoSyncDelayBuffer.MODE_ALWAYS) return "始终开启";
+        return "视频自动";
+    }
+
+    private static String formatVoipAppsBadge(java.util.Set<String> pkgs) {
+        if (pkgs == null || pkgs.isEmpty()) return "仅微信";
+        String[] known = dev.carbridge.probe.domain.AppCatalog.KNOWN_VOIP_PACKAGES;
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (int i = 0; i < known.length && i < VOIP_APP_LABELS.length; i++) {
+            if (pkgs.contains(known[i])) {
+                if (count > 0) sb.append('、');
+                sb.append(VOIP_APP_LABELS[i]);
+                count++;
+            }
+        }
+        return count == 0 ? "仅微信" : (count <= 2 ? sb.toString() : (count + " 款应用"));
+    }
+
+    private void showVoipAppsPicker() {
+        String[] known = dev.carbridge.probe.domain.AppCatalog.KNOWN_VOIP_PACKAGES;
+        java.util.Set<String> current = AppPreferences.loadEnabledVoipPackages(host);
+        boolean[] checked = new boolean[known.length];
+        for (int i = 0; i < known.length; i++) {
+            checked[i] = current.contains(known[i]);
+        }
+        new android.app.AlertDialog.Builder(host)
+            .setTitle("支持车机通话的语音应用")
+            .setMultiChoiceItems(VOIP_APP_LABELS, checked, (dialog, which, isChecked) -> {
+                checked[which] = isChecked;
+            })
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", (dialog, which) -> {
+                java.util.LinkedHashSet<String> next = new java.util.LinkedHashSet<>();
+                for (int i = 0; i < known.length; i++) {
+                    if (checked[i]) next.add(known[i]);
+                }
+                if (next.isEmpty()) {
+                    next.add(dev.carbridge.probe.domain.AppCatalog.PKG_WECHAT);
+                }
+                AppPreferences.saveEnabledVoipPackages(host, next);
+                dev.carbridge.probe.data.CarPlayTelephonyBridge.refreshVoipConfig(host);
+                refresh();
+            })
+            .show();
+    }
+
+    private void showAvSyncModePicker() {
+        int cur = AppPreferences.loadAvSyncMode(host);
+        int selected = 0;
+        for (int i = 0; i < AV_SYNC_MODE_VALUES.length; i++) {
+            if (AV_SYNC_MODE_VALUES[i] == cur) {
+                selected = i;
+                break;
+            }
+        }
+        BottomSheetDialogHelper.showSingleChoice(
+            host, theme, "视频音画同步模式",
+            "观看 B 站/抖音等视频时延时画面以对齐车机音响，导航与桌面保持零延迟",
+            AV_SYNC_MODE_LABELS, selected, which -> {
+                AppPreferences.saveAvSyncMode(host, AV_SYNC_MODE_VALUES[which]);
+                refresh();
+            });
+    }
+
+    private void showAvSyncDelayPicker() {
+        int cur = AppPreferences.loadAvSyncVideoDelayMs(host);
+        int selected = 3;
+        int bestDiff = Integer.MAX_VALUE;
+        for (int i = 0; i < AV_SYNC_DELAY_VALUES.length; i++) {
+            int diff = Math.abs(AV_SYNC_DELAY_VALUES[i] - cur);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                selected = i;
+            }
+        }
+        BottomSheetDialogHelper.showSingleChoice(
+            host, theme, "音画同步补偿（毫秒）",
+            "声音比画面慢时调大，声音比画面快时调小（支持播放时实时调节）",
+            AV_SYNC_DELAY_LABELS, selected, which -> {
+                AppPreferences.saveAvSyncVideoDelayMs(host, AV_SYNC_DELAY_VALUES[which]);
+                refresh();
+            });
+    }
+
     private boolean isNotificationsEnabled() {
         try {
             if (Build.VERSION.SDK_INT >= 33
@@ -1087,6 +1560,25 @@ public final class SettingsTabView extends ScrollView {
         } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    private static String formatClusterCropOffsetBadge(int steps) {
+        if (steps == 0) return "0%";
+        float pct = steps * 0.5f;
+        return (pct > 0f ? "+" : "") + (pct == Math.rint(pct) ? String.valueOf((int) pct) : String.valueOf(pct)) + "%";
+    }
+
+    private static int findClusterCropOffsetIndex(int steps) {
+        int bestIdx = 3;
+        int bestDist = Integer.MAX_VALUE;
+        for (int i = 0; i < CLUSTER_CROP_OFFSET_STEPS.length; i++) {
+            int d = Math.abs(CLUSTER_CROP_OFFSET_STEPS[i] - steps);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
     }
 
     private boolean isBatteryIgnored() {

@@ -8,11 +8,13 @@ import android.content.SharedPreferences;
 import android.os.SystemClock;
 import dev.carbridge.probe.domain.CarDisplayLayout;
 import dev.carbridge.probe.domain.CarPlayTouchMapper;
+import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.Iap2RouteGuidanceHelper;
 import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.StreamSetupProbe;
 import dev.carbridge.probe.domain.VerifiedChannel;
+import dev.carbridge.probe.domain.VideoSyncDelayBuffer;
 import java.util.Locale;
 
 /**
@@ -33,6 +35,7 @@ public final class AppPreferences {
     private static final String PREF_VEHICLE_WIFI_SSID_PREFIX = "vehicle_wifi_ssid_";
     private static final String PREF_VEHICLE_WIFI_PASS_PREFIX = "vehicle_wifi_pass_";
     private static final String PREF_DEBUG_RTSP_HOST = "debug_rtsp_host";
+    private static final String PREF_COMPACT_APP_DISPLAY = "debug_compact_app_display";
     private static final String PREF_CONTROLLER_BT_MAC = "controller_bt_mac";
     private static final String PREF_CONTROLLER_BT_MAC_AUTO = "controller_bt_mac_auto_v1";
     private static final String PREF_MIRROR_PHONE_SCREEN = "mirror_phone_screen";
@@ -49,16 +52,24 @@ public final class AppPreferences {
     private static final String PREF_VEHICLE_GNSS_INJECTION = "vehicle_gnss_injection_v1";
     private static final String PREF_UI_THEME_MODE = "ui_theme_mode";
     private static final String PREF_DEVELOPER_MODE = "developer_mode_enabled";
-    private static final String PREF_HIGH_FPS_MODE_V2 = "smooth_60fps_v2";
+    private static final String PREF_HIGH_FPS_MODE_V2 = "smooth_60fps_v3";
     private static final String PREF_ADAPTIVE_CRUISE_FPS = "carplay_adaptive_cruise_fps";
     private static final String PREF_AUTO_CONNECT_BT = "carplay_auto_connect_bt_v1";
+    private static final String PREF_EXTERNAL_AUTOMATION = "carplay_external_automation_v1";
     private static final String PREF_AUTO_RESUME_MUSIC = "carplay_auto_resume_music_v1";
     private static final String PREF_LAST_MEDIA_PACKAGE = "carplay_last_media_pkg_v1";
     private static final String PREF_PREFER_HEVC = "prefer_hevc_v1";
     private static final String PREF_CLUSTER_MAP_ALT_SCREEN = "cluster_map_alt_screen_v1";
-    private static final String PREF_CLUSTER_NAV_CARD_ONLY = "cluster_nav_card_only";
-    private static final String PREF_ALT_SCREEN_STRIP_SPS_PPS = "cluster_alt_strip_sps_pps_v2";
+    private static final String PREF_CLUSTER_NAV_CARD_ONLY = "cluster_nav_card_only_v2";
+    private static final String PREF_CLUSTER_CROP_OFFSET_STEPS = "cluster_crop_offset_steps_v1";
+    private static final String PREF_ALT_SCREEN_STRIP_SPS_PPS = "cluster_alt_strip_sps_pps_v3";
     private static final String PREF_INDEPENDENT_NAV_AUDIO = "independent_nav_audio_v1";
+    private static final String PREF_STRICT_AUDIO_ISOLATION = "strict_audio_isolation_v1";
+    private static final String PREF_VOICE_ASSIST_ENGINE = "carplay_voice_assist_engine_v1";
+    private static final String PREF_VIDEO_KNOB_CONTROL = "carplay_video_knob_control_v1";
+    private static final String PREF_VOIP_PACKAGES = "carplay_voip_packages_v1";
+    private static final String PREF_LAST_HEALTH_SUMMARY = "last_session_health_summary_v1";
+    private static final String PREF_LAST_HEALTH_TIME_MS = "last_session_health_time_ms_v1";
     private static final String PREF_CAR_MIC_UPLINK = "car_mic_uplink_v2";
     private static final String PREF_TELEPHONY_CALL_BRIDGE = "carplay_telephony_call_bridge_v1";
     private static final String PREF_VOIP_CALL_BRIDGE = "carplay_voip_call_bridge_v1";
@@ -66,17 +77,35 @@ public final class AppPreferences {
     private static final String PREF_AUTO_LAUNCH_SPLIT = "carplay_auto_launch_split_apps";
     private static final String PREF_CAR_FONT_SCALE = "carplay_font_scale";
     private static final String PREF_PRIMARY_CARD_ZOOM = "carplay_primary_card_zoom";
+    private static final String PREF_AV_SYNC_MODE = "carplay_av_sync_mode_v1";
+    private static final String PREF_AV_SYNC_VIDEO_DELAY_MS = "carplay_av_sync_video_delay_ms_v1";
+    private static final String PREF_LOW_LATENCY_MAIN_AUDIO = "carplay_low_latency_main_audio_v1";
+    private static final String PREF_AUTO_VIDEO_LOW_LATENCY_AUDIO = "carplay_auto_video_low_latency_audio_v1";
+    private static final String PREF_AUTO_JUMP_CARPLAY = "carplay_auto_jump_carplay_v1";
+    private static final String PREF_FAKE_SCREEN_OFF_MODE = "carplay_fake_screen_off_mode_v1";
     private static final String PREF_DISPLAY_SCALE_MODE = "carplay_display_scale_mode_v1";
-    private static final String PREF_PRESERVE_HOST_DENSITY = "carplay_preserve_host_density_v1";
+    private static final String PREF_PRESERVE_HOST_DENSITY = "carplay_preserve_host_density_v3";
+    private static final String PREF_MAP_DISPLAY_SCALE = "carplay_map_display_scale_v1";
     private static final String PREF_AMAP_UCAR_MODE = "carplay_amap_ucar_mode_v1";
+    private static final String PREF_BILIBILI_FORCE_STOP_LANDSCAPE = "carplay_bilibili_force_stop_landscape_v1";
     private static final String PREF_UPDATE_DISMISSED_VERSION = "update_dismissed_version_v1";
     private static final String PREF_UPDATE_LAST_CHECK_MS = "update_last_check_ms_v1";
+    private static final String PREF_DISPLAY_ENGINE_CHECKED_INSTALL = "display_engine_checked_install_v1";
     private static final String PREF_REMOTE_HEADUNIT_PROFILES_JSON = "remote_headunit_profiles_json_v1";
+    private static final String PREF_VEHICLE_GNSS_CACHED_DATUM = "carplay_vehicle_gnss_cached_datum_v1";
 
     private AppPreferences() {}
 
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static long loadDisplayEngineCheckedInstall(Context ctx) {
+        return prefs(ctx).getLong(PREF_DISPLAY_ENGINE_CHECKED_INSTALL, 0L);
+    }
+
+    public static void saveDisplayEngineCheckedInstall(Context ctx, long updatedAtMs) {
+        prefs(ctx).edit().putLong(PREF_DISPLAY_ENGINE_CHECKED_INSTALL, updatedAtMs).apply();
     }
 
     public static void saveLastVerifiedPeer(Context ctx, String address) {
@@ -157,6 +186,14 @@ public final class AppPreferences {
         try {
             prefs(ctx).edit().putString(PREF_HEADUNIT_PROFILE_ID, safe).apply();
         } catch (Exception ignored) {}
+    }
+
+    public static boolean compactAppDisplay(Context ctx) {
+        return ctx != null && isDeveloperModeEnabled(ctx) && prefs(ctx).getBoolean(PREF_COMPACT_APP_DISPLAY, false);
+    }
+
+    public static void saveCompactAppDisplay(Context ctx, boolean compact) {
+        prefs(ctx).edit().putBoolean(PREF_COMPACT_APP_DISPLAY, compact).apply();
     }
 
     public static String loadDebugRtspHost(Context ctx) {
@@ -467,6 +504,25 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static String loadCachedVehicleGnssDatum(Context ctx, String profileId) {
+        if (ctx == null) return "";
+        String key = PREF_VEHICLE_GNSS_CACHED_DATUM + "_" + (profileId != null && !profileId.trim().isEmpty() ? profileId.trim() : "default");
+        try {
+            return prefs(ctx).getString(key, "");
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static void saveCachedVehicleGnssDatum(Context ctx, String profileId, String datumName) {
+        if (ctx == null) return;
+        String key = PREF_VEHICLE_GNSS_CACHED_DATUM + "_" + (profileId != null && !profileId.trim().isEmpty() ? profileId.trim() : "default");
+        String val = (datumName != null) ? datumName.trim() : "";
+        try {
+            prefs(ctx).edit().putString(key, val).apply();
+        } catch (Exception ignored) {}
+    }
+
     public static int loadThemeMode(Context ctx) {
         if (ctx == null) return THEME_SYSTEM;
         try {
@@ -554,11 +610,11 @@ public final class AppPreferences {
     }
 
     public static boolean loadHighFpsMode(Context ctx) {
-        if (ctx == null) return true;
+        if (ctx == null) return false;
         try {
-            return prefs(ctx).getBoolean(PREF_HIGH_FPS_MODE_V2, true);
+            return prefs(ctx).getBoolean(PREF_HIGH_FPS_MODE_V2, false);
         } catch (Exception ignored) {
-            return true;
+            return false;
         }
     }
 
@@ -684,11 +740,11 @@ public final class AppPreferences {
     }
 
     public static boolean loadAltScreenStripSpsPps(Context ctx) {
-        if (ctx == null) return false;
+        if (ctx == null) return true;
         try {
-            return prefs(ctx).getBoolean(PREF_ALT_SCREEN_STRIP_SPS_PPS, false);
+            return prefs(ctx).getBoolean(PREF_ALT_SCREEN_STRIP_SPS_PPS, true);
         } catch (Exception ignored) {
-            return false;
+            return true;
         }
     }
 
@@ -722,11 +778,11 @@ public final class AppPreferences {
     }
 
     public static boolean loadClusterNavCardOnly(Context ctx) {
-        if (ctx == null) return true;
+        if (ctx == null) return false;
         try {
-            return prefs(ctx).getBoolean(PREF_CLUSTER_NAV_CARD_ONLY, true);
+            return prefs(ctx).getBoolean(PREF_CLUSTER_NAV_CARD_ONLY, false);
         } catch (Exception ignored) {
-            return true;
+            return false;
         }
     }
 
@@ -738,10 +794,30 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static int loadClusterCropOffsetSteps(Context ctx) {
+        if (ctx == null) return 0;
+        try {
+            return dev.carbridge.probe.domain.ClusterMapLayout.clampClusterCropOffsetSteps(
+                prefs(ctx).getInt(PREF_CLUSTER_CROP_OFFSET_STEPS, 0));
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    public static void saveClusterCropOffsetSteps(Context ctx, int steps) {
+        if (ctx == null) return;
+        try {
+            int clamped = dev.carbridge.probe.domain.ClusterMapLayout.clampClusterCropOffsetSteps(steps);
+            prefs(ctx).edit().putInt(PREF_CLUSTER_CROP_OFFSET_STEPS, clamped).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
     public static boolean loadIndependentNavAudio(Context ctx) {
         if (ctx == null) return false;
         try {
-            return prefs(ctx).getBoolean(PREF_INDEPENDENT_NAV_AUDIO, false);
+            return prefs(ctx).getBoolean(PREF_INDEPENDENT_NAV_AUDIO, loadHeadunitProfileId(ctx).startsWith("bmw_")
+                || HeadunitProfileRegistry.PROFILE_AUTO.equals(loadHeadunitProfileId(ctx)));
         } catch (Exception ignored) {
             return false;
         }
@@ -753,6 +829,125 @@ public final class AppPreferences {
             prefs(ctx).edit().putBoolean(PREF_INDEPENDENT_NAV_AUDIO, enabled).apply();
             syncRuntimeOptions(ctx);
         } catch (Exception ignored) {}
+    }
+
+    public static boolean loadStrictAudioIsolation(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_STRICT_AUDIO_ISOLATION, false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static void saveStrictAudioIsolation(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_STRICT_AUDIO_ISOLATION, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
+    public static int loadVoiceAssistEngine(Context ctx) {
+        if (ctx == null) return RtspRunState.VOICE_ENGINE_SYSTEM;
+        try {
+            int v = prefs(ctx).getInt(PREF_VOICE_ASSIST_ENGINE, RtspRunState.VOICE_ENGINE_SYSTEM);
+            return v == RtspRunState.VOICE_ENGINE_AMAP
+                ? RtspRunState.VOICE_ENGINE_AMAP : RtspRunState.VOICE_ENGINE_SYSTEM;
+        } catch (Exception ignored) {
+            return RtspRunState.VOICE_ENGINE_SYSTEM;
+        }
+    }
+
+    public static void saveVoiceAssistEngine(Context ctx, int mode) {
+        if (ctx == null) return;
+        int safe = mode == RtspRunState.VOICE_ENGINE_AMAP
+            ? RtspRunState.VOICE_ENGINE_AMAP : RtspRunState.VOICE_ENGINE_SYSTEM;
+        try {
+            prefs(ctx).edit().putInt(PREF_VOICE_ASSIST_ENGINE, safe).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean loadVideoKnobControl(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return prefs(ctx).getBoolean(PREF_VIDEO_KNOB_CONTROL, true);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public static void saveVideoKnobControl(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_VIDEO_KNOB_CONTROL, enabled).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
+    public static java.util.Set<String> loadEnabledVoipPackages(Context ctx) {
+        java.util.LinkedHashSet<String> defaults = new java.util.LinkedHashSet<>();
+        defaults.add(dev.carbridge.probe.domain.AppCatalog.PKG_WECHAT);
+        if (ctx == null) return defaults;
+        try {
+            java.util.Set<String> saved = prefs(ctx).getStringSet(PREF_VOIP_PACKAGES, null);
+            if (saved == null) return defaults;
+            java.util.LinkedHashSet<String> clean = new java.util.LinkedHashSet<>();
+            for (String p : saved) {
+                if (dev.carbridge.probe.domain.AppCatalog.isKnownVoipPackage(p)) {
+                    clean.add(p);
+                }
+            }
+            return clean.isEmpty() ? defaults : clean;
+        } catch (Exception ignored) {
+            return defaults;
+        }
+    }
+
+    public static void saveEnabledVoipPackages(Context ctx, java.util.Set<String> pkgs) {
+        if (ctx == null) return;
+        java.util.LinkedHashSet<String> clean = new java.util.LinkedHashSet<>();
+        if (pkgs != null) {
+            for (String p : pkgs) {
+                if (dev.carbridge.probe.domain.AppCatalog.isKnownVoipPackage(p)) {
+                    clean.add(p);
+                }
+            }
+        }
+        try {
+            prefs(ctx).edit().putStringSet(PREF_VOIP_PACKAGES, clean).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
+    public static void saveLastSessionHealthSummary(Context ctx, String summary, long timeMs) {
+        if (ctx == null || summary == null || summary.trim().isEmpty()) return;
+        try {
+            prefs(ctx).edit()
+                .putString(PREF_LAST_HEALTH_SUMMARY, summary.trim())
+                .putLong(PREF_LAST_HEALTH_TIME_MS, Math.max(0L, timeMs))
+                .apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static String loadLastSessionHealthSummary(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            String v = prefs(ctx).getString(PREF_LAST_HEALTH_SUMMARY, "");
+            return v != null ? v : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static long loadLastSessionHealthTimeMs(Context ctx) {
+        if (ctx == null) return 0L;
+        try {
+            return prefs(ctx).getLong(PREF_LAST_HEALTH_TIME_MS, 0L);
+        } catch (Exception ignored) {
+            return 0L;
+        }
     }
 
     public static boolean loadCarMicUplink(Context ctx) {
@@ -846,6 +1041,27 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static int loadMapDisplayScale(Context ctx) {
+        if (ctx == null) return DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_BALANCED;
+        try {
+            int raw = prefs(ctx).getInt(PREF_MAP_DISPLAY_SCALE, DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_BALANCED);
+            return Math.max(DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_LARGE,
+                Math.min(DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_COMPACT, raw));
+        } catch (Exception ignored) {
+            return DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_BALANCED;
+        }
+    }
+
+    public static void saveMapDisplayScale(Context ctx, int tier) {
+        if (ctx == null) return;
+        int clamped = Math.max(DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_LARGE,
+            Math.min(DaemonRecoveryPolicy.MAP_DISPLAY_SCALE_COMPACT, tier));
+        try {
+            prefs(ctx).edit().putInt(PREF_MAP_DISPLAY_SCALE, clamped).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
     public static boolean loadAmapUcarMode(Context ctx) {
         if (ctx == null) return false;
         try {
@@ -879,6 +1095,22 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static boolean loadExternalAutomationEnabled(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_EXTERNAL_AUTOMATION, false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static void saveExternalAutomationEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_EXTERNAL_AUTOMATION, enabled).apply();
+        } catch (Exception ignored) {}
+    }
+
     public static boolean loadAutoResumeMusic(Context ctx) {
         if (ctx == null) return false;
         try {
@@ -895,6 +1127,138 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static int loadAvSyncMode(Context ctx) {
+        if (ctx == null) return VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO;
+        try {
+            int v = prefs(ctx).getInt(PREF_AV_SYNC_MODE, VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO);
+            if (v != VideoSyncDelayBuffer.MODE_OFF
+                    && v != VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO
+                    && v != VideoSyncDelayBuffer.MODE_ALWAYS) {
+                return VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO;
+            }
+            return v;
+        } catch (Exception ignored) {
+            return VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO;
+        }
+    }
+
+    public static void saveAvSyncMode(Context ctx, int mode) {
+        if (ctx == null) return;
+        int safeMode = (mode == VideoSyncDelayBuffer.MODE_OFF
+            || mode == VideoSyncDelayBuffer.MODE_ALWAYS)
+            ? mode : VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO;
+        try {
+            prefs(ctx).edit().putInt(PREF_AV_SYNC_MODE, safeMode).apply();
+            RtspRunState.avSyncMode = safeMode;
+        } catch (Exception ignored) {}
+    }
+
+    public static int loadAvSyncVideoDelayMs(Context ctx) {
+        if (ctx == null) return VideoSyncDelayBuffer.DEFAULT_VIDEO_DELAY_MS;
+        try {
+            int v = prefs(ctx).getInt(PREF_AV_SYNC_VIDEO_DELAY_MS, VideoSyncDelayBuffer.DEFAULT_VIDEO_DELAY_MS);
+            if (v > VideoSyncDelayBuffer.MAX_VIDEO_DELAY_MS) {
+                v = VideoSyncDelayBuffer.DEFAULT_VIDEO_DELAY_MS;
+                prefs(ctx).edit().putInt(PREF_AV_SYNC_VIDEO_DELAY_MS, v).apply();
+            }
+            return VideoSyncDelayBuffer.clampDelayMs(v);
+        } catch (Exception ignored) {
+            return VideoSyncDelayBuffer.DEFAULT_VIDEO_DELAY_MS;
+        }
+    }
+
+    public static void saveAvSyncVideoDelayMs(Context ctx, int delayMs) {
+        if (ctx == null) return;
+        int clamped = VideoSyncDelayBuffer.clampDelayMs(delayMs);
+        try {
+            prefs(ctx).edit().putInt(PREF_AV_SYNC_VIDEO_DELAY_MS, clamped).apply();
+            RtspRunState.avSyncVideoDelayMs = clamped;
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean loadLowLatencyMainAudio(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_LOW_LATENCY_MAIN_AUDIO, false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static void saveLowLatencyMainAudio(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_LOW_LATENCY_MAIN_AUDIO, enabled).apply();
+            RtspRunState.lowLatencyMainAudioEnabled = enabled;
+        } catch (Exception ignored) {}
+    }
+
+    public static int playbackMode(Context ctx) {
+        if (ctx == null) return 1;
+        if (loadLowLatencyMainAudio(ctx)) return 2;
+        int saved = prefs(ctx).getInt("playback_mode_v903", -1);
+        if (saved >= 0 && saved <= 2) return saved;
+        return 1;
+    }
+
+    public static boolean loadAutoVideoLowLatencyAudio(Context ctx) {
+        return playbackMode(ctx) == 1;
+    }
+
+    public static void savePlaybackMode(Context ctx, int mode) {
+        int safe = (mode >= 0 && mode <= 2) ? mode : 1;
+        prefs(ctx).edit().putInt("playback_mode_v903", safe)
+            .putInt("playback_mode_v838", safe)
+            .putBoolean(PREF_LOW_LATENCY_MAIN_AUDIO, safe == 2)
+            .putBoolean(PREF_AUTO_VIDEO_LOW_LATENCY_AUDIO, safe == 1).apply();
+        RtspRunState.lowLatencyMainAudioEnabled = safe == 2;
+        RtspRunState.autoVideoLowLatencyAudioEnabled = safe == 1;
+    }
+
+    public static boolean loadAutoJumpToCarPlay(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_AUTO_JUMP_CARPLAY, false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static void saveAutoJumpToCarPlay(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_AUTO_JUMP_CARPLAY, enabled).apply();
+            RtspRunState.autoJumpToCarPlayEnabled = enabled;
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean loadFakeScreenOffMode(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return prefs(ctx).getBoolean(PREF_FAKE_SCREEN_OFF_MODE, false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static void saveFakeScreenOffMode(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        try {
+            prefs(ctx).edit().putBoolean(PREF_FAKE_SCREEN_OFF_MODE, enabled).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public static int landscapeMode(Context ctx) {
+        if (ctx == null) return 0;
+        return prefs(ctx).getInt("landscape_mode_v838",
+            prefs(ctx).getBoolean(PREF_BILIBILI_FORCE_STOP_LANDSCAPE, false) ? 2 : 0);
+    }
+
+    public static void saveLandscapeMode(Context ctx, int mode) {
+        prefs(ctx).edit().putInt("landscape_mode_v838", mode).apply();
+        CarDisplayController.setLandscapeMode(mode);
+    }
+
     public static void syncRuntimeOptions(Context ctx) {
         if (ctx == null) return;
         RemoteProfileUpdater.loadCachedProfiles(ctx);
@@ -903,7 +1267,9 @@ public final class AppPreferences {
         StreamSetupProbe.setCarPlayWifiAudioEnabled(loadCarPlayWifiAudio(ctx));
         CarDisplayController.setDisplayScaleMode(loadDisplayScaleMode(ctx));
         CarDisplayController.setPreserveHostDensity(loadPreserveHostDensity(ctx));
+        CarDisplayController.setMapDisplayScaleTier(loadMapDisplayScale(ctx));
         CarDisplayController.setAmapUcarModeEnabled(loadAmapUcarMode(ctx));
+        CarDisplayController.setLandscapeMode(landscapeMode(ctx));
         StreamSetupProbe.setMainSafeAreaListener(CarDisplayController::setMainSafeArea);
         boolean hiFps = loadHighFpsMode(ctx);
         MediaCodecVideoSource.setHighFpsMode(hiFps);
@@ -915,10 +1281,20 @@ public final class AppPreferences {
         boolean cardOnly = loadClusterNavCardOnly(ctx);
         RtspRunState.clusterNavCardOnly = cardOnly;
         CarDisplayController.setClusterCardOnlyMode(cardOnly);
+        CarDisplayController.setClusterCropOffsetSteps(loadClusterCropOffsetSteps(ctx));
         RtspRunState.independentNavAudioEnabled = loadIndependentNavAudio(ctx);
+        RtspRunState.strictAudioIsolationEnabled = loadStrictAudioIsolation(ctx);
+        RtspRunState.voiceAssistEngineMode = loadVoiceAssistEngine(ctx);
+        RtspRunState.videoKnobPlaybackControlEnabled = loadVideoKnobControl(ctx);
+        RtspRunState.enabledVoipPackages = java.util.Collections.unmodifiableSet(loadEnabledVoipPackages(ctx));
         RtspRunState.carMicUplinkEnabled = loadCarMicUplink(ctx);
         RtspRunState.telephonyCallBridgeEnabled = loadTelephonyCallBridge(ctx);
         RtspRunState.voipCallBridgeEnabled = loadVoipCallBridge(ctx);
+        RtspRunState.avSyncMode = loadAvSyncMode(ctx);
+        RtspRunState.avSyncVideoDelayMs = loadAvSyncVideoDelayMs(ctx);
+        RtspRunState.lowLatencyMainAudioEnabled = loadLowLatencyMainAudio(ctx);
+        RtspRunState.autoVideoLowLatencyAudioEnabled = loadAutoVideoLowLatencyAudio(ctx);
+        RtspRunState.autoJumpToCarPlayEnabled = loadAutoJumpToCarPlay(ctx);
         StreamSetupProbe.setNightModeListener(CarDisplayController::setCarNightMode);
         StreamSetupProbe.setConsumerKeyListener(CarDisplayController::dispatchConsumerAction);
         StreamSetupProbe.setVoiceAssistListener(CarDisplayController::dispatchVoiceAssist);

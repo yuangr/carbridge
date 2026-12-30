@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.carbridge.probe" android:versionCode="800" android:versionName="0.8.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.carbridge.probe" android:versionCode="900" android:versionName="0.9.0">
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
@@ -72,7 +72,7 @@
             android:grantUriPermissions="true" />
         <activity
             android:name="dev.carbridge.probe.CarPlayHomeActivity"
-            android:exported="true"
+            android:exported="false"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:screenOrientation="landscape"
@@ -81,7 +81,7 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale" />
         <activity
             android:name="dev.carbridge.probe.CarPlayMediaCardActivity"
-            android:exported="true"
+            android:exported="false"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:screenOrientation="landscape"
@@ -92,6 +92,13 @@
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>
         <activity android:name="dev.carbridge.probe.ui.DeveloperLabActivity" android:exported="false" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale" />
+        <activity
+            android:name="dev.carbridge.probe.ui.FakeScreenOffActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale" />
         <receiver android:name="dev.carbridge.probe.data.AdbPairingReceiver" android:exported="false" />
         <receiver android:name="dev.carbridge.probe.data.CarPlayAutomationReceiver" android:exported="true">
             <intent-filter>

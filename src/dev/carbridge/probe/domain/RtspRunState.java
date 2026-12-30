@@ -102,6 +102,14 @@ public final class RtspRunState {
     final java.util.concurrent.atomic.AtomicBoolean screenGrantRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
+    /**
+     * True once the head unit itself sent requestUI, changeModes(untake/unborrow),
+     * or changeUIContext. Separate from screenGrantRequested so startup auto-jump
+     * post-iAP2 retry remains reachable.
+     */
+    public final java.util.concurrent.atomic.AtomicBoolean carRequestedUiOrGrant =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
     public boolean isScreenGrantRequested() {
         return screenGrantRequested.get();
     }
@@ -133,6 +141,8 @@ public final class RtspRunState {
      */
     public final java.util.concurrent.atomic.AtomicBoolean screenBorrowed =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean videoStreamTornDownByTake =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean pendingUnborrowRefresh =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -148,22 +158,71 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicReference<>(null);
 
     /** True once the tunneled {@code type=130} iAP2 session completes identification/MFi auth. */
-    final java.util.concurrent.atomic.AtomicBoolean iap2TunnelHandshakeDone =
+    public final java.util.concurrent.atomic.AtomicBoolean iap2TunnelHandshakeDone =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /** Ensures {@code hidSetInputMode} arming for hardkey/knob HID devices runs once after video grant. */
     final java.util.concurrent.atomic.AtomicBoolean hidHardKeyArmed =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
-    /** Native CarPlay Wi-Fi media audio state ({@code MainHighAudio type=102}, isolated from video). */
+    /** Native CarPlay Wi-Fi media audio state ({@code MainHighAudio type=102} or opt-in {@code type=100}). */
+    public static volatile boolean lowLatencyMainAudioEnabled = false;
+    /**
+     * When true (default), automatically hot-swaps main audio {@code type=102 <-> type=100}
+     * in-session when entering/leaving known video apps without disconnecting CarPlay.
+     */
+    public static volatile boolean autoVideoLowLatencyAudioEnabled = true;
+    /**
+     * Opt-in (default false): after RECORD/standby when the head unit has not yet granted screen,
+     * sends a single {@code changeModes} Take Screen command to auto-jump into CarPlay.
+     */
+    public static volatile boolean autoJumpToCarPlayEnabled = false;
+    final java.util.concurrent.atomic.AtomicBoolean startupAutoJumpDeferred =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    volatile long startupAutoJumpDeadlineMs = 0L;
+    final java.util.concurrent.atomic.AtomicBoolean startupAutoJumpPostRetrySent =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    volatile long startupAutoJumpCompletedMs = 0L;
+    private volatile boolean startupScreenResolved;
+
+    void cancelStartupAutoJump() {
+        startupScreenResolved = true;
+        startupAutoJumpDeferred.set(false);
+        startupAutoJumpPostRetrySent.set(true);
+    }
+
+    public boolean mayAutoJumpAtStartup() {
+        return !startupScreenResolved && !screenGrantRequested.get() && !grantStreamSetupDone.get();
+    }
+    volatile boolean anyHidInputReceived = false;
     volatile boolean supportsMainHighAudioAac48k = false;
+    volatile int mainHighAudioLatencyMs = -1;
+    public volatile long lowLatencyMainAudioOutputFormats = 0L;
+    volatile int lowLatencyMainAudioLatencyMs = -1;
+    volatile int activeMainAudioStreamType = CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
     volatile boolean carPlayWifiAudioActive = false;
     volatile long activeMainAudioConnId = 0L;
+    public volatile boolean audioHotSwapDisabledForSession = false;
+    volatile long videoAppExitDetectedMs = 0L;
+    volatile long lastAudioHotSwapMs = 0L;
     volatile boolean resumeMainAudioAfterTelephony = false;
     volatile boolean resumeMediaPlaybackAfterTelephony = false;
+    final PostCallRestore postCallRestore = new PostCallRestore();
+
+    boolean callOwnsAudio() {
+        return telephonyActive.get() || telephonySetupRequested.get() || telephonyTeardownPending.get()
+            || alertRingtoneActive.get() || alertRingtoneRequested.get() || alertRingtoneTeardownPending.get();
+    }
     final java.util.concurrent.atomic.AtomicBoolean audioSetupAttempted =
         new java.util.concurrent.atomic.AtomicBoolean(false);
-    final java.util.concurrent.atomic.AtomicBoolean audioPumpStop =
+    public final java.util.concurrent.atomic.AtomicBoolean audioPumpStop =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean mainAudioBorrowedByCar =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public volatile long mainAudioBorrowedSinceMs = 0L;
+    public final java.util.concurrent.atomic.AtomicBoolean mainAudioResyncRequested =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean mainAudioRebuildRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicReference<java.net.Socket> activeAudioTcp =
         new java.util.concurrent.atomic.AtomicReference<>(null);
@@ -176,9 +235,15 @@ public final class RtspRunState {
 
     /** Experimental independent navigation audio channel ({@code type=101}) state. */
     public static volatile boolean independentNavAudioEnabled = false;
+    /** Opt-in strict AudioPolicy exclusion of nav UIDs from main media capture (default false). */
+    public static volatile boolean strictAudioIsolationEnabled = false;
+    public static volatile boolean navSpeechLocalDuckActive = false;
+    volatile boolean navAudioSessionEnabled = false;
     volatile boolean supportsNavAudioType101 = false;
     volatile long navAudioOutputFormats = 0L;
     volatile boolean navAudioActive = false;
+    public volatile long activeNavAudioConnId = 0L;
+    public volatile boolean resumeNavAudioAfterTelephony = false;
     final java.util.concurrent.atomic.AtomicBoolean navAudioSetupAttempted =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicBoolean navAudioPumpStop =
@@ -194,9 +259,36 @@ public final class RtspRunState {
     final java.util.concurrent.atomic.AtomicInteger navDuckRequest =
         new java.util.concurrent.atomic.AtomicInteger(0);
     volatile boolean navDuckCurrentlyDucked = false;
+    volatile long navDuckStartedMs = 0L;
     volatile boolean navDuckSupported = true;
 
+    /** Incoming call synthesized alert ringtone ({@code type=100 audioType=alert}) state. */
+    volatile long alertAudioOutputFormats = 0L;
+    volatile int alertAudioLatencyMs = -1;
+    public final java.util.concurrent.atomic.AtomicBoolean alertRingtoneRequested =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean alertRingtoneActive =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean alertRingtoneTeardownPending =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    volatile long activeAlertConnId = 0L;
+    final java.util.concurrent.atomic.AtomicBoolean alertRingtoneStop =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    final java.util.concurrent.atomic.AtomicReference<java.net.DatagramSocket> activeAlertUdp =
+        new java.util.concurrent.atomic.AtomicReference<>(null);
+    final java.util.concurrent.atomic.AtomicReference<java.net.DatagramSocket> activeAlertControlUdp =
+        new java.util.concurrent.atomic.AtomicReference<>(null);
+    volatile long alertRingtoneStartedElapsedMs = 0L;
+    volatile AudioFrameSource alertRingtoneSource;
+    volatile AudioFrameSource.Factory alertRingtoneSourceFactory;
+
     /** CarPlay head-unit microphone uplink ({@code type=107} / {@code type=100 speechRecognition}) state. */
+    public static final int VOICE_ENGINE_SYSTEM = 0;
+    public static final int VOICE_ENGINE_AMAP = 1;
+    public static volatile int voiceAssistEngineMode = VOICE_ENGINE_SYSTEM;
+    public static volatile boolean videoKnobPlaybackControlEnabled = true;
+    public static volatile java.util.Set<String> enabledVoipPackages =
+        java.util.Collections.singleton(AppCatalog.PKG_WECHAT);
     public static volatile boolean carMicUplinkEnabled = false;
     volatile CarPlayMicProtocol.MicStreamSpec micStreamSpec;
     public final java.util.concurrent.atomic.AtomicBoolean micCaptureRequested =
@@ -222,8 +314,12 @@ public final class RtspRunState {
 
     /** Experimental secondary cluster map ({@code type=111 / altScreen}) state. */
     public static volatile boolean clusterMapAltScreenEnabled = false;
-    public static volatile boolean clusterNavCardOnly = true;
-    public static volatile boolean altScreenStripSpsPps = false;
+    public static volatile boolean clusterNavCardOnly = false;
+    public static volatile boolean altScreenStripSpsPps = true;
+    /** Main-screen ({@code type=110}) video AV-sync delay settings. */
+    public static volatile int avSyncMode = VideoSyncDelayBuffer.MODE_VIDEO_APPS_AUTO;
+    public static volatile int avSyncVideoDelayMs = VideoSyncDelayBuffer.DEFAULT_VIDEO_DELAY_MS;
+    public final VideoSyncDelayBuffer videoSyncDelayBuffer = new VideoSyncDelayBuffer();
     volatile boolean altScreenFeatureNegotiated = false;
     volatile boolean uiContextFeatureNegotiated = false;
     volatile boolean keepAliveSendStatsAsBody = true;
@@ -267,9 +363,53 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenReopenRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenReSuggestPending =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenTeardownPending =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    private boolean persistentClusterMap;
+    public volatile boolean altDisplayIsBmwCluster = false;
+    final java.util.concurrent.atomic.AtomicLong clusterScene = new java.util.concurrent.atomic.AtomicLong();
+
+    public long clusterSceneId() { return clusterScene.get(); }
+
+    public boolean isBmwClusterDisplay() {
+        return ClusterStreamCoordinator.isBmwInstrumentCluster(altDisplayUuid, altDisplayIsBmwCluster);
+    }
+
+    public boolean acceptsClusterSync(long scene, java.util.List<byte[]> units, boolean hevc) {
+        return clusterScene.get() == scene && !altScreenPaused.get()
+            && !altScreenStopRequested.get() && !controlClosed.get()
+            && VideoSyncDelayBuffer.isIdrAccessUnit(units, hevc);
+    }
+
+    public void configureClusterLifecycle(String profileId) {
+        boolean bmwClusterProfile = HeadunitProfileRegistry.PROFILE_BMW_MGU.equals(profileId)
+            || HeadunitProfileRegistry.PROFILE_BMW_ID9.equals(profileId);
+        persistentClusterMap = bmwClusterProfile && isBmwClusterDisplay();
+    }
+
+    public boolean updateClusterNavigation(boolean navigating) {
+        boolean changed = turnByTurnActive.getAndSet(navigating) != navigating;
+        if (!persistentClusterMap) return false;
+        if (changed) {
+            clusterScene.incrementAndGet();
+            if (altScreenActive.get() && altScreenShowUiReceived.get() && !altScreenPaused.get()) {
+                altScreenKeyFrameRequested.set(true);
+            }
+        }
+        return true;
+    }
+
+    volatile boolean altScreenNavEverActive = false;
+    volatile long altScreenNavEndedSinceMs = 0L;
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenClosedByStopUi =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenTornDownOnNavEnd =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenClosedByPeer =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenPeerCloseTeardownPending =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicInteger altScreenReconnectAttempts =
         new java.util.concurrent.atomic.AtomicInteger(0);

@@ -34,9 +34,12 @@ public final class CarDisplayLayout {
     public static final float DEFAULT_CAR_FONT_SCALE = 1.35f;
     public static final float SPLIT_PRIMARY_RATIO = 0.62f;
     public static final float SPLIT_CAR_LARGE_PRIMARY_RATIO = 0.705f;
+    public static final float SPLIT_APP_PRIMARY_RATIO = 0.46f;
+    public static final float MEDIA_ASPECT = 16f / 9f;
     public static final int CARD_MARGIN_PX = 16;
     public static final int CARD_GAP_PX = 16;
     public static final int CARD_CORNER_RADIUS_PX = 24;
+    public static final float APP_PILLARBOX_ASPECT_EPSILON = 0.03f;
 
     public static final int DOCK_SLOT_NONE = -1;
     public static final int DOCK_SLOT_HOME = 0;
@@ -110,6 +113,17 @@ public final class CarDisplayLayout {
     };
 
     private CarDisplayLayout() {}
+
+    public static String parseTopPackageFromDiag(String diagnostic) {
+        if (diagnostic == null || diagnostic.isEmpty()) return "";
+        int topIndex = diagnostic.indexOf("top=");
+        if (topIndex < 0) return "";
+        int start = topIndex + 4;
+        int end = diagnostic.indexOf(' ', start);
+        String component = diagnostic.substring(start, end < 0 ? diagnostic.length() : end).trim();
+        int slash = component.indexOf('/');
+        return slash <= 0 ? "" : component.substring(0, slash);
+    }
 
     /** Layout geometry splitting the head-unit output frame into optional left Dock + VirtualDisplay. */
     public static final class Geometry {
@@ -185,6 +199,96 @@ public final class CarDisplayLayout {
         }
     }
 
+    /** App Display touch inverse-mapping result distinguishing viewport hits from pillarbox margin hits. */
+    public static final class AppTouchPoint {
+        public final float surfaceX;
+        public final float surfaceY;
+        public final boolean insideViewport;
+
+        public AppTouchPoint(float surfaceX, float surfaceY, boolean insideViewport) {
+            this.surfaceX = surfaceX;
+            this.surfaceY = surfaceY;
+            this.insideViewport = insideViewport;
+        }
+    }
+
+    /** Computes a centered, aspect-preserving viewport for an app surface inside a card. */
+    public static CardRect computeAppViewportInCard(CardRect primaryCard, int appSurfaceW, int appSurfaceH) {
+        if (primaryCard == null || primaryCard.width <= 0 || primaryCard.height <= 0
+                || appSurfaceW <= 0 || appSurfaceH <= 0) {
+            return primaryCard;
+        }
+        float cardAspect = primaryCard.width / (float) primaryCard.height;
+        float appAspect = appSurfaceW / (float) appSurfaceH;
+        if (Math.abs(cardAspect - appAspect) > APP_PILLARBOX_ASPECT_EPSILON) {
+            int drawW;
+            int drawH;
+            if (cardAspect > appAspect) {
+                drawH = primaryCard.height;
+                drawW = Math.max(1, Math.min(primaryCard.width, Math.round(drawH * appAspect)) & ~1);
+            } else {
+                drawW = primaryCard.width;
+                drawH = Math.max(1, Math.min(primaryCard.height, Math.round(drawW / appAspect)) & ~1);
+            }
+            int drawX = primaryCard.x + (primaryCard.width - drawW) / 2;
+            int drawY = primaryCard.y + (primaryCard.height - drawH) / 2;
+            return new CardRect(drawX, drawY, drawW, drawH);
+        }
+        return primaryCard;
+    }
+
+    /**
+     * Maps primary-card local touch coordinates {@code (cardLocalX, cardLocalY)} into the dedicated
+     * App Display surface coordinate space, accounting for any centered pillarbox margins.
+     */
+    public static AppTouchPoint mapCardTouchToAppSurface(
+            float cardLocalX,
+            float cardLocalY,
+            CardRect primaryCard,
+            int appSurfaceW,
+            int appSurfaceH,
+            boolean clampToViewport) {
+        return mapCardTouchToAppSurface(cardLocalX, cardLocalY, primaryCard, appSurfaceW, appSurfaceH,
+            clampToViewport, 0.5f, 1f);
+    }
+
+    public static AppTouchPoint mapCardTouchToAppSurface(
+            float cardLocalX,
+            float cardLocalY,
+            CardRect primaryCard,
+            int appSurfaceW,
+            int appSurfaceH,
+            boolean clampToViewport,
+            float zoomCenterU,
+            float zoom) {
+        CardRect vp = computeAppViewportInCard(primaryCard, appSurfaceW, appSurfaceH);
+        if (primaryCard == null || vp == null || vp.width <= 0 || vp.height <= 0
+                || appSurfaceW <= 0 || appSurfaceH <= 0) {
+            return new AppTouchPoint(Math.max(0f, cardLocalX), Math.max(0f, cardLocalY), true);
+        }
+        float relX = cardLocalX - (vp.x - primaryCard.x);
+        float relY = cardLocalY - (vp.y - primaryCard.y);
+        boolean inside = relX >= 0f && relX <= vp.width && relY >= 0f && relY <= vp.height;
+        float clampedX = Math.max(0f, Math.min((float) vp.width, relX));
+        float clampedY = Math.max(0f, Math.min((float) vp.height, relY));
+        float safeZoom = Math.max(1f, zoom);
+        float safeCenterU = Math.max(0.01f, Math.min(0.99f, zoomCenterU));
+        float sx;
+        float sy;
+        if (safeZoom == 1f && safeCenterU == 0.5f) {
+            sx = clampedX * (appSurfaceW / (float) Math.max(1, vp.width));
+            sy = clampedY * (appSurfaceH / (float) Math.max(1, vp.height));
+        } else {
+            float sourceU = ((clampedX / (float) Math.max(1, vp.width) - safeCenterU) / safeZoom) + safeCenterU;
+            float sourceV = ((clampedY / (float) Math.max(1, vp.height) - 0.5f) / safeZoom) + 0.5f;
+            sx = sourceU * appSurfaceW;
+            sy = sourceV * appSurfaceH;
+        }
+        sx = Math.max(0f, Math.min(appSurfaceW - 1f, sx));
+        sy = Math.max(0f, Math.min(appSurfaceH - 1f, sy));
+        return new AppTouchPoint(sx, sy, inside);
+    }
+
     /** Dual-card CarPlay/Coolwalk layout geometry with instant split <-> fullscreen switching. */
     public static final class SplitGeometry {
         public final int outW;
@@ -200,6 +304,7 @@ public final class CarDisplayLayout {
         public final int safeWidth;
         public final int safeHeight;
         public final int displayScaleMode;
+        public final boolean appDisplaySplit;
 
         public SplitGeometry(
                 int outW,
@@ -211,7 +316,7 @@ public final class CarDisplayLayout {
                 CardRect splitSecondaryCard,
                 CardRect fullPrimaryCard) {
             this(outW, outH, dockWidth, dpi, splitMode, splitPrimaryCard, splitSecondaryCard, fullPrimaryCard,
-                0, 0, outW, outH, DISPLAY_SCALE_MODE_TABLET_WIDE);
+                0, 0, outW, outH, DISPLAY_SCALE_MODE_TABLET_WIDE, false);
         }
 
         public SplitGeometry(
@@ -228,6 +333,25 @@ public final class CarDisplayLayout {
                 int safeWidth,
                 int safeHeight,
                 int displayScaleMode) {
+            this(outW, outH, dockWidth, dpi, splitMode, splitPrimaryCard, splitSecondaryCard, fullPrimaryCard,
+                safeOriginX, safeOriginY, safeWidth, safeHeight, displayScaleMode, false);
+        }
+
+        private SplitGeometry(
+                int outW,
+                int outH,
+                int dockWidth,
+                int dpi,
+                boolean splitMode,
+                CardRect splitPrimaryCard,
+                CardRect splitSecondaryCard,
+                CardRect fullPrimaryCard,
+                int safeOriginX,
+                int safeOriginY,
+                int safeWidth,
+                int safeHeight,
+                int displayScaleMode,
+                boolean appDisplaySplit) {
             this.outW = outW;
             this.outH = outH;
             this.dockWidth = dockWidth;
@@ -241,6 +365,7 @@ public final class CarDisplayLayout {
             this.safeWidth = safeWidth > 0 ? safeWidth : outW;
             this.safeHeight = safeHeight > 0 ? safeHeight : outH;
             this.displayScaleMode = displayScaleMode;
+            this.appDisplaySplit = appDisplaySplit;
         }
 
         public boolean supportsSplit() {
@@ -252,11 +377,67 @@ public final class CarDisplayLayout {
         }
 
         public SplitGeometry withSplitMode(boolean split) {
+            if (!split && appDisplaySplit) return withAppDisplaySplit(false).withSplitMode(false);
             return new SplitGeometry(
                 outW, outH, dockWidth, dpi,
                 split && supportsSplit(),
                 splitPrimaryCard, splitSecondaryCard, fullPrimaryCard,
-                safeOriginX, safeOriginY, safeWidth, safeHeight, displayScaleMode);
+                safeOriginX, safeOriginY, safeWidth, safeHeight, displayScaleMode, appDisplaySplit);
+        }
+
+        public boolean supportsAppSplit() {
+            return supportsSplit() && fullPrimaryCard.width >= 1920
+                && fullPrimaryCard.width >= 3 * fullPrimaryCard.height;
+        }
+
+        public boolean supportsMediaApp(String appPackage) {
+            return supportsAppSplit()
+                && (AppCatalog.isKnownVideoPackage(appPackage) || AppCatalog.isEligibleMediaCardPackage(appPackage));
+        }
+
+        public boolean canPair(String mapPackage, String appPackage) {
+            return supportsMediaApp(appPackage) && ClusterMapLayout.isNavigationMapPackage(mapPackage);
+        }
+
+        public String firstMapForApp(String appPackage, List<String> installedWhitelist) {
+            if (!supportsMediaApp(appPackage) || installedWhitelist == null) return null;
+            for (String candidate : installedWhitelist) {
+                if (ClusterMapLayout.isNavigationMapPackage(candidate)) return candidate;
+            }
+            return null;
+        }
+
+        public boolean allowsVideoKnob(int focusSlot) {
+            return !appDisplaySplit || focusSlot == SLOT_SECONDARY;
+        }
+
+        public int displayForSlot(int slot, boolean appVisible, int mapId, int appId, int secondaryId) {
+            if (appDisplaySplit) return slot == SLOT_SECONDARY ? appId : mapId;
+            if (splitMode && slot == SLOT_SECONDARY) return secondaryId;
+            return appVisible && appId > 0 ? appId : mapId;
+        }
+
+        public SplitGeometry withAppDisplaySplit(boolean appSplit) {
+            if (appSplit == appDisplaySplit || !supportsAppSplit() || !splitMode) return this;
+            float ratio = appSplit
+                ? SPLIT_APP_PRIMARY_RATIO
+                : (displayScaleMode == DISPLAY_SCALE_MODE_CAR_LARGE
+                    ? SPLIT_CAR_LARGE_PRIMARY_RATIO : SPLIT_PRIMARY_RATIO);
+            int gap = CARD_GAP_PX;
+            int available = Math.max(0, fullPrimaryCard.width - gap);
+            int primaryWidth = Math.max(480, Math.round(available * ratio)) & ~1;
+            if (appSplit && (available - primaryWidth) / (float) fullPrimaryCard.height
+                    < MEDIA_ASPECT - APP_PILLARBOX_ASPECT_EPSILON) {
+                primaryWidth = (available - Math.round(fullPrimaryCard.height * MEDIA_ASPECT)) & ~1;
+            }
+            int secondaryWidth = Math.max(320, (available - primaryWidth) & ~1);
+            int cardHeight = fullPrimaryCard.height;
+            CardRect primary = new CardRect(fullPrimaryCard.x, fullPrimaryCard.y, primaryWidth, cardHeight);
+            CardRect secondary = new CardRect(
+                fullPrimaryCard.x + primaryWidth + gap, fullPrimaryCard.y, secondaryWidth, cardHeight);
+            return new SplitGeometry(
+                outW, outH, dockWidth, dpi, splitMode, primary, secondary, fullPrimaryCard,
+                safeOriginX, safeOriginY, safeWidth, safeHeight, displayScaleMode, appSplit);
         }
 
         public float dockLeftNdc() {
@@ -484,6 +665,12 @@ public final class CarDisplayLayout {
      */
     public static SplitTouchTarget mapCarTouchSplit(
             int touchX, int touchY, int maxX, int maxY, SplitGeometry geo, float primaryZoom) {
+        return mapCarTouchSplit(touchX, touchY, maxX, maxY, geo, primaryZoom, 0.5f);
+    }
+
+    public static SplitTouchTarget mapCarTouchSplit(
+            int touchX, int touchY, int maxX, int maxY, SplitGeometry geo,
+            float primaryZoom, float primaryZoomCenterU) {
         if (geo == null || geo.outW <= 0 || geo.outH <= 0) {
             return new SplitTouchTarget(false, DOCK_SLOT_NONE, SLOT_PRIMARY, 0f, 0f);
         }
@@ -530,13 +717,13 @@ public final class CarDisplayLayout {
         float vx;
         float vy;
         if (displaySlot == SLOT_PRIMARY && primaryZoom > 1.001f) {
-            float z = Math.max(1.0f, Math.min(1.35f, primaryZoom));
+            float z = Math.max(1.0f, Math.min(ClusterMapLayout.MAX_CLUSTER_ALIGN_SCALE, primaryZoom));
             float span = 1.0f / z;
-            float offset = (1.0f - span) * 0.5f;
+            float centerU = Math.max(0.01f, Math.min(0.99f, primaryZoomCenterU));
             float nx = Math.max(0f, Math.min(1f, (scaledX - targetCard.x) / (float) targetCard.width));
             float ny = Math.max(0f, Math.min(1f, (scaledY - targetCard.y) / (float) targetCard.height));
-            vx = (offset + nx * span) * targetCard.width;
-            vy = (offset + ny * span) * targetCard.height;
+            vx = (centerU + (nx - centerU) * span) * targetCard.width;
+            vy = (0.5f + (ny - 0.5f) * span) * targetCard.height;
         } else {
             vx = scaledX - targetCard.x;
             vy = scaledY - targetCard.y;
@@ -985,6 +1172,87 @@ public final class CarDisplayLayout {
     }
 
     /**
+     * Returns {@code true} only for packages that may receive CarBridge's package-wide
+     * {@code PlatformCompat} landscape overrides.
+     *
+     * <p>These overrides persist across app restarts and daemon crashes/force-stops. Applying them
+     * to ordinary media or system packages can leave those apps forced to {@code NOSENSOR};
+     * therefore the allowlist stays limited to portrait-locked navigation apps.</p>
+     */
+    public static boolean shouldApplyLandscapeCompatOverrides(String pkg) {
+        return shouldUseFreeformLandscape(pkg);
+    }
+
+    /**
+     * Returns {@code true} for known video apps (such as Bilibili or YouTube) that need
+     * lightweight non-{@code NOSENSOR} orientation/resize compat overrides so returning from
+     * portrait sub-activities or moving a warm phone task onto the car display stays landscape.
+     */
+    public static boolean shouldApplyVideoLandscapeCompatOverrides(String pkg) {
+        return AppCatalog.isKnownVideoPackage(pkg);
+    }
+
+    /**
+     * Returns {@code true} for portrait-locked mobile music apps (QQ Music, Kugou, Kuwo, Soda Music)
+     * that need lightweight non-{@code NOSENSOR} PlatformCompat orientation/resize overrides on the
+     * landscape car display.
+     */
+    public static boolean shouldApplyPortraitMusicLandscapeCompatOverrides(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        return AppCatalog.PKG_QQ_MUSIC.equals(pkg)
+            || "com.kugou.android".equals(pkg)
+            || "com.kugou.android.lite".equals(pkg)
+            || "cn.kuwo.player".equals(pkg)
+            || "com.luna.music".equals(pkg);
+    }
+
+    /**
+     * Returns {@code true} for video apps and portrait-locked music apps that receive lightweight
+     * non-{@code NOSENSOR} PlatformCompat orientation/resize overrides.
+     */
+    public static boolean shouldApplyLightweightLandscapeCompatOverrides(String pkg) {
+        return shouldApplyVideoLandscapeCompatOverrides(pkg)
+            || shouldApplyPortraitMusicLandscapeCompatOverrides(pkg)
+            || AppCatalog.PKG_WECHAT.equals(pkg);
+    }
+
+    public static boolean shouldPreserveBilibiliPlaybackTask(String pkg) {
+        return "com.bilibili.app.in".equals(pkg) || "tv.danmaku.bili".equals(pkg);
+    }
+
+    /**
+     * Returns {@code true} when a hot-migrated Bilibili task's top Activity is a portrait-locked
+     * video detail page (e.g. {@code UnitedBizDetailsActivity}) that self-handles orientation and
+     * screenSize without recreating its ViewTree when moved from the phone screen to the car display.
+     */
+    public static boolean isPortraitLockedVideoActivity(String pkg, String topClassName) {
+        if (!shouldPreserveBilibiliPlaybackTask(pkg) || topClassName == null || topClassName.isEmpty()) {
+            return false;
+        }
+        return topClassName.endsWith("UnitedBizDetailsActivity")
+            || topClassName.endsWith("VideoDetailsActivity")
+            || topClassName.endsWith("PlayerActivity");
+    }
+
+    /**
+     * Returns {@code true} when an existing warm video task still in portrait should be restarted
+     * so PlatformCompat orientation overrides (including those prewarmed with {@code --no-kill})
+     * take effect on the landscape car display.
+     */
+    public static boolean shouldRestartWarmPortraitVideoTask(
+            String pkg,
+            String topClassName,
+            boolean isPortrait,
+            boolean forceStopPortraitVideo,
+            boolean wasPrewarmedWithoutKill) {
+        if (!shouldApplyVideoLandscapeCompatOverrides(pkg) || !forceStopPortraitVideo) {
+            return false;
+        }
+        return isPortraitLockedVideoActivity(pkg, topClassName)
+            || (isPortrait && wasPrewarmedWithoutKill);
+    }
+
+    /**
      * Compacts shell output from {@code cmd activity compat enable} into a single-line diagnostic
      * token (e.g. {@code ok=0/9 err=SecurityException}) for session logs.
      */
@@ -1001,5 +1269,17 @@ public final class CarDisplayLayout {
             single = single.substring(0, 140) + "...";
         }
         return base + " msg=" + single;
+    }
+
+    /** Resolves which voice assistant target handles steering-wheel voice button presses. */
+    public static String resolveVoiceAssistRoute(
+            int engineMode,
+            boolean amapPhoneInstalled,
+            boolean amapAutoInstalled) {
+        if (engineMode == RtspRunState.VOICE_ENGINE_AMAP) {
+            if (amapAutoInstalled) return "amap_auto";
+            if (amapPhoneInstalled) return "amap_phone";
+        }
+        return "system";
     }
 }

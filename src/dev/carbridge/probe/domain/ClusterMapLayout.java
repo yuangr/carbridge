@@ -15,8 +15,293 @@ import java.util.Locale;
 public final class ClusterMapLayout {
 
     public static final int MAX_CLUSTER_LANES = 8;
+    public static final float MAX_CLUSTER_ALIGN_SCALE = 1.65f;
+    public static final float MAX_CLUSTER_HALF_H = 1.72f;
+    public static final float MAX_MAIN_MAP_SPLIT_ZOOM = 1.0f;
+    public static final float MAX_MAIN_MAP_FULL_ZOOM = 1.0f;
+    public static final float AMAP_NAV_CLUSTER_ANCHOR_U_WIDE = 0.66f;
+    public static final float AMAP_NAV_CLUSTER_ANCHOR_U_SPLIT = 0.70f;
+    public static final float AMAP_NAV_CLUSTER_ANCHOR_V = 0.75f;
+    public static final float CLUSTER_SAFE_RIGHT_WING_RATIO = 0.60f;
+    public static final float CLUSTER_INSET_GUIDANCE_MIN_HALF_H = 0.92f;
+    public static final int CLUSTER_CROP_OFFSET_MAX_STEPS = 25;
+
+    /** Clamps user horizontal cluster crop offset steps to {@code [-25, +25]} ({@code ±12.5%}). */
+    public static int clampClusterCropOffsetSteps(int steps) {
+        return Math.max(-CLUSTER_CROP_OFFSET_MAX_STEPS, Math.min(CLUSTER_CROP_OFFSET_MAX_STEPS, steps));
+    }
+
+    /** Applies user horizontal anchor trim ({@code 0.5%} per step) bounded to {@code [0.20, 0.85]}. */
+    public static float applyClusterAnchorOffset(float baseAnchorU, int offsetSteps) {
+        return Math.max(0.20f, Math.min(0.85f, baseAnchorU + clampClusterCropOffsetSteps(offsetSteps) * 0.005f));
+    }
 
     private ClusterMapLayout() {}
+
+    /**
+     * Normalized NDC placement quad for the live cluster map texture. Covers the full canvas
+     * ({@code [-1, +1]}) for cruise/non-inset clusters, and on inset guidance safeAreas allows the
+     * right wing to end beyond {@code safeRight} so the car stays centered with bounded zoom.
+     */
+    public static final class ClusterMapQuad {
+        public final float ndcLeft;
+        public final float ndcBottom;
+        public final float ndcRight;
+        public final float ndcTop;
+        public final float anchorU;
+        public final float scale;
+
+        public ClusterMapQuad(
+                float ndcLeft,
+                float ndcBottom,
+                float ndcRight,
+                float ndcTop,
+                float anchorU,
+                float scale) {
+            this.ndcLeft = ndcLeft;
+            this.ndcBottom = ndcBottom;
+            this.ndcRight = ndcRight;
+            this.ndcTop = ndcTop;
+            this.anchorU = anchorU;
+            this.scale = scale;
+        }
+    }
+
+    public static float resolveMapFocalAnchorU(
+            String primaryPackage,
+            boolean activeGuidance,
+            boolean splitMode,
+            int srcW,
+            int srcH,
+            int outW,
+            int outH) {
+        if (!AppCatalog.isAmapPackage(primaryPackage) || !activeGuidance) return 0.50f;
+        float srcAspect = Math.max(1, srcW) / (float) Math.max(1, srcH);
+        float outAspect = Math.max(1, outW) / (float) Math.max(1, outH);
+        return srcAspect < outAspect && srcAspect < 2f ? 0.68f : 0.99f;
+    }
+
+    public static float resolveMapFocalZoom(float anchorU) {
+        float safeAnchor = Math.max(0.01f, Math.min(0.99f, anchorU));
+        float required = Math.max(0.5f / safeAnchor, 0.5f / (1f - safeAnchor));
+        return Math.max(1f, Math.min(MAX_CLUSTER_ALIGN_SCALE, required));
+    }
+
+    public static float resolveClusterMapFocalAnchorU(String primaryPackage, boolean activeGuidance) {
+        return AppCatalog.isAmapPackage(primaryPackage) && activeGuidance ? AMAP_NAV_CLUSTER_ANCHOR_U_WIDE : 0.50f;
+    }
+
+    public static float resolveClusterMapFocalAnchorU(
+            String primaryPackage, boolean activeGuidance, int srcW, int srcH) {
+        if (!AppCatalog.isAmapPackage(primaryPackage) || !activeGuidance) return 0.50f;
+        float srcAspect = Math.max(1, srcW) / (float) Math.max(1, srcH);
+        return srcAspect >= 1.8f ? AMAP_NAV_CLUSTER_ANCHOR_U_WIDE : AMAP_NAV_CLUSTER_ANCHOR_U_SPLIT;
+    }
+
+    public static float resolveMainMapFocalZoom(float anchorU, float userZoom) {
+        return resolveMainMapFocalZoom(anchorU, userZoom, false);
+    }
+
+    public static float resolveMainMapFocalZoom(float anchorU, float userZoom, boolean splitMode) {
+        return Math.max(1f, Math.min(1.30f, userZoom));
+    }
+
+    /**
+     * Main-screen forced focal zoom is disabled (v0.9.19); any manual user zoom (>1.0x)
+     * scales symmetrically around the horizontal center (0.5f) rather than pinning to 0.99f.
+     */
+    public static float resolveMainMapZoomCenterU(float focalAnchorU, float effectiveZoom) {
+        return 0.50f;
+    }
+
+    /**
+     * Minimum NDC right edge required for the cluster map quad. On inset clusters (such as BMW
+     * {@code safe=612x526+514+192}) during Amap guidance, covering out to
+     * {@code safeRight + safeW * CLUSTER_SAFE_RIGHT_WING_RATIO} keeps the entire visible trapezoid
+     * and upper flared gauge wing filled without creating a mathematical zoom deadlock against the
+     * occluded far-right gauge area.
+     */
+    public static float resolveClusterMinRightNdc(
+            int outW, int safeX, int safeW, boolean aMapGuidance) {
+        int ow = Math.max(1, outW);
+        if (aMapGuidance && safeW > 0 && safeX >= 0 && (safeX + safeW) < ow) {
+            int minRightPx = Math.min(ow, safeX + safeW + Math.round(safeW * CLUSTER_SAFE_RIGHT_WING_RATIO));
+            return (minRightPx / (float) ow) * 2.0f - 1.0f;
+        }
+        return 1.0f;
+    }
+
+    /**
+     * Returns the fraction of the cluster quad width to smoothly fade to black on its right edge
+     * when {@code quad.ndcRight < 1.0f}, keeping the fade strictly outside {@code safeRight}.
+     */
+    public static float resolveClusterRightFadeFrac(
+            ClusterMapQuad quad, int outW, int safeX, int safeW) {
+        if (quad == null || quad.ndcRight >= 0.999f || outW <= 0) return 0.0f;
+        float quadW = (quad.ndcRight - quad.ndcLeft) * 0.5f * outW;
+        if (quadW <= 1.0f) return 0.0f;
+        float quadRightPx = (quad.ndcRight + 1.0f) * 0.5f * outW;
+        float safeRightPx = (safeW > 0 && safeX >= 0 && (safeX + safeW) <= outW)
+            ? (safeX + safeW) : outW;
+        float marginPx = Math.max(0.0f, quadRightPx - safeRightPx);
+        float fadePx = Math.min(180.0f, marginPx * 0.55f);
+        return Math.max(0.0f, Math.min(0.25f, fadePx / quadW));
+    }
+
+    /**
+     * Returns the fraction of the cluster quad height to smoothly fade to black at its bottom edge
+     * when {@code quad.ndcBottom > -1.0f} (inset guidance windows fading into the bottom bar).
+     */
+    public static float resolveClusterBottomFadeFrac(
+            ClusterMapQuad quad, int outH, int safeY, int safeH) {
+        if (quad == null || quad.ndcBottom <= -0.999f || outH <= 0) return 0.0f;
+        float quadH = (quad.ndcTop - quad.ndcBottom) * 0.5f * outH;
+        if (quadH <= 1.0f) return 0.0f;
+        float quadBotPx = (1.0f - quad.ndcBottom) * 0.5f * outH;
+        float safeBotPx = (safeH > 0 && safeY >= 0 && (safeY + safeH) <= outH)
+            ? (safeY + safeH) : outH;
+        float marginPx = Math.max(0.0f, quadBotPx - safeBotPx);
+        float fadePx = Math.min(80.0f, marginPx * 0.85f);
+        return Math.max(0.0f, Math.min(0.18f, fadePx / quadH));
+    }
+
+    /**
+     * Returns the fraction of the cluster quad height to smoothly fade to black at its top edge
+     * when {@code quad.ndcTop < 1.0f} (inset guidance windows fading into the upper bezel).
+     */
+    public static float resolveClusterTopFadeFrac(
+            ClusterMapQuad quad, int outH, int safeY, int safeH) {
+        if (quad == null || quad.ndcTop >= 0.999f || outH <= 0) return 0.0f;
+        float quadH = (quad.ndcTop - quad.ndcBottom) * 0.5f * outH;
+        if (quadH <= 1.0f) return 0.0f;
+        float quadTopPx = (1.0f - quad.ndcTop) * 0.5f * outH;
+        float safeTopPx = (safeH > 0 && safeY >= 0 && (safeY + safeH) <= outH)
+            ? safeY : 0f;
+        float marginPx = Math.max(0.0f, safeTopPx - quadTopPx);
+        float fadePx = Math.min(80.0f, marginPx * 0.45f);
+        return Math.max(0.0f, Math.min(0.18f, fadePx / quadH));
+    }
+
+    /**
+     * Computes a live map placement quad for the cluster display that aligns the navigation focal
+     * anchor with the head unit's {@code safeArea} horizontal center. Non-guidance and full-width
+     * clusters cover the entire {@code [-1, +1]} canvas; inset Amap guidance clusters guarantee
+     * coverage past {@code safeRight} via {@link #resolveClusterMinRightNdc(int, int, int, boolean)}
+     * so the car marker remains centered without excessive zoom, paired with a smooth right-edge
+     * vignette fade in the compositor when {@code ndcRight < 1.0f}.
+     */
+    public static ClusterMapQuad computeClusterMapQuad(
+            int srcW,
+            int srcH,
+            int outW,
+            int outH,
+            int safeX,
+            int safeY,
+            int safeW,
+            int safeH,
+            String primaryPackage,
+            boolean activeGuidance,
+            boolean splitMode) {
+        return computeClusterMapQuad(
+            srcW, srcH, outW, outH, safeX, safeY, safeW, safeH,
+            primaryPackage, activeGuidance, splitMode, 0);
+    }
+
+    /**
+     * Computes a live map placement quad with optional horizontal crop trim ({@code offsetSteps} in
+     * {@code 0.5%} increments, clamped to {@code ±25} steps / {@code ±12.5%}).
+     */
+    public static ClusterMapQuad computeClusterMapQuad(
+            int srcW,
+            int srcH,
+            int outW,
+            int outH,
+            int safeX,
+            int safeY,
+            int safeW,
+            int safeH,
+            String primaryPackage,
+            boolean activeGuidance,
+            boolean splitMode,
+            int offsetSteps) {
+        int sw = Math.max(1, srcW);
+        int sh = Math.max(1, srcH);
+        int ow = Math.max(1, outW);
+        int oh = Math.max(1, outH);
+        float srcAspect = sw / (float) sh;
+        float dstAspect = ow / (float) oh;
+        float baseHalfW = srcAspect > dstAspect ? (srcAspect / dstAspect) : 1.0f;
+        float baseHalfH = srcAspect < dstAspect ? (dstAspect / srcAspect) : 1.0f;
+
+        boolean validSafe = safeW > 0 && safeX >= 0 && (safeX + safeW) <= ow;
+        boolean validSafeY = safeH > 0 && safeY >= 0 && (safeY + safeH) <= oh;
+        boolean insetX = validSafe && (safeX + safeW) < ow;
+        boolean insetY = validSafeY && safeY > 0 && (safeY + safeH) < oh;
+        float safeCenterPx = validSafe ? (safeX + safeW * 0.5f) : (ow * 0.5f);
+        float targetNdcX = (safeCenterPx / (float) ow) * 2.0f - 1.0f;
+
+        boolean aMapGuidance = AppCatalog.isAmapPackage(primaryPackage) && activeGuidance;
+        float anchorU = resolveClusterMapFocalAnchorU(primaryPackage, activeGuidance, sw, sh);
+        if (offsetSteps != 0 && (aMapGuidance || insetX)) {
+            anchorU = applyClusterAnchorOffset(anchorU, offsetSteps);
+        }
+        float minRightNdc = resolveClusterMinRightNdc(ow, safeX, safeW, aMapGuidance);
+
+        boolean allowInsetShrink = aMapGuidance && insetX && insetY;
+        float minHalfWByHeight = CLUSTER_INSET_GUIDANCE_MIN_HALF_H * (srcAspect / dstAspect);
+        float floorHalfW = allowInsetShrink ? minHalfWByHeight : baseHalfW;
+
+        float needLeft = (targetNdcX + 1.0f) / (2.0f * anchorU);
+        float needRight = (minRightNdc - targetNdcX) / (2.0f * (1.0f - anchorU));
+        float reqHalfW = Math.max(floorHalfW, Math.max(needLeft, needRight));
+        float maxHalfWByHeight = MAX_CLUSTER_HALF_H * (srcAspect / dstAspect);
+        float maxHalfWByScale = baseHalfW * MAX_CLUSTER_ALIGN_SCALE;
+        float halfW = Math.min(reqHalfW, Math.min(maxHalfWByHeight, maxHalfWByScale));
+        float halfH = halfW * (dstAspect / srcAspect);
+        float scale = halfW / baseHalfW;
+
+        float ndcLeft = targetNdcX - anchorU * 2.0f * halfW;
+        float ndcRight = ndcLeft + 2.0f * halfW;
+        if (ndcLeft > -1.0f) {
+            ndcLeft = -1.0f;
+            ndcRight = -1.0f + 2.0f * halfW;
+        }
+        if (ndcRight < minRightNdc) {
+            ndcRight = minRightNdc;
+            ndcLeft = minRightNdc - 2.0f * halfW;
+        }
+
+        float ndcBottom = -halfH;
+        float ndcTop = halfH;
+        if (aMapGuidance) {
+            float safeCarY = validSafeY ? (safeY + safeH * AMAP_NAV_CLUSTER_ANCHOR_V) : (oh * 0.68f);
+            float targetNdcY = 1.0f - (safeCarY / (float) oh) * 2.0f;
+            ndcTop = targetNdcY + AMAP_NAV_CLUSTER_ANCHOR_V * 2.0f * halfH;
+            ndcBottom = ndcTop - 2.0f * halfH;
+            if (halfH >= 1.0f) {
+                if (ndcTop < 1.0f) {
+                    ndcTop = 1.0f;
+                    ndcBottom = 1.0f - 2.0f * halfH;
+                }
+                if (ndcBottom > -1.0f) {
+                    ndcBottom = -1.0f;
+                    ndcTop = -1.0f + 2.0f * halfH;
+                }
+            } else if (validSafeY) {
+                float safeTopNdc = 1.0f - (safeY / (float) oh) * 2.0f;
+                float safeBotNdc = 1.0f - ((safeY + safeH) / (float) oh) * 2.0f;
+                if (ndcTop < safeTopNdc) {
+                    ndcTop = safeTopNdc;
+                    ndcBottom = ndcTop - 2.0f * halfH;
+                }
+                if (ndcBottom > safeBotNdc) {
+                    ndcBottom = safeBotNdc;
+                    ndcTop = ndcBottom + 2.0f * halfH;
+                }
+            }
+        }
+        return new ClusterMapQuad(ndcLeft, ndcBottom, ndcRight, ndcTop, anchorU, scale);
+    }
 
     /** Geometry derived from the secondary {@code type=111} display and its visible {@code safeArea}. */
     public static final class Layout {
@@ -116,6 +401,11 @@ public final class ClusterMapLayout {
     }
 
     /** Computes banner placement and typography sizes inside {@code safeArea}. */
+    public static float liveBannerHeight(Layout layout) {
+        float minHeight = Math.min(76f, Math.max(52f, layout.safeH * 0.18f));
+        return Math.max(minHeight, layout.bannerHeight);
+    }
+
     public static Layout compute(int viewW, int viewH, int safeX, int safeY, int safeW, int safeH) {
         int vw = Math.max(1, viewW);
         int vh = Math.max(1, viewH);

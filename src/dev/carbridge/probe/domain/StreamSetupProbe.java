@@ -38,6 +38,20 @@ public final class StreamSetupProbe {
     private static volatile RtspRunState activeMicSessionState;
     private static volatile ProbeSession.Log activeMicSessionLog;
     private static volatile boolean lastKnownPrimaryIsMapApp = false;
+    private static volatile String lastKnownPrimaryPackage = "";
+    private static volatile String playingVideo = "";
+
+    public static void updatePlayingVideo(String pkg) {
+        playingVideo = pkg;
+    }
+
+    public static boolean isVideoPlayingInFront() {
+        return videoPlayingInFront();
+    }
+
+    private static boolean videoPlayingInFront() {
+        return !playingVideo.isEmpty() && playingVideo.equals(lastKnownPrimaryPackage);
+    }
 
     /** Receives {@code type=111} safe-area geometry and {@code showUI} display flags without Android imports. */
     public interface ClusterSafeAreaListener {
@@ -126,13 +140,137 @@ public final class StreamSetupProbe {
         void scheduleResumeAfterTelephony(ProbeSession.Log log);
     }
 
+    /** Listener notified when the head unit borrows or returns the primary display. */
+    public interface MainScreenBorrowListener {
+        void onMainScreenBorrowChanged(boolean borrowed);
+    }
+
     private static volatile CarTelephonyHandler carTelephonyHandler;
     private static volatile TelephonySpecListener telephonySpecListener;
     private static volatile TelephonyMediaResumeHandler telephonyMediaResumeHandler;
+    private static volatile MainScreenBorrowListener mainScreenBorrowListener;
+
+    /** Registers a listener notified when main-screen borrow state changes. */
+    public static void setMainScreenBorrowListener(MainScreenBorrowListener listener) {
+        mainScreenBorrowListener = listener;
+    }
+
+    /** Returns true when the active CarPlay session's primary screen is temporarily borrowed. */
+    public static boolean isMainScreenBorrowed() {
+        RtspRunState st = activeMicSessionState;
+        return st != null && !st.controlClosed.get() && st.screenBorrowed.get();
+    }
+
+    static void notifyMainScreenBorrowChanged(boolean borrowed) {
+        MainScreenBorrowListener listener = mainScreenBorrowListener;
+        if (listener != null) {
+            try { listener.onMainScreenBorrowChanged(borrowed); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static volatile AudioFrameSource.Factory alertRingtoneSourceFactory;
+
+    /** Registers an optional synthesized incoming-call alert ringtone factory ({@code type=100 audioType=alert}). */
+    public static void setAlertRingtoneSourceFactory(AudioFrameSource.Factory factory) {
+        alertRingtoneSourceFactory = factory;
+    }
+
+    /** Queues synthesized incoming-call ringtone playback on CarPlay {@code type=100 audioType=alert}. */
+    public static boolean requestIncomingRingtoneStart(String reason) {
+        RtspRunState st = activeMicSessionState;
+        ProbeSession.Log log = activeMicSessionLog;
+        if (st == null || st.controlClosed.get()
+                || st.telephonyActive.get() || st.telephonySetupRequested.get()
+                || (st.alertAudioOutputFormats & CarPlayAudioStreamer.AUDIO_FORMAT_OPUS_48K_MONO) == 0L
+                || !st.pairVerifySucceeded || st.hapSharedKey == null || st.hapSharedKey.length < 32) {
+            return false;
+        }
+        if (st.alertRingtoneActive.get()) {
+            return true;
+        }
+        AudioFrameSource.Factory factory = st.alertRingtoneSourceFactory != null
+            ? st.alertRingtoneSourceFactory : alertRingtoneSourceFactory;
+        if (factory == null) {
+            return false;
+        }
+        st.alertRingtoneTeardownPending.set(false);
+        st.alertRingtoneRequested.set(true);
+        if (log != null) {
+            log.event("RTSP_ALERT_RINGTONE_QUEUED", "reason=" + (reason != null ? reason : "unknown"));
+        }
+        return true;
+    }
+
+    /** Stops and tears down any active incoming-call {@code type=100 audioType=alert} ringtone stream. */
+    public static void requestIncomingRingtoneStop(String reason) {
+        RtspRunState st = activeMicSessionState;
+        if (st == null) return;
+        st.alertRingtoneRequested.set(false);
+        st.alertRingtoneStop.set(true);
+        if (st.alertRingtoneActive.get() || st.activeAlertConnId > 0L) {
+            st.alertRingtoneTeardownPending.set(true);
+            ProbeSession.Log log = activeMicSessionLog;
+            if (log != null) {
+                log.event("RTSP_ALERT_RINGTONE_STOP_QUEUED", "reason=" + (reason != null ? reason : "unknown"));
+            }
+        }
+    }
+
+    /** Manually triggers a main-screen IDR refresh and cluster alt-screen keyframe/reopen check. */
+    public static boolean requestDisplayAndClusterRefresh(String reason) {
+        RtspRunState st = activeMicSessionState;
+        ProbeSession.Log log = activeMicSessionLog;
+        if (st == null || st.controlClosed.get()) {
+            return false;
+        }
+        boolean mainReady = st.videoPortConfirmed.get();
+        if (st.videoSource != null) {
+            try { st.videoSource.requestKeyFrame(); } catch (Throwable ignored) {}
+        }
+        if (mainReady) {
+            st.pendingUnborrowRefresh.set(true);
+        }
+        boolean altActive = st.altScreenActive.get();
+        if (st.altDisplayUuid != null && !st.altDisplayUuid.isEmpty()) {
+            if (st.altVideoSource != null) {
+                try { st.altVideoSource.requestKeyFrame(); } catch (Throwable ignored) {}
+            }
+            st.altScreenKeyFrameRequested.set(true);
+            if (!altActive && st.altScreenShowUiReceived.get()) {
+                st.altScreenReopenRequested.set(true);
+            }
+        }
+        if (log != null) {
+            log.event("RTSP_MANUAL_DISPLAY_REFRESH",
+                "reason=" + (reason != null ? reason : "unknown")
+                    + " mainReady=" + mainReady
+                    + " altActive=" + altActive);
+        }
+        return true;
+    }
 
     /** Registers the Android-layer duplex telephony bridge handler. */
     public static void setCarTelephonyHandler(CarTelephonyHandler handler) {
         carTelephonyHandler = handler;
+    }
+
+    private static volatile java.util.function.IntSupplier audioModeSupplier;
+
+    /** Registers a supplier returning Android {@code AudioManager.getMode()} for post-call restore gating. */
+    public static void setAudioModeSupplier(java.util.function.IntSupplier supplier) {
+        audioModeSupplier = supplier;
+    }
+
+    private static int queryCurrentAudioMode() {
+        java.util.function.IntSupplier s = audioModeSupplier;
+        if (s == null) {
+            return -1;
+        }
+        try {
+            return s.getAsInt();
+        } catch (Throwable ignored) {
+            return -1;
+        }
     }
 
     /** Registers the Android-layer post-telephony media playback resume handler. */
@@ -156,7 +294,13 @@ public final class StreamSetupProbe {
             && !st.controlClosed.get();
     }
 
-    /** Returns whether a {@code type=100 telephony} stream is currently active. */
+    public static boolean canResumeCallMedia() {
+        RtspRunState state = activeMicSessionState;
+        return state != null && !state.controlClosed.get() && state.carPlayWifiAudioActive
+            && !state.mainAudioBorrowedByCar.get() && !state.callOwnsAudio()
+            && queryCurrentAudioMode() == DaemonRecoveryPolicy.AUDIO_MODE_NORMAL;
+    }
+
     public static boolean isTelephonyActive() {
         RtspRunState st = activeMicSessionState;
         return st != null && st.telephonyActive.get();
@@ -291,6 +435,29 @@ public final class StreamSetupProbe {
         }
     }
 
+    /** Tracks both the foreground package name and navigation-map state on the CarPlay primary display. */
+    public static void notifyPrimaryPackageForeground(String pkg, boolean isMap) {
+        lastKnownPrimaryPackage = (pkg != null) ? pkg.trim() : "";
+        notifyPrimaryMapForeground(isMap);
+    }
+
+    /** Returns the most recently reported foreground package on the primary CarPlay display, or empty string. */
+    public static String getForegroundPrimaryPackage() {
+        return lastKnownPrimaryPackage;
+    }
+
+    /** Returns true once the active session has established the primary CarPlay video stream. */
+    public static boolean isMainStreamSetupComplete() {
+        RtspRunState st = activeMicSessionState;
+        return st != null && (st.streamSetupSuccess.get() || st.videoPortConfirmed.get());
+    }
+
+    /** Returns true when turn-by-turn navigation is active in the current CarPlay session. */
+    public static boolean isTurnByTurnActive() {
+        RtspRunState st = activeMicSessionState;
+        return st != null && st.turnByTurnActive.get();
+    }
+
     /**
      * Returns true only when an alt-screen cluster reopen can safely skip {@code suggestUI}:
      * both {@code suggestUI} and {@code showUI} were already completed for the current cluster
@@ -302,39 +469,35 @@ public final class StreamSetupProbe {
             boolean suggestUiSent,
             boolean showUiReceived,
             String altDisplayUuid) {
-        return isReopen
-            && suggestUiSent
-            && showUiReceived
-            && InfoDescriptorParser.BMW_IC_UUID.equalsIgnoreCase(altDisplayUuid);
+        return ClusterStreamCoordinator.shouldSkipSuggestUiOnReopen(
+            isReopen, suggestUiSent, showUiReceived, altDisplayUuid, false);
     }
 
-    /**
-     * Returns true when a peer-closed cluster stream is allowed to auto-reopen: only when the
-     * primary screen is currently showing a map app, turn-by-turn navigation is active, or the
-     * head unit has explicitly sent {@code showUI} for the cluster.
-     */
+    public static final long ALT_SCREEN_REOPEN_SECOND_IDR_DELAY_MS = 300L;
+
+    public static boolean shouldWaitForShowUiAfterPeerClose(String altDisplayUuid, boolean showUiReceived) {
+        return ClusterStreamCoordinator.shouldWaitForShowUiAfterPeerClose(altDisplayUuid, showUiReceived, false);
+    }
+
+    public static boolean shouldScheduleSecondPostShowUiIdr(boolean hadShowUiAtInitial, int remainingPulses) {
+        return ClusterStreamCoordinator.shouldScheduleSecondPostShowUiIdr(hadShowUiAtInitial, remainingPulses);
+    }
+
     public static boolean shouldAutoReopenPeerClosedAltScreen(
             boolean primaryIsMapApp,
             boolean turnByTurnActive,
             boolean showUiReceived) {
-        return primaryIsMapApp || turnByTurnActive || showUiReceived;
+        return ClusterStreamCoordinator.shouldAutoReopenPeerClosedAltScreen(
+            primaryIsMapApp, turnByTurnActive, showUiReceived);
     }
 
-    /**
-     * Returns true when a cluster {@code forceKeyFrame} request should emit {@code VideoConfig (opcode=1)}
-     * before the IDR frame: when no config has been sent yet, when {@code avcC} changed, or on the
-     * first post-{@code showUI} refresh of a pre-warmed stream. Avoids sending duplicate identical
-     * {@code VideoConfig} packets on freshly reopened streams right after initial {@code avcC + seq=0 IDR}.
-     */
     public static boolean shouldSendAltScreenConfigOnKeyFrame(
             boolean configAlreadySent,
             boolean avccChanged,
             boolean idrSentAfterShowUi,
             boolean showUiNow) {
-        if (!configAlreadySent || avccChanged) {
-            return true;
-        }
-        return !idrSentAfterShowUi && showUiNow;
+        return ClusterStreamCoordinator.shouldSendAltScreenConfigOnKeyFrame(
+            configAlreadySent, avccChanged, idrSentAfterShowUi, showUiNow);
     }
 
     /**
@@ -407,6 +570,102 @@ public final class StreamSetupProbe {
         return true;
     }
 
+    /**
+     * Opt-in (default OFF via {@link RtspRunState#autoJumpToCarPlayEnabled}): when enabled and the
+     * head unit stays on native OEM UI after RECORD/standby, sends a single {@code changeModes}
+     * Take Screen command (never bare {@code requestUI}, which asks for OEM UI on BMW MGU).
+     */
+    public static boolean shouldRequestStartupHeadUnitUi(
+            boolean deferStreamSetupUntilEvent,
+            boolean hapControlActive,
+            boolean screenGrantRequested,
+            boolean grantStreamSetupDone,
+            String headunitModel,
+            String headunitManufacturer) {
+        return RtspRunState.autoJumpToCarPlayEnabled
+            && deferStreamSetupUntilEvent
+            && hapControlActive
+            && !screenGrantRequested
+            && !grantStreamSetupDone;
+    }
+
+    public static boolean isIap2ReadyForAutoJump(RtspRunState st) {
+        if (st == null) return false;
+        if (st.iap2TunnelHandshakeDone.get()) return true;
+        Iap2OverAirPlayBridge bridge = st.getExistingIap2Bridge();
+        return bridge != null && bridge.isPeerIdentified();
+    }
+
+    public static boolean shouldDrainIap2InHoldLoop(boolean awaitingInitialScreen, boolean startupAutoJumpDeferred) {
+        return !awaitingInitialScreen || startupAutoJumpDeferred;
+    }
+
+    public static boolean shouldSendPostIap2StartupAutoJumpRetry(
+            boolean autoJumpEnabled,
+            long startupAutoJumpCompletedMs,
+            boolean anyHidInputReceived,
+            boolean carRequestedUiOrGrant,
+            boolean iap2Ready,
+            long nowMs) {
+        return autoJumpEnabled
+            && startupAutoJumpCompletedMs > 0L
+            && !anyHidInputReceived
+            && !carRequestedUiOrGrant
+            && iap2Ready
+            && (nowMs - startupAutoJumpCompletedMs) >= 2_500L;
+    }
+
+    private static void establishVideoTransportAndBurst(
+            RtspRunState st,
+            String targetHost,
+            java.util.concurrent.atomic.AtomicInteger activeVideoPort,
+            java.util.concurrent.atomic.AtomicReference<java.net.DatagramSocket> activeVideoUdp,
+            ProbeSession.Log log) {
+        int finalVideoPort = activeVideoPort.get();
+        java.net.Socket tcpSock = connectVideoTcp(st, targetHost, finalVideoPort, log);
+
+        try {
+            java.net.InetAddress tAddr = java.net.InetAddress.getByName(targetHost);
+            boolean firstUdpInit = (activeVideoUdp.get() == null);
+            java.net.DatagramSocket burstUdp = selectFallbackUdpIfNoTcp(activeVideoUdp, tcpSock, st.localIp, log);
+            VideoStreamCipher tcpCipher = (tcpSock != null) ? st.activeVideoCipher.get() : null;
+            if (firstUdpInit && burstUdp != null) {
+                H264VideoStreamer.injectHeartbeat(burstUdp, tcpSock, tAddr, finalVideoPort, tcpCipher);
+                log.event("VIDEO_KEEPALIVE_STARTED", "已启动视频推流 UDP 数据通道初始心跳 target=" + targetHost + ":" + finalVideoPort
+                    + " localPort=" + burstUdp.getLocalPort());
+            }
+            H264VideoStreamer.injectBurstKeyFramesFromSource(
+                burstUdp,
+                tcpSock,
+                tAddr,
+                finalVideoPort,
+                st.activeDisplayWidth,
+                st.activeDisplayHeight,
+                5,
+                st.videoStream,
+                log,
+                tcpCipher);
+        } catch (Exception ex) {
+            log.event("RTSP_KEYFRAME_INJECT_WARN", "exception=" + ex.getClass().getSimpleName());
+        }
+    }
+
+    public static boolean isBmwMguHeadunit(String headunitModel, String headunitManufacturer) {
+        if (headunitModel != null) {
+            String m = headunitModel.trim().toLowerCase(java.util.Locale.ROOT);
+            if (m.contains("mgu") || m.contains("bmw")) {
+                return true;
+            }
+        }
+        if (headunitManufacturer != null) {
+            String mfr = headunitManufacturer.trim().toLowerCase(java.util.Locale.ROOT);
+            if (mfr.contains("bmw")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Registers an optional secondary video encoder factory for experimental {@code type=111 altScreen}. */
     public static void setAltVideoSourceFactory(VideoFrameSource.Factory factory) {
         altVideoSourceFactory = factory;
@@ -416,13 +675,25 @@ public final class StreamSetupProbe {
         return altVideoSourceFactory;
     }
 
-    /** Notifies the active CarPlay RTSP loop when {@code type=101} nav speech starts/stops so it can send {@code duckAudio}/{@code unduckAudio}. */
+    /** Notifies the active CarPlay RTSP loop when {@code type=101} nav speech starts/stops. */
     public static void notifyNavAudioSpeakingChanged(boolean speaking) {
+        RtspRunState.navSpeechLocalDuckActive = speaking;
         RtspRunState st = activeMicSessionState;
-        if (st == null || st.controlClosed.get() || !st.navAudioActive || !st.navDuckSupported) {
+        if (st == null || st.controlClosed.get() || !st.navAudioActive) {
             return;
         }
-        st.navDuckRequest.set(speaking ? 1 : -1);
+        // When the phone owns MainHighAudio (type=102), smooth local PCM ducking avoids BMW MGU
+        // asynchronous duckAudio/unduckAudio state lockups. Only send remote duck commands when
+        // the head unit owns main audio (e.g. OEM FM radio), or to clear a lingering remote duck.
+        if (st.carPlayWifiAudioActive) {
+            if (!speaking && st.navDuckCurrentlyDucked) {
+                st.navDuckRequest.set(-1);
+            }
+            return;
+        }
+        if (st.navDuckSupported) {
+            st.navDuckRequest.set(speaking ? 1 : -1);
+        }
     }
 
     /** Registers an optional independent navigation audio capture factory for {@code type=101}. */
@@ -596,6 +867,7 @@ public final class StreamSetupProbe {
         String activeDisplayUuid = "13997179-6b5c-4b0c-b182-4de0b4b3ff43"; // 宝马 MGU22 默认主屏 UUID
         st.deviceId = devId;
         st.activeDisplayUuid = activeDisplayUuid;
+        HeadunitProfileRegistry.HeadunitProfile activeHeadunitProfile = null;
 
         // Step 5: 按照宝马原厂时序，会话级 SETUP 成功后立即发起 GET /info 索取屏幕与HID描述符
         try {
@@ -618,6 +890,12 @@ public final class StreamSetupProbe {
             if (infoRsp.statusCode == 200 && infoRsp.body.length > 0) {
                 InfoDescriptorParser.DisplayDescriptor dispInfo = InfoDescriptorParser.parseDisplayInfo(infoRsp.body, log);
                 st.supportsMainHighAudioAac48k = dispInfo.supportsMainHighAudioAac48k;
+                st.mainHighAudioLatencyMs = dispInfo.mainHighAudioLatencyMs;
+                st.lowLatencyMainAudioOutputFormats = dispInfo.lowLatencyMainAudioOutputFormats;
+                st.lowLatencyMainAudioLatencyMs = dispInfo.lowLatencyMainAudioLatencyMs;
+                st.alertAudioOutputFormats = dispInfo.alertAudioOutputFormats;
+                st.alertAudioLatencyMs = dispInfo.alertAudioLatencyMs;
+                st.alertRingtoneSourceFactory = alertRingtoneSourceFactory;
                 st.supportsNavAudioType101 = dispInfo.supportsNavAudioType101;
                 st.navAudioOutputFormats = dispInfo.navAudioOutputFormats;
                 st.micStreamSpec = dispInfo.micStreamSpec;
@@ -645,15 +923,18 @@ public final class StreamSetupProbe {
                     st.altSafeAreaY = dispInfo.altDisplay.safeAreaOriginY;
                     st.altSafeAreaWidth = dispInfo.altDisplay.safeAreaWidth;
                     st.altSafeAreaHeight = dispInfo.altDisplay.safeAreaHeight;
+                    st.altDisplayIsBmwCluster = dispInfo.altDisplay.bmwInstrumentCluster;
                 }
                 HeadunitProfileRegistry.HeadunitProfile huProfile = HeadunitProfileRegistry.match(
                     dispInfo.headunitModel, dispInfo.headunitManufacturer, dispInfo.sourceVersion);
+                activeHeadunitProfile = huProfile;
                 HeadunitProfileRegistry.CapabilityAssessment huAssess = HeadunitProfileRegistry.assess(
                     huProfile,
                     RtspRunState.preferHevcEnabled,
                     dispInfo.supportsMainHighAudioAac48k,
                     dispInfo.supportsNavAudioType101,
                     dispInfo.altDisplay != null);
+                st.configureClusterLifecycle(huProfile.id);
                 log.event("HEADUNIT_PROFILE_MATCHED", huAssess.summary());
                 notifyNightMode(dispInfo.nightMode);
                 if (!dispInfo.hidDevices.isEmpty()) {
@@ -820,6 +1101,18 @@ public final class StreamSetupProbe {
             return new Result("RTSP_CONTROL_CLOSED", infoOk);
         }
 
+        if (AudioStreamCoordinator.shouldSetupMainAudioBeforeVideo(
+                activeHeadunitProfile, recordOk, preRecordAttempted,
+                st.videoPortConfirmed.get(), carPlayWifiAudioEnabled)) {
+            log.event("RTSP_NBT_AUDIO_FIRST_ATTEMPT",
+                "profile=" + activeHeadunitProfile.id + " model=" + st.headunitModel);
+            cseq = attemptSetupMainHighAudio(
+                ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq, true, null);
+            if (st.controlClosed.get()) {
+                return new Result("RTSP_CONTROL_CLOSED", infoOk);
+            }
+        }
+
         // 对标原厂商业盒子物理基准 (085004 L1384-L1390 / 090459 L1622-L1659 Ground Truth):
         // 商业盒子在 RECORD 200 OK 后，从不在 7000 端口主动发送非请求的 POST /command modesChanged。
         // RFC 2326 规范推流态 (RECORDING) 下不可在主控制端口主动发送非请求指令，否则宝马 MGU22
@@ -843,8 +1136,26 @@ public final class StreamSetupProbe {
                 connectVideoTcp(st, targetHost, activeVideoPort.get(), log);
             }
         } else if (st.deferStreamSetupUntilEvent) {
-            log.event("RTSP_STREAM_SETUP_DEFERRED_FOR_EVENT",
-                "按原厂 CarPlay 时序在 RECORD 200 OK 后保持 7000 控制通道静默，等待 eventPort 事件触发后再执行 Track 1 Stream SETUP");
+            if (st.mayAutoJumpAtStartup() && shouldRequestStartupHeadUnitUi(
+                    st.deferStreamSetupUntilEvent,
+                    st.hapControlActive,
+                    st.screenGrantRequested.get(),
+                    st.grantStreamSetupDone.get(),
+                    st.headunitModel,
+                    st.headunitManufacturer)) {
+                if (isIap2ReadyForAutoJump(st)) {
+                    cseq = attemptStartupHeadUnitUi(
+                        ctrlIn, out, st, targetHost, sessionUuid, log, cseq);
+                } else {
+                    st.startupAutoJumpDeferred.set(true);
+                    st.startupAutoJumpDeadlineMs = System.currentTimeMillis() + 2_500L;
+                    log.event("RTSP_STARTUP_AUTO_JUMP_DEFERRED",
+                        "reason=wait_iap2_identified timeoutMs=2500");
+                }
+            } else {
+                log.event("RTSP_STREAM_SETUP_DEFERRED_FOR_EVENT",
+                    "按原厂 CarPlay 时序在 RECORD 200 OK 后保持 7000 控制通道静默，等待 eventPort 事件触发后再执行 Track 1 Stream SETUP");
+            }
         } else {
             cseq = executeTrack1StreamSetup(
                 ctrlIn, out, st, targetHost, sessionUuid, pureScreenStreamsBody1, log, cseq,
@@ -896,32 +1207,7 @@ public final class StreamSetupProbe {
 
         // 仅在车机已分配真实推流端口时建立视频 TCP 通道（已连通 TCP 时仅走 TCP，不再向同端口双写 UDP）
         if (st.videoPortConfirmed.get() || st.streamSetupSuccess.get()) {
-            java.net.Socket tcpSock = connectVideoTcp(st, targetHost, finalVideoPort, log);
-
-            try {
-                java.net.InetAddress tAddr = java.net.InetAddress.getByName(targetHost);
-                boolean firstUdpInit = (activeVideoUdp.get() == null);
-                java.net.DatagramSocket burstUdp = selectFallbackUdpIfNoTcp(activeVideoUdp, tcpSock, st.localIp, log);
-                VideoStreamCipher tcpCipher = (tcpSock != null) ? st.activeVideoCipher.get() : null;
-                if (firstUdpInit && burstUdp != null) {
-                    H264VideoStreamer.injectHeartbeat(burstUdp, tcpSock, tAddr, finalVideoPort, tcpCipher);
-                    log.event("VIDEO_KEEPALIVE_STARTED", "已启动视频推流 UDP 数据通道初始心跳 target=" + targetHost + ":" + finalVideoPort
-                        + " localPort=" + burstUdp.getLocalPort());
-                }
-                H264VideoStreamer.injectBurstKeyFramesFromSource(
-                    burstUdp,
-                    tcpSock,
-                    tAddr,
-                    finalVideoPort,
-                    st.activeDisplayWidth,
-                    st.activeDisplayHeight,
-                    5,
-                    st.videoStream,
-                    log,
-                    tcpCipher);
-            } catch (Exception ex) {
-                log.event("RTSP_KEYFRAME_INJECT_WARN", "exception=" + ex.getClass().getSimpleName());
-            }
+            establishVideoTransportAndBurst(st, targetHost, activeVideoPort, activeVideoUdp, log);
         }
 
         // 若在等待授权期间已收到车机 requestUI/changeModes 事件，立即在主 RTSP 通道重申接管主屏与协商视频流
@@ -954,6 +1240,9 @@ public final class StreamSetupProbe {
         }
         long holdDuration = (eventSocket != null && eventSocket.isConnected()) ? ACTIVE_HOLD_DURATION_MS : 50L;
         long holdDeadline = System.currentTimeMillis() + holdDuration;
+        long initialScreenGrantDeadline = (st.deferStreamSetupUntilEvent && st.hapControlActive
+            && isBmwMguHeadunit(st.headunitModel, st.headunitManufacturer))
+            ? System.currentTimeMillis() + 5_000L : 0L;
         long nextRtspKeepAlive = System.currentTimeMillis() + (st.explicitKeepAlivePort ? 2000L : 3000L);
         long nextKeepAliveUdp = System.currentTimeMillis() + 2000L;
         long nextHidSummaryMs = System.currentTimeMillis() + 30_000L;
@@ -969,15 +1258,45 @@ public final class StreamSetupProbe {
         activeMicSessionLog = log;
         try {
             while (System.currentTimeMillis() < holdDeadline && !canceled.getAsBoolean() && !st.controlClosed.get()) {
-                pollControlInbound(ctrlIn, out, st, targetHost, log);
+                boolean awaitingInitialScreen = System.currentTimeMillis() < initialScreenGrantDeadline
+                    && !st.videoPortConfirmed.get() && !st.grantStreamSetupDone.get();
+                pollControlInbound(ctrlIn, out, st, targetHost, log, awaitingInitialScreen ? 5 : 80);
                 if (st.controlClosed.get() || canceled.getAsBoolean()) {
                     break;
                 }
-                cseq = drainPendingIap2Messages(ctrlIn, out, st, sessionUuid, log, cseq);
-                if (st.controlClosed.get() || canceled.getAsBoolean()) {
-                    break;
+                if (shouldDrainIap2InHoldLoop(awaitingInitialScreen, st.startupAutoJumpDeferred.get())) {
+                    cseq = drainPendingIap2Messages(ctrlIn, out, st, sessionUuid, log, cseq);
+                    if (st.controlClosed.get() || canceled.getAsBoolean()) {
+                        break;
+                    }
                 }
                 long now = System.currentTimeMillis();
+
+                if (st.startupAutoJumpDeferred.get() && st.mayAutoJumpAtStartup()
+                        && (isIap2ReadyForAutoJump(st) || now >= st.startupAutoJumpDeadlineMs)
+                        && st.startupAutoJumpDeferred.compareAndSet(true, false)) {
+                    cseq = attemptStartupHeadUnitUi(ctrlIn, out, st, targetHost, sessionUuid, log, cseq);
+                    if (st.controlClosed.get()) {
+                        break;
+                    }
+                    if ((st.videoPortConfirmed.get() || st.streamSetupSuccess.get())
+                            && st.activeVideoTcp.get() == null) {
+                        establishVideoTransportAndBurst(st, targetHost, activeVideoPort, activeVideoUdp, log);
+                    }
+                } else if (shouldSendPostIap2StartupAutoJumpRetry(
+                        RtspRunState.autoJumpToCarPlayEnabled,
+                        st.startupAutoJumpCompletedMs,
+                        st.anyHidInputReceived,
+                        st.carRequestedUiOrGrant.get(),
+                        isIap2ReadyForAutoJump(st),
+                        now)
+                        && st.startupAutoJumpPostRetrySent.compareAndSet(false, true)) {
+                    cseq = sendPostIap2StartupAutoJumpRetry(
+                        ctrlIn, out, st, targetHost, sessionUuid, activeVideoPort, activeVideoUdp, log, cseq);
+                    if (st.controlClosed.get()) {
+                        break;
+                    }
+                }
 
                 // 先处理车机 take(1)/borrow(3) 触发的流级 TEARDOWN 与本地状态/TCP/编码器复位，保障后续重入建流洁净
                 if (st.pendingStreamTeardown.compareAndSet(true, false) && !st.controlClosed.get()) {
@@ -1015,16 +1334,28 @@ public final class StreamSetupProbe {
                         startGrantPortScan(targetHost, log);
                     }
                 }
+                if (awaitingInitialScreen) {
+                    cseq = drainPendingIap2Messages(ctrlIn, out, st, sessionUuid, log, cseq);
+                    if (st.controlClosed.get() || canceled.getAsBoolean()) {
+                        break;
+                    }
+                }
                 if (st.videoPortConfirmed.get() && !st.controlClosed.get()) {
                     cseq = attemptArmHardKeyHidInputModes(ctrlIn, out, st, sessionUuid, log, cseq);
                     if (st.controlClosed.get()) {
                         break;
                     }
-                    cseq = attemptSetupMainHighAudio(ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
-                    if (st.controlClosed.get()) {
-                        break;
+                    if (!st.postCallRestore.isPending() && !st.callOwnsAudio()) {
+                        cseq = attemptSetupMainHighAudio(ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                        if (st.controlClosed.get()) break;
+                        cseq = attemptMainAudioUnborrowRebuild(ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                        if (st.controlClosed.get()) break;
+                        cseq = attemptAutoVideoAudioHotSwap(ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                        if (st.controlClosed.get()) break;
+                        if (st.activeMainAudioStreamType != CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO) {
+                            cseq = attemptSetupNavAudio(ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                        }
                     }
-                    cseq = attemptSetupNavAudio(ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
                     if (st.controlClosed.get()) {
                         break;
                     }
@@ -1041,11 +1372,35 @@ public final class StreamSetupProbe {
                         if (st.controlClosed.get()) {
                             break;
                         }
+                    } else if (st.navDuckCurrentlyDucked
+                            && !RtspRunState.navSpeechLocalDuckActive
+                            && st.navDuckStartedMs > 0L
+                            && (System.currentTimeMillis() - st.navDuckStartedMs) >= 12_000L) {
+                        log.event("RTSP_NAV_DUCK_WATCHDOG_UNDUCK",
+                            "heldMs=" + (System.currentTimeMillis() - st.navDuckStartedMs));
+                        cseq = handleNavDuckAudioCommand(ctrlIn, out, st, sessionUuid, false, log, cseq);
+                        if (st.controlClosed.get()) {
+                            break;
+                        }
                     }
                 }
                 if (!st.controlClosed.get()) {
                     if (st.micTeardownPending.compareAndSet(true, false)) {
                         cseq = handleCarMicTeardownRequest(ctrlIn, out, st, sessionUuid, log, cseq);
+                        if (st.controlClosed.get()) {
+                            break;
+                        }
+                    }
+                    if (st.alertRingtoneActive.get() && st.alertRingtoneStartedElapsedMs > 0L
+                            && (System.currentTimeMillis() - st.alertRingtoneStartedElapsedMs) >= ALERT_RINGTONE_MAX_DURATION_MS) {
+                        log.event("RTSP_ALERT_RINGTONE_TIMEOUT", "maxMs=" + ALERT_RINGTONE_MAX_DURATION_MS);
+                        st.alertRingtoneStop.set(true);
+                        st.alertRingtoneTeardownPending.set(true);
+                    }
+                    if (st.alertRingtoneTeardownPending.compareAndSet(true, false)) {
+                        boolean willStartTel = st.telephonySetupRequested.get() || st.telephonyActive.get();
+                        cseq = handleAlertRingtoneTeardownRequest(
+                            ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq, !willStartTel);
                         if (st.controlClosed.get()) {
                             break;
                         }
@@ -1057,11 +1412,38 @@ public final class StreamSetupProbe {
                             break;
                         }
                     }
+                    if (st.alertRingtoneRequested.compareAndSet(true, false)) {
+                        cseq = handleAlertRingtoneSetupRequest(
+                            ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                        if (st.controlClosed.get()) {
+                            break;
+                        }
+                    }
                     if (st.telephonyTeardownPending.compareAndSet(true, false)) {
                         cseq = handleTelephonyTeardownRequest(
                             ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
                         if (st.controlClosed.get()) {
                             break;
+                        }
+                    }
+                    if (st.postCallRestore.isPending() && !st.controlClosed.get()) {
+                        long nowRestoreMs = System.nanoTime() / 1_000_000L;
+                        int mode = queryCurrentAudioMode();
+                        boolean blocked = st.callOwnsAudio() || st.mainAudioBorrowedByCar.get();
+                        if (st.postCallRestore.ready(nowRestoreMs, mode, blocked)) {
+                            log.event("RTSP_AUDIO_RESTORE_RESUMED", "mode=" + mode
+                                + " waitedMs=" + st.postCallRestore.elapsed(nowRestoreMs));
+                            cseq = restoreMainHighAudioAfterTelephony(
+                                ctrlIn, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                            if (st.controlClosed.get()) break;
+                            boolean pending = st.resumeMainAudioAfterTelephony || st.resumeNavAudioAfterTelephony;
+                            st.postCallRestore.completeAttempt(System.nanoTime() / 1_000_000L, pending);
+                            log.event("RTSP_AUDIO_RESTORE_RESULT", "main=" + st.carPlayWifiAudioActive
+                                + " nav=" + st.navAudioActive + " pending=" + pending
+                                + " retry=" + st.postCallRestore.isPending());
+                        } else if (st.postCallRestore.shouldReportWait(nowRestoreMs)) {
+                            log.event("RTSP_AUDIO_RESTORE_WAIT", "mode=" + mode + " borrowed="
+                                + st.mainAudioBorrowedByCar.get() + " call=" + st.callOwnsAudio());
                         }
                     }
                 }
@@ -1108,9 +1490,59 @@ public final class StreamSetupProbe {
                                 && st.altScreenClosedByPeer.compareAndSet(true, false)) {
                             st.altScreenReconnectNotBeforeMs.set(0L);
                             int attemptNo = st.altScreenReconnectAttempts.incrementAndGet();
-                            st.altScreenReopenRequested.set(true);
-                            log.event("RTSP_ALT_SCREEN_BACKOFF_REOPEN_QUEUED",
-                                "仪表盘副屏异常断连退避到期，自动排队恢复 (attempt=" + attemptNo + ")");
+                            if (ClusterStreamCoordinator.shouldWaitForShowUiAfterPeerClose(
+                                    st.altDisplayUuid, st.altScreenShowUiReceived.get(), st.altDisplayIsBmwCluster)) {
+                                st.altScreenReSuggestPending.set(true);
+                                log.event("RTSP_ALT_SCREEN_RESUGGEST_QUEUED",
+                                    "仪表盘副屏异常断连退避到期，先补发 changeUIContext+suggestUI 等待车机 showUI (attempt=" + attemptNo + ")");
+                            } else {
+                                st.altScreenReopenRequested.set(true);
+                                log.event("RTSP_ALT_SCREEN_BACKOFF_REOPEN_QUEUED",
+                                    "仪表盘副屏异常断连退避到期，自动排队恢复 (attempt=" + attemptNo + ")");
+                            }
+                        }
+                    }
+                    if (st.altScreenReSuggestPending.compareAndSet(true, false)
+                            && !st.altScreenActive.get()
+                            && !st.altScreenShowUiReceived.get()
+                            && st.videoPortConfirmed.get()
+                            && !st.screenBorrowed.get()
+                            && RtspRunState.clusterMapAltScreenEnabled
+                            && st.altScreenFeatureNegotiated
+                            && st.altDisplayUuid != null && !st.altDisplayUuid.trim().isEmpty()) {
+                        cseq = ClusterStreamCoordinator.sendPeerCloseTeardownIfPending(
+                            ctrlIn, out, st, targetHost, sessionUuid, log, cseq, "peer_close_before_resuggest");
+                        if (st.controlClosed.get() || canceled.getAsBoolean()) {
+                            break;
+                        }
+                        cseq = ClusterStreamCoordinator.sendRestoreMapsUiContextIfNeeded(
+                            ctrlIn, out, st, sessionUuid, log, cseq, "alt_screen_peer_close_resuggest");
+                        if (st.controlClosed.get() || canceled.getAsBoolean()) {
+                            break;
+                        }
+                        try {
+                            int suiCSeq = cseq++;
+                            st.lastCSeq = suiCSeq;
+                            java.util.List<String> suggestUrls = ClusterStreamCoordinator.suggestUiUrlsForCluster(
+                                st.altDisplayUuid, st.altDisplayIsBmwCluster);
+                            byte[] suiBody = RtspMessage.buildSuggestUiUrlsCommandBinaryPlist(suggestUrls);
+                            byte[] suiReq = RtspMessage.postCommand(suiCSeq, sessionUuid, suiBody, st.userAgent);
+                            out.write(suiReq);
+                            out.flush();
+                            log.event("RTSP_ALT_SCREEN_RESUGGEST_SENT", "cseq=" + suiCSeq + " urls=" + suggestUrls);
+                            RtspMessage.Response suiRsp = RtspMessage.readResponse(ctrlIn);
+                            int suiStatus = suiRsp != null ? suiRsp.statusCode : -1;
+                            if (suiStatus == 200) {
+                                st.altScreenSuggestUiSent.set(true);
+                            }
+                            log.event("RTSP_SUGGEST_UI_RESPONSE",
+                                "status=" + suiStatus + " cseq=" + (suiRsp != null ? suiRsp.getCSeq() : -1));
+                        } catch (Exception suiEx) {
+                            if (RtspMessage.isConnectionClosed(suiEx)) {
+                                st.controlClosed.set(true);
+                                break;
+                            }
+                            log.event("RTSP_SUGGEST_UI_WARN", "exception=" + suiEx.getClass().getSimpleName());
                         }
                     }
                     cseq = attemptSetupAltScreenClusterMap(
@@ -1129,8 +1561,10 @@ public final class StreamSetupProbe {
 
                 // 当车机已订阅 iAP2 NowPlaying (0x5000) 时，同步当前媒体曲目与播放状态 (0x5001) 至仪表盘/HUD 并激活方向盘切歌键
                 Iap2OverAirPlayBridge npBridge = st.getExistingIap2Bridge();
+                boolean sentOtherIap2ThisTick = false;
                 if (npBridge != null && npBridge.hasPendingFileTransfer()) {
                     if (npBridge.drainPendingFileTransfer(log)) {
+                        sentOtherIap2ThisTick = true;
                         cseq = drainPendingIap2Messages(ctrlIn, out, st, sessionUuid, log, cseq);
                         if (st.controlClosed.get() || canceled.getAsBoolean()) {
                             break;
@@ -1141,6 +1575,7 @@ public final class StreamSetupProbe {
                         && (npBridge.isNowPlayingInitialPending() || now >= nextNowPlayingPollMs)) {
                     Iap2MediaHidHelper.NowPlayingInfo npInfo = queryNowPlayingForIap2();
                     if (npInfo != null && npBridge.pushNowPlayingUpdate(npInfo, true, log)) {
+                        sentOtherIap2ThisTick = true;
                         cseq = drainPendingIap2Messages(ctrlIn, out, st, sessionUuid, log, cseq);
                         if (st.controlClosed.get() || canceled.getAsBoolean()) {
                             break;
@@ -1151,26 +1586,74 @@ public final class StreamSetupProbe {
 
                 // 轮询高德导航状态以维护 turnByTurn 状态位与 iAP2 RouteGuidance (0x5200)；
                 // 不在会话中发送缺失 resources 的部分 modesChanged，避免 BMW MGU-48 误判主音频已释放导致静音与音量键失效。
-                boolean rgInitialDue = npBridge != null && npBridge.isRouteGuidanceSubscribed()
-                    && npBridge.isRouteGuidanceInitialPending();
+                boolean rgSubscribed = npBridge != null && npBridge.isRouteGuidanceSubscribed();
+                boolean rgInitialPending = npBridge != null && npBridge.isRouteGuidanceInitialPending();
+                long rgSubAtMs = rgSubscribed ? npBridge.getRouteGuidanceSubscribedAtMs() : 0L;
+                long elapsedSinceRgSubMs = rgSubAtMs > 0L
+                    ? Math.max(0L, now - rgSubAtMs)
+                    : DaemonRecoveryPolicy.INITIAL_ROUTE_GUIDANCE_PACING_MS;
+                boolean deferInitialRg = DaemonRecoveryPolicy.shouldDeferInitialRouteGuidance(
+                    rgInitialPending, sentOtherIap2ThisTick, elapsedSinceRgSubMs);
+                boolean rgInitialDue = rgInitialPending && !deferInitialRg;
                 if (rgInitialDue || now >= nextRouteGuidancePollMs) {
                     nextRouteGuidancePollMs = now + 500L;
                     Iap2RouteGuidanceHelper.RouteGuidanceSnapshot rgSnap = queryRouteGuidanceForIap2();
                     boolean navActiveNow = (rgSnap != null && rgSnap.isActiveRoute());
-                    st.turnByTurnActive.set(navActiveNow);
+                    boolean wasNavigating = st.turnByTurnActive.get();
+                    if (st.updateClusterNavigation(navActiveNow)) {
+                        if (wasNavigating != navActiveNow) {
+                            log.event("RTSP_CLUSTER_SCENE_CHANGED", "scene=" + st.clusterScene.get()
+                                + " navigating=" + navActiveNow + " active=" + st.altScreenActive.get()
+                                + " paused=" + st.altScreenPaused.get() + " connId=" + st.altVideoStreamConnectionId);
+                        }
+                    } else if (navActiveNow) {
+                        st.altScreenNavEverActive = true;
+                        st.altScreenNavEndedSinceMs = 0L;
+                        if (DaemonRecoveryPolicy.shouldReopenClusterOnNavStart(
+                                st.altScreenActive.get(),
+                                st.altScreenSetupAttempted.get(),
+                                st.altScreenTeardownPending.get(),
+                                RtspRunState.clusterMapAltScreenEnabled,
+                                st.altScreenFeatureNegotiated,
+                                st.altScreenClosedByStopUi.get(),
+                                st.altScreenTornDownOnNavEnd.get())) {
+                            st.altScreenTornDownOnNavEnd.set(false);
+                            st.lastSentUiContextUrl = "";
+                            st.altScreenReopenRequested.set(true);
+                        }
+                    } else if (st.altScreenActive.get() && st.altScreenNavEverActive) {
+                        if (st.altScreenNavEndedSinceMs == 0L) {
+                            st.altScreenNavEndedSinceMs = now;
+                        } else if (DaemonRecoveryPolicy.shouldTeardownClusterOnNavEnd(
+                                st.altScreenActive.get(), false,
+                                st.altScreenNavEverActive, st.altScreenNavEndedSinceMs, now)) {
+                            st.altScreenTeardownPending.set(true);
+                            st.altScreenNavEverActive = false;
+                            st.altScreenNavEndedSinceMs = 0L;
+                            st.altScreenTornDownOnNavEnd.set(true);
+                            st.altScreenClosedByStopUi.set(false);
+                            log.event("RTSP_ALT_SCREEN_NAV_END_TEARDOWN",
+                                "debounceMs=" + DaemonRecoveryPolicy.ALT_SCREEN_NAV_END_TEARDOWN_DEBOUNCE_MS);
+                        }
+                    }
+                    boolean wireTurnByTurn = DaemonRecoveryPolicy.shouldReportTurnByTurnActive(
+                        navActiveNow, rgSubscribed);
                     if (st.grantStreamSetupDone.get() && !st.telephonyActive.get()
-                            && !st.controlClosed.get() && navActiveNow != st.lastSentTurnByTurnMode) {
-                        cseq = sendModesChangedForTurnByTurn(ctrlIn, out, st, sessionUuid, navActiveNow, log, cseq);
+                            && !st.controlClosed.get() && !deferInitialRg
+                            && wireTurnByTurn != st.lastSentTurnByTurnMode) {
+                        cseq = sendModesChangedForTurnByTurn(ctrlIn, out, st, sessionUuid, wireTurnByTurn, log, cseq);
                         if (st.controlClosed.get() || canceled.getAsBoolean()) {
                             break;
                         }
                     }
-                    if (npBridge != null && npBridge.isRouteGuidanceSubscribed()
+                    if (rgSubscribed && !deferInitialRg
                             && npBridge.pushRouteGuidanceUpdate(rgSnap, log)) {
                         cseq = drainPendingIap2Messages(ctrlIn, out, st, sessionUuid, log, cseq);
                         if (st.controlClosed.get() || canceled.getAsBoolean()) {
                             break;
                         }
+                    } else if (rgInitialPending && deferInitialRg) {
+                        nextRouteGuidancePollMs = Math.min(nextRouteGuidancePollMs, now + 120L);
                     }
                 }
 
@@ -1280,16 +1763,40 @@ public final class StreamSetupProbe {
                     log.event("RTSP_SESSION_DISCONNECTED", "车机端已主动关闭事件连接，推流结束");
                     break;
                 }
-                try { Thread.sleep(st.soTimeoutSetter == null ? 50L : 40L); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(awaitingInitialScreen ? 5L : (st.soTimeoutSetter == null ? 50L : 40L)); } catch (InterruptedException ignored) {}
             }
         } finally {
+            Iap2OverAirPlayBridge finalBridge = st.getExistingIap2Bridge();
+            if (finalBridge != null) {
+                log.event("AIRPLAY_IAP2_LOCATION_FINAL", finalBridge.getVehicleLocationSanitizedSummary());
+            }
             activeMicSessionState = null;
             activeMicSessionLog = null;
+            notifyMainScreenBorrowChanged(false);
             st.micCaptureActive.set(false);
             st.micCaptureRequested.set(false);
             st.telephonyActive.set(false);
             st.telephonySetupRequested.set(false);
             st.telephonyTeardownPending.set(false);
+            st.alertRingtoneRequested.set(false);
+            st.alertRingtoneActive.set(false);
+            st.alertRingtoneTeardownPending.set(false);
+            st.alertRingtoneStop.set(true);
+            st.alertRingtoneStartedElapsedMs = 0L;
+            RtspRunState.navSpeechLocalDuckActive = false;
+            java.net.DatagramSocket leftoverAlertUdp = st.activeAlertUdp.getAndSet(null);
+            if (leftoverAlertUdp != null) {
+                try { leftoverAlertUdp.close(); } catch (Exception ignored) {}
+            }
+            java.net.DatagramSocket leftoverAlertCtrlUdp = st.activeAlertControlUdp.getAndSet(null);
+            if (leftoverAlertCtrlUdp != null) {
+                try { leftoverAlertCtrlUdp.close(); } catch (Exception ignored) {}
+            }
+            AudioFrameSource leftoverAlertSrc = st.alertRingtoneSource;
+            st.alertRingtoneSource = null;
+            if (leftoverAlertSrc != null) {
+                try { leftoverAlertSrc.releaseForTelephonyHandoff(); } catch (Exception ignored) {}
+            }
             TelephonySpecListener endSpecListener = telephonySpecListener;
             if (endSpecListener != null) {
                 try { endSpecListener.onTelephonySpecChanged(null); } catch (Throwable ignored) {}
@@ -1356,6 +1863,7 @@ public final class StreamSetupProbe {
             st.grantStreamsMatrixTried.set(false);
             st.videoTcpRefused.set(false);
             st.fallbackUdpStreamActive.set(false);
+            st.pendingUnborrowRefresh.set(false);
             st.activeVideoCipher.set(null);
             oldTcp = st.activeVideoTcp.getAndSet(null);
             st.activeVideoPort.set(H264VideoStreamer.DEFAULT_VIDEO_PORT);
@@ -1394,6 +1902,124 @@ public final class StreamSetupProbe {
         return cseq;
     }
 
+    private static int attemptStartupHeadUnitUi(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            ProbeSession.Log log,
+            int cseq) {
+        if (!st.mayAutoJumpAtStartup()) return cseq;
+        boolean modesChangedOk = false;
+        try {
+            int cmdCSeq = cseq++;
+            st.lastCSeq = cmdCSeq;
+            byte[] takeScreenPlist = RtspMessage.buildModesChangedPlist(true, true, false, false);
+            byte[] takeScreenCmd = RtspMessage.postCommand(cmdCSeq, sessionUuid, takeScreenPlist, st.userAgent);
+            out.write(takeScreenCmd);
+            out.flush();
+            log.event("RTSP_STARTUP_AUTO_JUMP_SENT",
+                "cseq=" + cmdCSeq + " cmd=modesChanged_take_screen len=" + takeScreenCmd.length);
+            RtspMessage.Response cmdRsp = RtspMessage.readResponse(in);
+            modesChangedOk = (cmdRsp != null && cmdRsp.statusCode == 200);
+            log.event("RTSP_STARTUP_AUTO_JUMP_RESPONSE",
+                "status=" + (cmdRsp != null ? cmdRsp.statusCode : -1)
+                    + " cseq=" + (cmdRsp != null ? cmdRsp.getCSeq() : -1));
+        } catch (Exception cmdEx) {
+            if (RtspMessage.isConnectionClosed(cmdEx)) {
+                st.controlClosed.set(true);
+                log.event("RTSP_CONTROL_CHANNEL_CLOSED", "车机已关闭 RTSP 控制连接（启动自动跳转 modesChanged 时）");
+                return cseq;
+            }
+            log.event("RTSP_STARTUP_AUTO_JUMP_WARN", "exception=" + cmdEx.getClass().getSimpleName());
+        }
+        if (st.controlClosed.get()) {
+            return cseq;
+        }
+        if (modesChangedOk && st.hapControlActive && st.mayAutoJumpAtStartup()
+                && st.grantStreamSetupDone.compareAndSet(false, true)) {
+            st.screenGrantRequested.set(true);
+            if (st.videoSource != null) {
+                try { st.videoSource.prepareKeyFrameRefresh(); } catch (Throwable ignored) {}
+            }
+            long connId = st.currentVideoStreamConnectionId();
+            cseq = executeStreamSetupCandidate(
+                in, out, st, targetHost, sessionUuid, st.deviceId,
+                "CarPlayScreenStream-Track1-Latency50-Id" + connId, "1", true, connId,
+                RtspMessage.buildCarPlayScreenStreamBinaryPlist(connId, st.activeDisplayUuid),
+                log, cseq, "RTSP_STARTUP_AUTO_JUMP_STREAM_SETUP",
+                "(opt-in modesChanged 200 OK 后主动发起 Track 1 Stream SETUP 推流以触发车机切屏)", null, true, true);
+            if (st.videoPortConfirmed.get() || st.controlClosed.get()) {
+                st.startupAutoJumpCompletedMs = System.currentTimeMillis();
+                return cseq;
+            }
+            st.grantStreamSetupDone.set(false);
+            st.screenGrantRequested.set(false);
+        }
+        if (!st.controlClosed.get()) {
+            log.event("RTSP_STREAM_SETUP_DEFERRED_FOR_EVENT",
+                "已发送 opt-in modesChanged 接管主屏请求，等待车机授权事件后建立 Track 1 Stream SETUP");
+        }
+        return cseq;
+    }
+
+    private static int sendPostIap2StartupAutoJumpRetry(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            java.util.concurrent.atomic.AtomicInteger activeVideoPort,
+            java.util.concurrent.atomic.AtomicReference<java.net.DatagramSocket> activeVideoUdp,
+            ProbeSession.Log log,
+            int cseq) {
+        try {
+            int cmdCSeq = cseq++;
+            st.lastCSeq = cmdCSeq;
+            boolean takeAudio = carPlayWifiAudioEnabled && hasSupportedMainAudio(st) && st.audioSourceFactory != null;
+            Iap2OverAirPlayBridge br = st.getExistingIap2Bridge();
+            boolean rgSub = br != null && br.isRouteGuidanceSubscribed();
+            boolean wireTurnByTurn = DaemonRecoveryPolicy.shouldReportTurnByTurnActive(
+                st.turnByTurnActive.get(), rgSub);
+            byte[] takeScreenPlist = RtspMessage.buildModesChangedPlist(
+                true, takeAudio, st.telephonyActive.get(), wireTurnByTurn);
+            byte[] takeScreenCmd = RtspMessage.postCommand(cmdCSeq, sessionUuid, takeScreenPlist, st.userAgent);
+            out.write(takeScreenCmd);
+            out.flush();
+            log.event("RTSP_STARTUP_AUTO_JUMP_RETRY_SENT",
+                "cseq=" + cmdCSeq + " cmd=modesChanged_take_screen reason=post_iap2_no_hid len=" + takeScreenCmd.length);
+            RtspMessage.Response cmdRsp = RtspMessage.readResponse(in);
+            log.event("RTSP_STARTUP_AUTO_JUMP_RETRY_RESPONSE",
+                "status=" + (cmdRsp != null ? cmdRsp.statusCode : -1)
+                    + " cseq=" + (cmdRsp != null ? cmdRsp.getCSeq() : -1));
+            java.net.Socket tcpSock = st.activeVideoTcp.get();
+            VideoStreamCipher tcpCipher = (tcpSock != null) ? st.activeVideoCipher.get() : null;
+            if (tcpSock != null && tcpSock.isConnected() && !tcpSock.isClosed()
+                    && tcpCipher != null && tcpCipher.matchesSocket(tcpSock)) {
+                if (st.videoSource != null) {
+                    try { st.videoSource.requestKeyFrame(); } catch (Throwable ignored) {}
+                }
+                H264VideoStreamer.injectCodecConfigRefresh(
+                    tcpSock, activeVideoPort.get(),
+                    st.activeDisplayWidth, st.activeDisplayHeight,
+                    st.videoStream, log, tcpCipher);
+                H264VideoStreamer.injectBurstKeyFramesFromSource(
+                    null, tcpSock, java.net.InetAddress.getByName(targetHost),
+                    activeVideoPort.get(), st.activeDisplayWidth, st.activeDisplayHeight,
+                    2, st.videoStream, log, tcpCipher);
+            }
+        } catch (Exception cmdEx) {
+            if (RtspMessage.isConnectionClosed(cmdEx)) {
+                st.controlClosed.set(true);
+                log.event("RTSP_CONTROL_CHANNEL_CLOSED", "车机已关闭 RTSP 控制连接（启动自动跳转补发 modesChanged 时）");
+            } else {
+                log.event("RTSP_STARTUP_AUTO_JUMP_RETRY_WARN", "exception=" + cmdEx.getClass().getSimpleName());
+            }
+        }
+        return cseq;
+    }
+
     private static int handleModesChangedTransition(InputStream in, OutputStream out, RtspRunState st,
                                                     String targetHost, String sessionUuid,
                                                     byte[] combinedScreenStreamsBody1, byte[] pureScreenStreamsBody1,
@@ -1404,10 +2030,13 @@ public final class StreamSetupProbe {
         boolean modesChangedOk = false;
         try {
             Iap2RouteGuidanceHelper.RouteGuidanceSnapshot rgSnap = queryRouteGuidanceForIap2();
-            st.turnByTurnActive.set(rgSnap != null && rgSnap.isActiveRoute());
+            st.updateClusterNavigation(rgSnap != null && rgSnap.isActiveRoute());
             int cmdCSeq = cseq++;
-            boolean takeAudio = carPlayWifiAudioEnabled && st.supportsMainHighAudioAac48k && st.audioSourceFactory != null;
-            boolean turnByTurnNow = st.turnByTurnActive.get();
+            boolean takeAudio = carPlayWifiAudioEnabled && hasSupportedMainAudio(st) && st.audioSourceFactory != null;
+            Iap2OverAirPlayBridge br = st.getExistingIap2Bridge();
+            boolean rgSub = br != null && br.isRouteGuidanceSubscribed();
+            boolean turnByTurnNow = DaemonRecoveryPolicy.shouldReportTurnByTurnActive(
+                st.turnByTurnActive.get(), rgSub);
             byte[] modesPlist = RtspMessage.buildModesChangedPlist(
                 true, takeAudio, st.telephonyActive.get(), turnByTurnNow);
             byte[] modesCmd = RtspMessage.postCommand(cmdCSeq, sessionUuid, modesPlist, st.userAgent);
@@ -1499,8 +2128,10 @@ public final class StreamSetupProbe {
                     log.event("RTSP_CHANGE_UI_CONTEXT_SENT", "cseq=" + uiCSeq
                         + " (响应车机 requestUI 的非空 URL，长度=" + trimmedUrl.length() + ") len=" + uiCmd.length);
                     RtspMessage.Response uiRsp = RtspMessage.readResponse(in);
-                    st.lastSentUiContextUrl = trimmedUrl;
-                    st.lastSentUiContextMainConnId = curMainConnId;
+                    if (uiRsp != null && uiRsp.statusCode == 200) {
+                        st.lastSentUiContextUrl = trimmedUrl;
+                        st.lastSentUiContextMainConnId = curMainConnId;
+                    }
                     if (uiRsp != null) {
                         log.event("RTSP_CHANGE_UI_CONTEXT_RESPONSE", "status=" + uiRsp.statusCode + " " + uiRsp.statusMessage + " cseq=" + uiRsp.getCSeq());
                     }
@@ -1537,6 +2168,15 @@ public final class StreamSetupProbe {
                 }
                 java.net.DatagramSocket transUdp = selectFallbackUdpIfNoTcp(activeVideoUdp, tcpSock, st.localIp, log);
                 VideoStreamCipher tcpCipher = (tcpSock != null) ? st.activeVideoCipher.get() : null;
+                if (!openingFreshTcp && tcpSock != null && tcpCipher != null && tcpCipher.matchesSocket(tcpSock)) {
+                    if (st.videoSource != null) {
+                        try { st.videoSource.requestKeyFrame(); } catch (Throwable ignored) {}
+                    }
+                    H264VideoStreamer.injectCodecConfigRefresh(
+                        tcpSock, activeVideoPort.get(),
+                        st.activeDisplayWidth, st.activeDisplayHeight,
+                        st.videoStream, log, tcpCipher);
+                }
                 int grantBurstCount = (tcpCipher != null && tcpCipher.matchesSocket(tcpSock)) ? 2 : 5;
                 H264VideoStreamer.injectBurstKeyFramesFromSource(
                     transUdp,
@@ -1622,10 +2262,12 @@ public final class StreamSetupProbe {
         if (!hasBtId) {
             return cseq;
         }
-        if (skipDisableBluetooth) {
+        if (skipDisableBluetooth || HeadunitProfileRegistry.shouldSuppressDisableBluetoothForModel(null, st.headunitModel)) {
             if (st.postVideoHandoffAttempted.compareAndSet(false, true)) {
-                log.event("RTSP_DISABLE_BLUETOOTH_SKIPPED",
-                    "reason=preserve_bt_audio_hfp (保留车机蓝牙音频与免提通话通道)");
+                String reason = skipDisableBluetooth
+                    ? "preserve_bt_audio_hfp (保留车机蓝牙音频与免提通话通道)"
+                    : ("model_quirk model=" + st.headunitModel);
+                log.event("RTSP_DISABLE_BLUETOOTH_SKIPPED", "reason=" + reason);
                 if (st.onSessionSetupSuccess != null) {
                     try { st.onSessionSetupSuccess.run(); } catch (Exception ignored) {}
                 }
@@ -1717,6 +2359,76 @@ public final class StreamSetupProbe {
         return attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, false);
     }
 
+    private static boolean hasSupportedMainAudio(RtspRunState st) {
+        if (st == null) return false;
+        if (st.supportsMainHighAudioAac48k) return true;
+        return (RtspRunState.lowLatencyMainAudioEnabled || RtspRunState.autoVideoLowLatencyAudioEnabled)
+            && CarPlayAudioStreamer.resolveLowLatencyMainAudioSpec(st.lowLatencyMainAudioOutputFormats) != null;
+    }
+
+    private static VideoBitrateAdapter adaptMainVideoBitrate(
+            VideoBitrateAdapter adapter,
+            RtspRunState st,
+            VideoStreamCipher loopCipher,
+            ProbeSession.Log log) {
+        int nomBitrate = st.videoStream.configuredBitrateBps();
+        if (nomBitrate <= 0) {
+            return adapter;
+        }
+        boolean isHevc = st.videoStream.isHevc();
+        boolean altActive = st.altScreenActive.get();
+        boolean mainVideoActive = AppCatalog.isKnownVideoPackage(lastKnownPrimaryPackage);
+        int effTarget = VideoBitrateAdapter.resolveEffectiveMainTargetBps(
+            nomBitrate, altActive, mainVideoActive, isHevc);
+        String capReason = altActive ? "dual_screen_cap" : "video_playback_cap";
+        if (adapter == null) {
+            int minFloor = isHevc
+                ? VideoBitrateAdapter.MIN_HEVC_BITRATE_BPS
+                : VideoBitrateAdapter.MIN_BITRATE_BPS;
+            adapter = new VideoBitrateAdapter(effTarget, minFloor, true);
+            if (effTarget < nomBitrate) {
+                st.videoStream.updateBitrateBps(effTarget);
+                log.event("VIDEO_BITRATE_ADAPTED",
+                    "bitrate=" + effTarget + " prev=" + nomBitrate + " reason=" + capReason);
+            }
+        } else {
+            int prevCapBps = adapter.getCurrentBitrateBps();
+            int capBps = adapter.setTargetBitrateBps(effTarget);
+            if (capBps > 0) {
+                st.videoStream.updateBitrateBps(capBps);
+                log.event("VIDEO_BITRATE_ADAPTED",
+                    "bitrate=" + capBps + " prev=" + prevCapBps + " reason=" + capReason);
+            }
+        }
+        long writeMs = loopCipher.getLastWriteMs();
+        int prevBps = adapter.getCurrentBitrateBps();
+        int nextBps = adapter.onTcpWriteSample(writeMs, System.currentTimeMillis());
+        if (nextBps > 0) {
+            st.videoStream.updateBitrateBps(nextBps);
+            log.event("VIDEO_BITRATE_ADAPTED",
+                "bitrate=" + nextBps + " prev=" + prevBps + " writeMs=" + writeMs);
+        }
+        return adapter;
+    }
+
+    public static boolean shouldUseLowLatencyMainAudio(RtspRunState st, String foregroundPkg) {
+        return AudioStreamCoordinator.shouldUseLowLatencyMainAudio(st, foregroundPkg);
+    }
+
+    /**
+     * Suppresses video AV-sync delay buffering whenever low-latency {@code type=100} main audio is
+     * already active or about to be hot-swapped in, avoiding the startup {@code 0 -> 180ms -> 0}
+     * stall/catch-up glitch when launching a video app.
+     */
+    public static int resolveEffectiveAvSyncDelayMs(
+            boolean lowLatencyAudioActiveOrPending,
+            int avSyncMode,
+            int configuredAvSyncDelayMs,
+            String activeFrontVideoPkg) {
+        return AudioStreamCoordinator.resolveEffectiveAvSyncDelayMs(
+            lowLatencyAudioActiveOrPending, avSyncMode, configuredAvSyncDelayMs, activeFrontVideoPkg);
+    }
+
     private static int attemptSetupMainHighAudio(
             InputStream in,
             OutputStream out,
@@ -1727,8 +2439,23 @@ public final class StreamSetupProbe {
             ProbeSession.Log log,
             int cseq,
             boolean allowWithoutVideo) {
+        return attemptSetupMainHighAudio(
+            in, out, st, targetHost, sessionUuid, canceled, log, cseq, allowWithoutVideo, null);
+    }
+
+    private static int attemptSetupMainHighAudio(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            BooleanSupplier canceled,
+            ProbeSession.Log log,
+            int cseq,
+            boolean allowWithoutVideo,
+            Boolean forceLowLatency) {
         if (st == null || st.controlClosed.get() || (!allowWithoutVideo && !st.videoPortConfirmed.get())
-                || !carPlayWifiAudioEnabled || !st.supportsMainHighAudioAac48k || st.audioSourceFactory == null) {
+                || !carPlayWifiAudioEnabled || !hasSupportedMainAudio(st) || st.audioSourceFactory == null) {
             return cseq;
         }
         if (!st.audioSetupAttempted.compareAndSet(false, true)) {
@@ -1763,7 +2490,25 @@ public final class StreamSetupProbe {
             byte[] initialKey = CarPlayAudioStreamer.resolveAudioStreamKey(
                 st.hapControlActive ? st.hapSharedKey : null, audioConnId, fallbackRandomShk);
 
-            byte[] body = CarPlayAudioStreamer.buildMainHighAudioSetupPlist(audioConnId, initialKey, localControlPort);
+            boolean wantLowLatency = (forceLowLatency != null)
+                ? forceLowLatency.booleanValue()
+                : shouldUseLowLatencyMainAudio(st, videoPlayingInFront() ? lastKnownPrimaryPackage : "");
+            CarPlayAudioStreamer.NavAudioFormatSpec lowLatencySpec = wantLowLatency
+                ? CarPlayAudioStreamer.resolveLowLatencyMainAudioSpec(st.lowLatencyMainAudioOutputFormats)
+                : null;
+            boolean usingLowLatency = (lowLatencySpec != null);
+            int setupLatencyMs = usingLowLatency
+                ? (st.lowLatencyMainAudioLatencyMs >= 0
+                    ? st.lowLatencyMainAudioLatencyMs
+                    : CarPlayAudioStreamer.DEFAULT_LOW_LATENCY_AUDIO_MS)
+                : (st.mainHighAudioLatencyMs >= 0
+                    ? st.mainHighAudioLatencyMs
+                    : CarPlayAudioStreamer.DEFAULT_SETUP_AUDIO_LATENCY_MS);
+            byte[] body = usingLowLatency
+                ? CarPlayAudioStreamer.buildLowLatencyMainAudioSetupPlist(
+                    audioConnId, initialKey, lowLatencySpec, localControlPort, setupLatencyMs)
+                : CarPlayAudioStreamer.buildMainHighAudioSetupPlist(
+                    audioConnId, initialKey, localControlPort, setupLatencyMs);
             int audioCSeq = cseq++;
             st.lastCSeq = audioCSeq;
             byte[] req = RtspMessage.setupAirPlay2Stream(
@@ -1771,8 +2516,14 @@ public final class StreamSetupProbe {
             out.write(req);
             out.flush();
             log.event("RTSP_AUDIO_SETUP_SENT",
-                "cseq=" + audioCSeq + " type=102 audioType=media audioFormat=0x800000 connId=" + audioConnId
-                    + " localControlPort=" + localControlPort + " len=" + body.length);
+                "cseq=" + audioCSeq
+                    + " type=" + (usingLowLatency ? CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO : CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO)
+                    + " audioType=" + (usingLowLatency ? "default" : "media")
+                    + " audioFormat=0x" + Long.toHexString(usingLowLatency ? lowLatencySpec.formatMask : CarPlayAudioStreamer.AUDIO_FORMAT_AAC_LC_48K_STEREO)
+                    + " connId=" + audioConnId
+                    + " localControlPort=" + localControlPort + " audioLatencyMs=" + setupLatencyMs
+                    + (usingLowLatency ? " mode=low_latency" : "")
+                    + " len=" + body.length);
             RtspMessage.Response rsp = RtspMessage.readResponse(in);
             int status = rsp != null ? rsp.statusCode : -1;
             int rspLen = (rsp != null && rsp.body != null) ? rsp.body.length : 0;
@@ -1780,7 +2531,11 @@ public final class StreamSetupProbe {
                 "status=" + status + " cseq=" + (rsp != null ? rsp.getCSeq() : -1) + " len=" + rspLen);
 
             if (status != 200 && localControlPort > 0 && !st.controlClosed.get()) {
-                byte[] noCtrlBody = CarPlayAudioStreamer.buildMainHighAudioSetupPlist(audioConnId, initialKey, 0);
+                byte[] noCtrlBody = usingLowLatency
+                    ? CarPlayAudioStreamer.buildLowLatencyMainAudioSetupPlist(
+                        audioConnId, initialKey, lowLatencySpec, 0, setupLatencyMs)
+                    : CarPlayAudioStreamer.buildMainHighAudioSetupPlist(
+                        audioConnId, initialKey, 0, setupLatencyMs);
                 int retryCSeq = cseq++;
                 st.lastCSeq = retryCSeq;
                 byte[] retryReq = RtspMessage.setupAirPlay2Stream(
@@ -1788,8 +2543,39 @@ public final class StreamSetupProbe {
                 out.write(retryReq);
                 out.flush();
                 log.event("RTSP_AUDIO_SETUP_SENT",
-                    "cseq=" + retryCSeq + " type=102 audioType=media audioFormat=0x800000 connId=" + audioConnId
+                    "cseq=" + retryCSeq
+                        + " type=" + (usingLowLatency ? CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO : CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO)
+                        + " audioType=" + (usingLowLatency ? "default" : "media")
+                        + " audioFormat=0x" + Long.toHexString(usingLowLatency ? lowLatencySpec.formatMask : CarPlayAudioStreamer.AUDIO_FORMAT_AAC_LC_48K_STEREO)
+                        + " connId=" + audioConnId
                         + " localControlPort=0 retry=no_ctrl_port len=" + noCtrlBody.length);
+                rsp = RtspMessage.readResponse(in);
+                status = rsp != null ? rsp.statusCode : -1;
+                rspLen = (rsp != null && rsp.body != null) ? rsp.body.length : 0;
+                log.event("RTSP_AUDIO_SETUP_RESPONSE",
+                    "status=" + status + " cseq=" + (rsp != null ? rsp.getCSeq() : -1) + " len=" + rspLen);
+            }
+
+            if (usingLowLatency && status != 200 && st.supportsMainHighAudioAac48k && !st.controlClosed.get()) {
+                log.event("RTSP_AUDIO_LOW_LATENCY_FALLBACK",
+                    "reason=type100_rejected status=" + status + " fallback=type102_aac48k");
+                usingLowLatency = false;
+                lowLatencySpec = null;
+                setupLatencyMs = st.mainHighAudioLatencyMs >= 0
+                    ? st.mainHighAudioLatencyMs
+                    : CarPlayAudioStreamer.DEFAULT_SETUP_AUDIO_LATENCY_MS;
+                byte[] fbBody = CarPlayAudioStreamer.buildMainHighAudioSetupPlist(
+                    audioConnId, initialKey, localControlPort, setupLatencyMs);
+                int fbCSeq = cseq++;
+                st.lastCSeq = fbCSeq;
+                byte[] fbReq = RtspMessage.setupAirPlay2Stream(
+                    fbCSeq, targetHost, 0, "1", sessionUuid, null, fbBody, st.userAgent);
+                out.write(fbReq);
+                out.flush();
+                log.event("RTSP_AUDIO_SETUP_SENT",
+                    "cseq=" + fbCSeq + " type=102 audioType=media audioFormat=0x800000 connId=" + audioConnId
+                        + " localControlPort=" + localControlPort + " audioLatencyMs=" + setupLatencyMs
+                        + " fallback=from_low_latency len=" + fbBody.length);
                 rsp = RtspMessage.readResponse(in);
                 status = rsp != null ? rsp.statusCode : -1;
                 rspLen = (rsp != null && rsp.body != null) ? rsp.body.length : 0;
@@ -1819,9 +2605,12 @@ public final class StreamSetupProbe {
                             + InfoDescriptorParser.summarizeStreamSetupBody(audioDict));
                 }
                 if (audioDataPort != null && audioDataPort > 0) {
-                    AudioFrameSource source = st.audioSourceFactory.create(log);
+                    AudioFrameSource source = usingLowLatency
+                        ? st.audioSourceFactory.create(log, lowLatencySpec.formatMask)
+                        : st.audioSourceFactory.create(log);
                     if (source != null) {
-                        boolean preferUdp = (audioControlPort != null && audioControlPort > 0);
+                        // CarPlay type=100 (low-latency MainAudio) is UDP-only on BMW MGU; forcing UDP avoids a 1.5s TCP connect timeout + 75+ dropped frames on 102->100 switches.
+                        boolean preferUdp = usingLowLatency || (audioControlPort != null && audioControlPort > 0);
                         boolean started = false;
                         if (!preferUdp) {
                             java.net.Socket audioSock = new java.net.Socket();
@@ -1839,9 +2628,13 @@ public final class StreamSetupProbe {
                                 audioSock.connect(new java.net.InetSocketAddress(targetHost, audioDataPort.intValue()), 1500);
                                 st.activeAudioTcp.set(audioSock);
                                 st.activeMainAudioConnId = effectiveConnId;
+                                st.activeMainAudioStreamType = usingLowLatency
+                                    ? CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+                                    : CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
                                 st.audioSource = source;
                                 st.audioPumpStop.set(false);
                                 st.carPlayWifiAudioActive = true;
+                                st.navAudioSessionEnabled = RtspRunState.independentNavAudioEnabled;
                                 CarPlayAudioStreamer.startAudioPumpThread(
                                     audioSock, effectiveKey, source, st.audioPumpStop, canceled, log);
                                 started = true;
@@ -1864,10 +2657,13 @@ public final class StreamSetupProbe {
                                 audioUdp = new java.net.DatagramSocket();
                             }
                             try { audioUdp.setSendBufferSize(64 * 1024); } catch (Exception ignored) {}
-                            try { audioUdp.setTrafficClass(QOS_DSCP_CS4); } catch (Exception ignored) {}
+                            try { audioUdp.setTrafficClass(QOS_DSCP_EF); } catch (Exception ignored) {}
                             java.net.InetAddress dstAddr = java.net.InetAddress.getByName(targetHost);
                             st.activeAudioUdp.set(audioUdp);
                             st.activeMainAudioConnId = effectiveConnId;
+                            st.activeMainAudioStreamType = usingLowLatency
+                                ? CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+                                : CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
                             if (audioControlUdp != null) {
                                 st.activeAudioControlUdp.set(audioControlUdp);
                                 controlUdpHandedOff = true;
@@ -1883,15 +2679,32 @@ public final class StreamSetupProbe {
                                 startAudioControlRxListener(
                                     audioControlUdp, retransmitCache, st.audioPumpStop, canceled, log);
                             }
+                            int leadSamples = usingLowLatency
+                                ? CarPlayAudioStreamer.computeLowLatencyLeadSamples(
+                                    lowLatencySpec.sampleRateHz, setupLatencyMs)
+                                : CarPlayAudioStreamer.computeMainHighLeadSamples(48_000, setupLatencyMs);
+                            st.navAudioSessionEnabled = RtspRunState.independentNavAudioEnabled;
                             CarPlayAudioStreamer.startAudioUdpPumpThread(
                                 audioUdp, dstAddr, audioDataPort.intValue(), effectiveKey, source,
                                 st.audioPumpStop, canceled, log,
                                 audioControlUdp, remoteCtrlPort,
-                                CarPlayAudioStreamer.DEFAULT_AUDIO_LATENCY_SAMPLES, keySource,
-                                retransmitCache);
+                                leadSamples, keySource,
+                                retransmitCache,
+                                st.mainAudioBorrowedByCar,
+                                st.mainAudioResyncRequested);
                         }
                     } else {
                         log.event("RTSP_AUDIO_SETUP_WARN", "reason=audio_source_unavailable dataPort=" + audioDataPort);
+                        if (st.postCallRestore.isPending() && effectiveConnId > 0L) {
+                            int cleanupSeq = cseq++;
+                            st.lastCSeq = cleanupSeq;
+                            byte[] cleanup = AirplayPlistBuilders.buildMainAudioTeardownPlist(effectiveConnId);
+                            out.write(RtspMessage.teardownStream(cleanupSeq, targetHost, sessionUuid, cleanup, st.userAgent));
+                            out.flush();
+                            RtspMessage.Response result = RtspMessage.readResponse(in);
+                            log.event("RTSP_AUDIO_RESTORE_CLEANUP", "connId=" + effectiveConnId
+                                + " status=" + (result == null ? -1 : result.statusCode));
+                        }
                     }
                 } else {
                     log.event("RTSP_AUDIO_SETUP_WARN", "reason=no_data_port status=200");
@@ -2087,7 +2900,9 @@ public final class StreamSetupProbe {
             return cseq;
         }
         long connId = st.activeMainAudioConnId;
+        int activeStreamType = st.activeMainAudioStreamType;
         st.activeMainAudioConnId = 0L;
+        st.activeMainAudioStreamType = CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
         st.carPlayWifiAudioActive = false;
         st.resumeMainAudioAfterTelephony = true;
         st.audioPumpStop.set(true);
@@ -2116,19 +2931,294 @@ public final class StreamSetupProbe {
         try {
             int tdCSeq = cseq++;
             st.lastCSeq = tdCSeq;
-            byte[] tdBody = AirplayPlistBuilders.buildMainAudioTeardownPlist(connId);
+            byte[] tdBody = AirplayPlistBuilders.buildMainAudioTeardownPlist(activeStreamType, connId);
             byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
             out.write(tdReq);
             out.flush();
             RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
             log.event("RTSP_AUDIO_PAUSED_FOR_TELEPHONY",
-                "type=102 connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
+                "type=" + activeStreamType + " connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
         } catch (Exception ex) {
             if (RtspMessage.isConnectionClosed(ex)) {
                 st.controlClosed.set(true);
                 return cseq;
             }
             log.event("RTSP_AUDIO_PAUSED_FOR_TELEPHONY_WARN",
+                "connId=" + connId + " exception=" + ex.getClass().getSimpleName());
+        }
+        return cseq;
+    }
+
+    /**
+     * Tears down the independent navigation audio channel ({@code type=101}) before entering
+     * telephony so BMW MGU does not leave the pre-call nav channel detached/muted after
+     * {@code phoneCall=controller -> idle}; {@link #restoreMainHighAudioAfterTelephony} re-establishes
+     * a fresh {@code type=101} stream once the call ends.
+     */
+    private static int pauseNavAudio(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            ProbeSession.Log log,
+            int cseq, String reason) {
+        if (st == null) return cseq;
+        boolean hadNavAudio = st.navAudioActive
+            || st.activeNavAudioConnId > 0L
+            || st.activeNavAudioUdp.get() != null
+            || st.activeNavAudioTcp.get() != null;
+        if (!hadNavAudio) {
+            return cseq;
+        }
+        long connId = st.activeNavAudioConnId;
+        if (st.navDuckCurrentlyDucked) {
+            cseq = handleNavDuckAudioCommand(in, out, st, sessionUuid, false, log, cseq);
+        }
+        st.navDuckRequest.set(0);
+        st.activeNavAudioConnId = 0L;
+        st.navAudioActive = false;
+        st.resumeNavAudioAfterTelephony = true;
+        st.navAudioPumpStop.set(true);
+        st.navDuckCurrentlyDucked = false;
+        java.net.DatagramSocket oldUdp = st.activeNavAudioUdp.getAndSet(null);
+        if (oldUdp != null) {
+            try { oldUdp.close(); } catch (Exception ignored) {}
+        }
+        java.net.DatagramSocket oldCtrlUdp = st.activeNavAudioControlUdp.getAndSet(null);
+        if (oldCtrlUdp != null) {
+            try { oldCtrlUdp.close(); } catch (Exception ignored) {}
+        }
+        java.net.Socket oldTcp = st.activeNavAudioTcp.getAndSet(null);
+        if (oldTcp != null) {
+            try { oldTcp.close(); } catch (Exception ignored) {}
+        }
+        AudioFrameSource oldSrc = st.navAudioSource;
+        st.navAudioSource = null;
+        if (oldSrc != null) {
+            try { oldSrc.releaseForTelephonyHandoff(); } catch (Exception ignored) {}
+        }
+        if (st.controlClosed.get() || connId <= 0L) {
+            return cseq;
+        }
+        try {
+            int tdCSeq = cseq++;
+            st.lastCSeq = tdCSeq;
+            byte[] tdBody = AirplayPlistBuilders.buildMainAudioTeardownPlist(
+                CarPlayAudioStreamer.STREAM_TYPE_ALT_AUDIO, connId);
+            byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
+            out.write(tdReq);
+            out.flush();
+            RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
+            log.event("RTSP_NAV_AUDIO_PAUSED", "reason=" + reason
+                + " type=101 connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                return cseq;
+            }
+            log.event("RTSP_NAV_AUDIO_PAUSED_WARN", "reason=" + reason
+                + " connId=" + connId + " exception=" + ex.getClass().getSimpleName());
+        }
+        return cseq;
+    }
+
+    private static final long AUDIO_HOTSWAP_EXIT_DEBOUNCE_MS = 6_000L;
+    private static final long AUDIO_HOTSWAP_MUSIC_EXIT_DEBOUNCE_MS = 1_500L;
+    private static final long AUDIO_HOTSWAP_SAME_VIDEO_APP_EXIT_DEBOUNCE_MS = 25_000L;
+    private static final long AUDIO_HOTSWAP_COOLDOWN_MS = 1500L;
+    static final long ALERT_RINGTONE_MAX_DURATION_MS = 60_000L;
+
+    public static long resolveVideoAudioExitDebounceMs(String foregroundPkg) {
+        return AudioStreamCoordinator.resolveVideoAudioExitDebounceMs(foregroundPkg);
+    }
+
+    public static boolean shouldSkipNavAudioForMainStream(
+            int activeMainAudioStreamType,
+            boolean lowLatencyMainAudioEnabled) {
+        return activeMainAudioStreamType == CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+            || lowLatencyMainAudioEnabled;
+    }
+
+    public static boolean shouldDeferUnborrowType102RebuildForVideoHotSwap(
+            boolean videoPlayingInFront,
+            boolean autoVideoLowLatencyEnabled,
+            boolean alwaysLowLatencyEnabled,
+            boolean hotSwapDisabledForSession,
+            boolean supportsLowLatencyFormat) {
+        return AudioStreamCoordinator.shouldDeferUnborrowType102RebuildForVideoHotSwap(
+            videoPlayingInFront, autoVideoLowLatencyEnabled, alwaysLowLatencyEnabled,
+            hotSwapDisabledForSession, supportsLowLatencyFormat);
+    }
+
+    private static int attemptMainAudioUnborrowRebuild(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            BooleanSupplier canceled,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || !st.mainAudioRebuildRequested.compareAndSet(true, false)) {
+            return cseq;
+        }
+        if (st.controlClosed.get() || !st.videoPortConfirmed.get() || !carPlayWifiAudioEnabled
+                || !st.carPlayWifiAudioActive || st.mainAudioBorrowedByCar.get() || st.telephonyActive.get()
+                || st.activeMainAudioStreamType != CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO) {
+            return cseq;
+        }
+        boolean supportsLowLatency = CarPlayAudioStreamer.resolveLowLatencyMainAudioSpec(
+            st.lowLatencyMainAudioOutputFormats) != null;
+        if (shouldDeferUnborrowType102RebuildForVideoHotSwap(
+                videoPlayingInFront(),
+                RtspRunState.autoVideoLowLatencyAudioEnabled,
+                RtspRunState.lowLatencyMainAudioEnabled,
+                st.audioHotSwapDisabledForSession,
+                supportsLowLatency)) {
+            log.event("RTSP_AUDIO_UNBORROW_REBUILD_DEFERRED", "reason=video_hotswap_pending");
+            return cseq;
+        }
+        log.event("RTSP_AUDIO_UNBORROW_REBUILD_START", "type=102 connId=" + st.activeMainAudioConnId);
+        cseq = teardownMainAudioForHotSwap(in, out, st, sessionUuid, log, cseq);
+        if (st.controlClosed.get()) return cseq;
+        st.audioSetupAttempted.set(false);
+        cseq = attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, false, Boolean.FALSE);
+        st.lastAudioHotSwapMs = System.currentTimeMillis();
+        return cseq;
+    }
+
+    private static int attemptAutoVideoAudioHotSwap(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            BooleanSupplier canceled,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || st.controlClosed.get() || !st.videoPortConfirmed.get()
+                || !carPlayWifiAudioEnabled || !st.carPlayWifiAudioActive || st.telephonyActive.get()
+                || !RtspRunState.autoVideoLowLatencyAudioEnabled || RtspRunState.lowLatencyMainAudioEnabled
+                || st.audioHotSwapDisabledForSession || !st.supportsMainHighAudioAac48k) {
+            return cseq;
+        }
+        if (CarPlayAudioStreamer.resolveLowLatencyMainAudioSpec(st.lowLatencyMainAudioOutputFormats) == null) {
+            return cseq;
+        }
+        boolean inVideoApp = videoPlayingInFront();
+        boolean currentlyLowLatency = (st.activeMainAudioStreamType == CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO);
+        long now = System.currentTimeMillis();
+        if (inVideoApp && !currentlyLowLatency) {
+            st.videoAppExitDetectedMs = 0L;
+            if (st.lastAudioHotSwapMs > 0L && (now - st.lastAudioHotSwapMs) < AUDIO_HOTSWAP_COOLDOWN_MS) {
+                return cseq;
+            }
+            log.event("RTSP_AUDIO_HOTSWAP_START", "dir=102->100 pkg=" + lastKnownPrimaryPackage);
+            cseq = pauseNavAudio(in, out, st, sessionUuid, log, cseq, "video_hotswap");
+            if (st.controlClosed.get()) return cseq;
+            cseq = teardownMainAudioForHotSwap(in, out, st, sessionUuid, log, cseq);
+            if (st.controlClosed.get()) return cseq;
+            st.audioSetupAttempted.set(false);
+            cseq = attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, false, Boolean.TRUE);
+            if (st.activeMainAudioStreamType == CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO) {
+                // Keep type=101 torn down while type=100 (audioType=default) is active so BMW MGU
+                // does not mute navigation prompts; Amap nav voice mixes into REMOTE_SUBMIX type=100
+                // via Android AudioFocus ducking and type=101 resumes on 100->102.
+                log.event("RTSP_NAV_AUDIO_DEFERRED_FOR_TYPE100", "dir=102->100");
+            } else if (st.resumeNavAudioAfterTelephony && !st.controlClosed.get()) {
+                st.resumeNavAudioAfterTelephony = false;
+                st.navAudioSetupAttempted.set(false);
+                log.event("RTSP_NAV_AUDIO_RESTORE_AFTER_HOTSWAP", "dir=102->100 fallback=102");
+                cseq = attemptSetupNavAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+            }
+            st.lastAudioHotSwapMs = System.currentTimeMillis();
+            if (!st.controlClosed.get() && st.activeMainAudioStreamType != CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO) {
+                st.audioHotSwapDisabledForSession = true;
+                log.event("RTSP_AUDIO_HOTSWAP_DISABLED_FOR_SESSION", "reason=type100_rejected_during_hotswap");
+            }
+        } else if (!inVideoApp && currentlyLowLatency) {
+            if (st.videoAppExitDetectedMs == 0L) {
+                st.videoAppExitDetectedMs = now;
+                return cseq;
+            }
+            if ((now - st.videoAppExitDetectedMs) < resolveVideoAudioExitDebounceMs(lastKnownPrimaryPackage)) {
+                return cseq;
+            }
+            if (videoPlayingInFront()) {
+                st.videoAppExitDetectedMs = 0L;
+                return cseq;
+            }
+            st.videoAppExitDetectedMs = 0L;
+            log.event("RTSP_AUDIO_HOTSWAP_START", "dir=100->102 pkg=" + lastKnownPrimaryPackage);
+            cseq = pauseNavAudio(in, out, st, sessionUuid, log, cseq, "video_hotswap");
+            if (st.controlClosed.get()) return cseq;
+            cseq = teardownMainAudioForHotSwap(in, out, st, sessionUuid, log, cseq);
+            if (st.controlClosed.get()) return cseq;
+            st.audioSetupAttempted.set(false);
+            cseq = attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, false, Boolean.FALSE);
+            if (st.resumeNavAudioAfterTelephony && !st.controlClosed.get()) {
+                st.resumeNavAudioAfterTelephony = false;
+                st.navAudioSetupAttempted.set(false);
+                log.event("RTSP_NAV_AUDIO_RESTORE_AFTER_HOTSWAP", "dir=100->102");
+                cseq = attemptSetupNavAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+            }
+            st.lastAudioHotSwapMs = System.currentTimeMillis();
+        } else if (inVideoApp) {
+            st.videoAppExitDetectedMs = 0L;
+        }
+        return cseq;
+    }
+
+    private static int teardownMainAudioForHotSwap(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            ProbeSession.Log log,
+            int cseq) {
+        long connId = st.activeMainAudioConnId;
+        int activeStreamType = st.activeMainAudioStreamType;
+        st.activeMainAudioConnId = 0L;
+        st.carPlayWifiAudioActive = false;
+        st.audioPumpStop.set(true);
+        java.net.DatagramSocket oldUdp = st.activeAudioUdp.getAndSet(null);
+        if (oldUdp != null) {
+            try { oldUdp.close(); } catch (Exception ignored) {}
+        }
+        java.net.DatagramSocket oldCtrlUdp = st.activeAudioControlUdp.getAndSet(null);
+        if (oldCtrlUdp != null) {
+            try { oldCtrlUdp.close(); } catch (Exception ignored) {}
+        }
+        java.net.Socket oldTcp = st.activeAudioTcp.getAndSet(null);
+        if (oldTcp != null) {
+            try { oldTcp.close(); } catch (Exception ignored) {}
+        }
+        AudioFrameSource oldSrc = st.audioSource;
+        st.audioSource = null;
+        if (oldSrc != null) {
+            // Preserve active media playback during 102 <-> 100 hot-swaps so video apps
+            // (e.g. Bilibili resumed right after telephony) are not paused by disconnect cleanup.
+            try { oldSrc.releaseForHotSwap(); } catch (Exception ignored) {}
+        }
+        if (st.controlClosed.get() || connId <= 0L) {
+            return cseq;
+        }
+        try {
+            int tdCSeq = cseq++;
+            st.lastCSeq = tdCSeq;
+            byte[] tdBody = AirplayPlistBuilders.buildMainAudioTeardownPlist(activeStreamType, connId);
+            byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
+            out.write(tdReq);
+            out.flush();
+            RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
+            log.event("RTSP_AUDIO_HOTSWAP_TEARDOWN",
+                "type=" + activeStreamType + " connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                return cseq;
+            }
+            log.event("RTSP_AUDIO_HOTSWAP_TEARDOWN_WARN",
                 "connId=" + connId + " exception=" + ex.getClass().getSimpleName());
         }
         return cseq;
@@ -2190,7 +3280,10 @@ public final class StreamSetupProbe {
         try {
             int cmdCSeq = cseq++;
             st.lastCSeq = cmdCSeq;
-            boolean turnByTurnNow = st.turnByTurnActive.get();
+            Iap2OverAirPlayBridge br = st.getExistingIap2Bridge();
+            boolean rgSub = br != null && br.isRouteGuidanceSubscribed();
+            boolean turnByTurnNow = DaemonRecoveryPolicy.shouldReportTurnByTurnActive(
+                st.turnByTurnActive.get(), rgSub);
             byte[] body = RtspMessage.buildModesChangedPlist(true, true, phoneCallActive, turnByTurnNow);
             byte[] req = RtspMessage.postCommand(cmdCSeq, sessionUuid, body, st.userAgent);
             out.write(req);
@@ -2214,6 +3307,15 @@ public final class StreamSetupProbe {
         return cseq;
     }
 
+    private static void deferAudioRestore(RtspRunState state, ProbeSession.Log log) {
+        if (state.controlClosed.get() || (!state.resumeMainAudioAfterTelephony
+                && !state.resumeNavAudioAfterTelephony)) return;
+        int mode = queryCurrentAudioMode();
+        state.postCallRestore.start(System.nanoTime() / 1_000_000L, mode);
+        log.event("RTSP_AUDIO_RESTORE_DEFERRED", "mode=" + mode
+            + " settleMs=" + DaemonRecoveryPolicy.POST_TELEPHONY_MODE_NORMAL_SETTLE_MS);
+    }
+
     private static int restoreMainHighAudioAfterTelephony(
             InputStream in,
             OutputStream out,
@@ -2223,14 +3325,29 @@ public final class StreamSetupProbe {
             BooleanSupplier canceled,
             ProbeSession.Log log,
             int cseq) {
-        if (st == null || st.controlClosed.get() || !st.resumeMainAudioAfterTelephony) {
+        if (st == null || st.controlClosed.get()
+                || (!st.resumeMainAudioAfterTelephony && !st.resumeNavAudioAfterTelephony)) {
             return cseq;
         }
-        st.resumeMainAudioAfterTelephony = false;
-        st.audioSetupAttempted.set(false);
-        log.event("RTSP_AUDIO_RESTORE_AFTER_TELEPHONY",
-            "reestablishing type=102 MainHighAudio videoConfirmed=" + st.videoPortConfirmed.get());
-        cseq = attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, true);
+        if (st.resumeMainAudioAfterTelephony) {
+            st.audioSetupAttempted.set(false);
+            log.event("RTSP_AUDIO_RESTORE_AFTER_TELEPHONY",
+                "reestablishing type=102 MainHighAudio first to wake headunit media bus videoConfirmed=" + st.videoPortConfirmed.get());
+            cseq = attemptSetupMainHighAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq, true, Boolean.FALSE);
+            if (!st.carPlayWifiAudioActive) return cseq;
+            st.resumeMainAudioAfterTelephony = false;
+            st.lastAudioHotSwapMs = System.currentTimeMillis();
+        }
+        if (st.callOwnsAudio() || st.mainAudioBorrowedByCar.get()
+                || queryCurrentAudioMode() != DaemonRecoveryPolicy.AUDIO_MODE_NORMAL) return cseq;
+        if (st.resumeNavAudioAfterTelephony && !st.controlClosed.get()
+                && st.activeMainAudioStreamType != CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO) {
+            st.navAudioSetupAttempted.set(false);
+            log.event("RTSP_NAV_AUDIO_RESTORE_AFTER_TELEPHONY",
+                "reestablishing type=101 AltAudio after telephony to refresh headunit nav mixer");
+            cseq = attemptSetupNavAudio(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+            st.resumeNavAudioAfterTelephony = !st.navAudioActive;
+        }
         if (st.carPlayWifiAudioActive && st.resumeMediaPlaybackAfterTelephony) {
             st.resumeMediaPlaybackAfterTelephony = false;
             TelephonyMediaResumeHandler resumeHandler = telephonyMediaResumeHandler;
@@ -2255,6 +3372,15 @@ public final class StreamSetupProbe {
         if (st == null || spec == null || handler == null || st.controlClosed.get()
                 || !st.pairVerifySucceeded || st.hapSharedKey == null || st.hapSharedKey.length < 32) {
             return cseq;
+        }
+        st.postCallRestore.cancel();
+        // If an incoming-call alert ringtone stream (type=100 alert) is active, tear it down
+        // first without restoring type=102 so telephony can immediately take port 6000.
+        if (st.alertRingtoneActive.get() || st.activeAlertConnId > 0L) {
+            cseq = handleAlertRingtoneTeardownRequest(in, out, st, targetHost, sessionUuid, canceled, log, cseq, false);
+            if (st.controlClosed.get()) {
+                return cseq;
+            }
         }
         // If a prior type=100 stream (e.g. VoIP preempted by PSTN) is still active, tear it down
         // first so the head unit does not retain a stale telephony stream.
@@ -2287,6 +3413,10 @@ public final class StreamSetupProbe {
         // Pause & tear down type=102 first to prevent dual-key packet collisions on port 6000,
         // and declare phoneCall=Controller via modesChanged before SETUP type=100.
         cseq = teardownMainHighAudioForTelephony(in, out, st, sessionUuid, log, cseq);
+        if (st.controlClosed.get()) {
+            return cseq;
+        }
+        cseq = pauseNavAudio(in, out, st, sessionUuid, log, cseq, "phone");
         if (st.controlClosed.get()) {
             return cseq;
         }
@@ -2459,7 +3589,7 @@ public final class StreamSetupProbe {
                     cseq = handleTelephonyTeardownRequest(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
                 } else {
                     cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, false, log, cseq);
-                    cseq = restoreMainHighAudioAfterTelephony(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+                    deferAudioRestore(st, log);
                 }
             }
         }
@@ -2481,7 +3611,7 @@ public final class StreamSetupProbe {
         long connId = st.activeTelephonyConnId;
         st.activeTelephonyConnId = 0L;
         st.telephonyActive.set(false);
-        if (connId <= 0L && !st.resumeMainAudioAfterTelephony) {
+        if (connId <= 0L && !st.resumeMainAudioAfterTelephony && !st.resumeNavAudioAfterTelephony) {
             return cseq;
         }
         if (connId > 0L) {
@@ -2504,8 +3634,228 @@ public final class StreamSetupProbe {
             }
         }
         cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, false, log, cseq);
-        if (!st.controlClosed.get()) {
-            cseq = restoreMainHighAudioAfterTelephony(in, out, st, targetHost, sessionUuid, canceled, log, cseq);
+        deferAudioRestore(st, log);
+        return cseq;
+    }
+
+    private static int handleAlertRingtoneSetupRequest(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            BooleanSupplier canceled,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || st.controlClosed.get()
+                || st.telephonyActive.get() || st.telephonySetupRequested.get()
+                || st.alertRingtoneActive.get()
+                || (st.alertAudioOutputFormats & CarPlayAudioStreamer.AUDIO_FORMAT_OPUS_48K_MONO) == 0L
+                || !st.pairVerifySucceeded || st.hapSharedKey == null || st.hapSharedKey.length < 32) {
+            return cseq;
+        }
+        AudioFrameSource.Factory factory = st.alertRingtoneSourceFactory != null
+            ? st.alertRingtoneSourceFactory : alertRingtoneSourceFactory;
+        if (factory == null) {
+            return cseq;
+        }
+        cseq = teardownMainHighAudioForTelephony(in, out, st, sessionUuid, log, cseq);
+        if (st.controlClosed.get()) return cseq;
+        cseq = pauseNavAudio(in, out, st, sessionUuid, log, cseq, "ringtone");
+        if (st.controlClosed.get()) return cseq;
+        cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, true, log, cseq);
+        if (st.controlClosed.get()) return cseq;
+
+        java.net.DatagramSocket alertUdp = null;
+        java.net.DatagramSocket alertControlUdp = null;
+        AudioFrameSource alertSrc = null;
+        boolean handedOff = false;
+        boolean needRestore = false;
+        try {
+            java.net.InetAddress bindAddr = RtspRunState.parseNonLoopbackIpv4(st.localIp);
+            int localAlertCtrlPort = 0;
+            try {
+                alertControlUdp = (bindAddr != null)
+                    ? new java.net.DatagramSocket(new java.net.InetSocketAddress(bindAddr, 0))
+                    : new java.net.DatagramSocket();
+                try { alertControlUdp.setTrafficClass(QOS_DSCP_EF); } catch (Exception ignored) {}
+                localAlertCtrlPort = alertControlUdp.getLocalPort();
+            } catch (Exception bindCtrlErr) {
+                if (alertControlUdp != null) {
+                    try { alertControlUdp.close(); } catch (Exception ignored) {}
+                    alertControlUdp = null;
+                }
+                localAlertCtrlPort = 0;
+            }
+            long alertConnId = st.advanceVideoStreamConnectionId() + 180L;
+            byte[] fallbackRandomShk = new byte[32];
+            new java.security.SecureRandom().nextBytes(fallbackRandomShk);
+            byte[] initialKey = CarPlayAudioStreamer.resolveAudioStreamKey(
+                st.hapSharedKey, alertConnId, fallbackRandomShk);
+            int latMs = st.alertAudioLatencyMs >= 0 ? st.alertAudioLatencyMs : 191;
+            byte[] body = CarPlayAudioStreamer.buildAlertAudioSetupPlist(
+                alertConnId, initialKey, CarPlayAudioStreamer.AUDIO_FORMAT_OPUS_48K_MONO,
+                localAlertCtrlPort, latMs);
+            int setupCSeq = cseq++;
+            st.lastCSeq = setupCSeq;
+            byte[] req = RtspMessage.setupAirPlay2Stream(
+                setupCSeq, targetHost, 0, "1", sessionUuid, null, body, st.userAgent);
+            out.write(req);
+            out.flush();
+            log.event("RTSP_ALERT_RINGTONE_SETUP_SENT",
+                "cseq=" + setupCSeq + " type=100 audioType=alert connId=" + alertConnId
+                    + " localControlPort=" + localAlertCtrlPort + " latMs=" + latMs);
+            RtspMessage.Response rsp = RtspMessage.readResponse(in);
+            int status = rsp != null ? rsp.statusCode : -1;
+            if (rsp != null && status != 200 && localAlertCtrlPort > 0 && !st.controlClosed.get()) {
+                if (alertControlUdp != null) {
+                    try { alertControlUdp.close(); } catch (Exception ignored) {}
+                    alertControlUdp = null;
+                }
+                localAlertCtrlPort = 0;
+                byte[] retryBody = CarPlayAudioStreamer.buildAlertAudioSetupPlist(
+                    alertConnId, initialKey, CarPlayAudioStreamer.AUDIO_FORMAT_OPUS_48K_MONO, 0, latMs);
+                int retryCSeq = cseq++;
+                st.lastCSeq = retryCSeq;
+                byte[] retryReq = RtspMessage.setupAirPlay2Stream(
+                    retryCSeq, targetHost, 0, "1", sessionUuid, null, retryBody, st.userAgent);
+                out.write(retryReq);
+                out.flush();
+                log.event("RTSP_ALERT_RINGTONE_SETUP_SENT",
+                    "cseq=" + retryCSeq + " type=100 audioType=alert connId=" + alertConnId
+                        + " localControlPort=0 latMs=" + latMs + " retry=no_ctrl_port");
+                rsp = RtspMessage.readResponse(in);
+                status = rsp != null ? rsp.statusCode : -1;
+            }
+            if (rsp != null && status == 200 && rsp.body != null && rsp.body.length >= 8
+                    && rsp.body[0] == 'b' && rsp.body[1] == 'p') {
+                Map<String, Object> dict = BinaryPlistReader.parseRootDict(rsp.body);
+                Long dp = dict != null ? InfoDescriptorParser.extractDataPortFromPlist(dict) : null;
+                Long cp = dict != null ? InfoDescriptorParser.extractControlPortFromPlist(dict) : null;
+                Long cid = dict != null ? InfoDescriptorParser.extractStreamConnectionIdFromPlist(dict) : null;
+                long effConnId = (cid != null && cid > 0L) ? cid.longValue() : alertConnId;
+                int remoteAlertCtrlPort = (cp != null && cp > 0L) ? cp.intValue() : 0;
+                if (dp != null && dp > 0L) {
+                    alertSrc = factory.create(log, CarPlayAudioStreamer.AUDIO_FORMAT_OPUS_48K_MONO);
+                    if (alertSrc != null) {
+                        try {
+                            alertUdp = (bindAddr != null)
+                                ? new java.net.DatagramSocket(new java.net.InetSocketAddress(bindAddr, 0))
+                                : new java.net.DatagramSocket();
+                        } catch (Exception bindErr) {
+                            alertUdp = new java.net.DatagramSocket();
+                        }
+                        try { alertUdp.setSendBufferSize(32 * 1024); } catch (Exception ignored) {}
+                        try { alertUdp.setTrafficClass(QOS_DSCP_EF); } catch (Exception ignored) {}
+                        byte[] effKey = CarPlayAudioStreamer.resolveAudioStreamKey(
+                            st.hapSharedKey, effConnId, initialKey);
+                        java.net.InetAddress dstAddr = java.net.InetAddress.getByName(targetHost);
+                        st.activeAlertConnId = effConnId;
+                        st.activeAlertUdp.set(alertUdp);
+                        st.activeAlertControlUdp.set(alertControlUdp);
+                        st.alertRingtoneSource = alertSrc;
+                        st.alertRingtoneStartedElapsedMs = System.currentTimeMillis();
+                        st.alertRingtoneStop.set(false);
+                        st.alertRingtoneActive.set(true);
+                        int leadSamples = CarPlayAudioStreamer.computeMainHighLeadSamples(48_000, latMs);
+                        CarPlayAudioStreamer.startAudioUdpPumpThread(
+                            alertUdp, dstAddr, dp.intValue(), effKey, alertSrc,
+                            st.alertRingtoneStop, canceled, log,
+                            alertControlUdp, remoteAlertCtrlPort, leadSamples, "alert_type100_udp", null);
+                        handedOff = true;
+                        log.event("RTSP_ALERT_RINGTONE_STARTED",
+                            "connId=" + effConnId + " dataPort=" + dp.intValue()
+                                + " controlPort=" + remoteAlertCtrlPort + " latMs=" + latMs);
+                    } else {
+                        st.activeAlertConnId = effConnId;
+                        st.alertRingtoneTeardownPending.set(true);
+                        log.event("RTSP_ALERT_RINGTONE_WARN", "reason=source_unavailable");
+                    }
+                } else {
+                    needRestore = true;
+                    log.event("RTSP_ALERT_RINGTONE_WARN", "reason=no_data_port");
+                }
+            } else {
+                needRestore = true;
+                log.event("RTSP_ALERT_RINGTONE_WARN", "reason=setup_status_" + status);
+            }
+        } catch (Exception ex) {
+            if (RtspMessage.isConnectionClosed(ex)) {
+                st.controlClosed.set(true);
+                return cseq;
+            }
+            needRestore = true;
+            log.event("RTSP_ALERT_RINGTONE_WARN", "exception=" + ex.getClass().getSimpleName());
+        } finally {
+            if (!handedOff) {
+                if (alertUdp != null) { try { alertUdp.close(); } catch (Exception ignored) {} }
+                if (alertControlUdp != null) { try { alertControlUdp.close(); } catch (Exception ignored) {} }
+                if (alertSrc != null) { try { alertSrc.releaseForTelephonyHandoff(); } catch (Exception ignored) {} }
+            }
+            if (needRestore && !st.controlClosed.get() && !st.telephonySetupRequested.get() && !st.telephonyActive.get()) {
+                cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, false, log, cseq);
+                if (!st.controlClosed.get()) {
+                    deferAudioRestore(st, log);
+                }
+            }
+        }
+        return cseq;
+    }
+
+    private static int handleAlertRingtoneTeardownRequest(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            String sessionUuid,
+            BooleanSupplier canceled,
+            ProbeSession.Log log,
+            int cseq,
+            boolean restoreMainAudio) {
+        if (st == null) return cseq;
+        long connId = st.activeAlertConnId;
+        st.activeAlertConnId = 0L;
+        st.alertRingtoneActive.set(false);
+        st.alertRingtoneStop.set(true);
+        st.alertRingtoneStartedElapsedMs = 0L;
+        java.net.DatagramSocket oldUdp = st.activeAlertUdp.getAndSet(null);
+        if (oldUdp != null) {
+            try { oldUdp.close(); } catch (Exception ignored) {}
+        }
+        java.net.DatagramSocket oldCtrlUdp = st.activeAlertControlUdp.getAndSet(null);
+        if (oldCtrlUdp != null) {
+            try { oldCtrlUdp.close(); } catch (Exception ignored) {}
+        }
+        AudioFrameSource oldSrc = st.alertRingtoneSource;
+        st.alertRingtoneSource = null;
+        if (oldSrc != null) {
+            try { oldSrc.releaseForTelephonyHandoff(); } catch (Exception ignored) {}
+        }
+        if (connId > 0L && !st.controlClosed.get()) {
+            try {
+                int tdCSeq = cseq++;
+                st.lastCSeq = tdCSeq;
+                byte[] tdBody = CarPlayAudioStreamer.buildAlertAudioTeardownPlist(connId);
+                byte[] tdReq = RtspMessage.teardownStream(tdCSeq, st.targetHost, sessionUuid, tdBody, st.userAgent);
+                out.write(tdReq);
+                out.flush();
+                RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
+                log.event("RTSP_ALERT_RINGTONE_TEARDOWN",
+                    "type=100 connId=" + connId + " status=" + (tdRsp != null ? tdRsp.statusCode : -1));
+            } catch (Exception ex) {
+                if (RtspMessage.isConnectionClosed(ex)) {
+                    st.controlClosed.set(true);
+                    return cseq;
+                }
+                log.event("RTSP_ALERT_RINGTONE_TEARDOWN_WARN", "exception=" + ex.getClass().getSimpleName());
+            }
+        }
+        if (restoreMainAudio && !st.controlClosed.get()
+                && !st.telephonySetupRequested.get() && !st.telephonyActive.get()) {
+            cseq = sendModesChangedForTelephony(in, out, st, sessionUuid, false, log, cseq);
+            if (!st.controlClosed.get()) {
+                deferAudioRestore(st, log);
+            }
         }
         return cseq;
     }
@@ -2532,38 +3882,8 @@ public final class StreamSetupProbe {
             ProbeSession.Log log,
             int cseq,
             String reason) {
-        long curMainConnId = st != null ? st.videoStreamConnectionId : -1L;
-        if (st == null || st.controlClosed.get()
-                || !shouldRestoreMapsUiContext(
-                    st.uiContextFeatureNegotiated, st.lastSentUiContextUrl,
-                    st.lastSentUiContextMainConnId, curMainConnId)) {
-            return cseq;
-        }
-        try {
-            int uiCSeq = cseq++;
-            st.lastCSeq = uiCSeq;
-            byte[] uiPlist = AirplayPlistBuilders.buildChangeUIContextPlist("maps:");
-            byte[] uiCmd = RtspMessage.postCommand(uiCSeq, sessionUuid, uiPlist, st.userAgent);
-            out.write(uiCmd);
-            out.flush();
-            log.event("RTSP_CHANGE_UI_CONTEXT_SENT", "cseq=" + uiCSeq
-                + " (恢复 maps 上下文 reason=" + reason + " mainConnId=" + curMainConnId + "，URL，长度=5) len=" + uiCmd.length);
-            RtspMessage.Response uiRsp = RtspMessage.readResponse(in);
-            st.lastSentUiContextUrl = "maps:";
-            st.lastSentUiContextMainConnId = curMainConnId;
-            if (uiRsp != null) {
-                log.event("RTSP_CHANGE_UI_CONTEXT_RESPONSE",
-                    "status=" + uiRsp.statusCode + " " + uiRsp.statusMessage + " cseq=" + uiRsp.getCSeq());
-            }
-        } catch (Exception ex) {
-            if (RtspMessage.isConnectionClosed(ex)) {
-                st.controlClosed.set(true);
-                log.event("RTSP_CONTROL_CHANNEL_CLOSED", "车机已关闭 RTSP 控制连接（恢复 maps changeUIContext 时读取返回流结束）");
-            } else {
-                log.event("RTSP_CHANGE_UI_CONTEXT_WARN", "exception=" + ex.getClass().getSimpleName());
-            }
-        }
-        return cseq;
+        return ClusterStreamCoordinator.sendRestoreMapsUiContextIfNeeded(
+            in, out, st, sessionUuid, log, cseq, reason);
     }
 
     private static int handleAltScreenTeardownRequest(
@@ -2574,98 +3894,44 @@ public final class StreamSetupProbe {
             String sessionUuid,
             ProbeSession.Log log,
             int cseq) {
-        if (st == null || st.controlClosed.get()) {
-            return cseq;
-        }
-        st.altScreenPaused.set(false);
-        st.altScreenStopRequested.set(true);
-        st.altScreenActive.set(false);
-        st.activeAltVideoCipher.set(null);
-        final java.net.Socket oldSock = st.activeAltVideoTcp.getAndSet(null);
-        final VideoFrameSource oldSrc = st.altVideoSource;
-        st.altVideoSource = null;
-        java.util.concurrent.CountDownLatch exitLatch = st.activeAltPumpExitLatch.getAndSet(null);
-        if (exitLatch != null) {
-            try {
-                exitLatch.await(250L, java.util.concurrent.TimeUnit.MILLISECONDS);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        if (!st.altScreenReopenRequested.get()) {
-            st.altScreenShowUiReceived.set(false);
-        }
-        // Keep altScreenSetupAttempted=true so cluster stays quiet after stopUI until
-        // BMW sends a fresh showUI (which sets altScreenReopenRequested=true).
-        st.altScreenSetupAttempted.set(true);
-        try {
-            int tdCSeq = cseq++;
-            st.lastCSeq = tdCSeq;
-            byte[] tdBody = RtspMessage.buildAltScreenTeardownBinaryPlist(st.altDisplayUuid, 0L);
-            byte[] tdReq = RtspMessage.teardownStream(tdCSeq, targetHost, sessionUuid, tdBody, st.userAgent);
-            out.write(tdReq);
-            out.flush();
-            log.event("RTSP_ALT_SCREEN_TEARDOWN_SENT",
-                "cseq=" + tdCSeq + " type=111 uuid=" + st.altDisplayUuid);
-            RtspMessage.Response tdRsp = RtspMessage.readResponse(in);
-            int tdBodyLen = (tdRsp != null && tdRsp.body != null) ? tdRsp.body.length : 0;
-            String tdKeys = "none";
-            if (tdRsp != null && tdRsp.body != null && tdRsp.body.length >= 8
-                    && tdRsp.body[0] == 'b' && tdRsp.body[1] == 'p') {
-                Map<String, Object> tdDict = BinaryPlistReader.parseRootDict(tdRsp.body);
-                if (tdDict != null && !tdDict.isEmpty()) {
-                    tdKeys = tdDict.keySet().toString();
-                }
-            }
-            log.event("RTSP_ALT_SCREEN_TEARDOWN_RESPONSE",
-                "status=" + (tdRsp != null ? tdRsp.statusCode + " " + tdRsp.statusMessage : "null")
-                    + " cseq=" + (tdRsp != null ? tdRsp.getCSeq() : -1)
-                    + " bodyLen=" + tdBodyLen
-                    + " keys=" + tdKeys);
-        } catch (Exception ex) {
-            if (RtspMessage.isConnectionClosed(ex)) {
-                st.controlClosed.set(true);
-                log.event("RTSP_CONTROL_CHANNEL_CLOSED", "车机已关闭 RTSP 控制连接（副屏 TEARDOWN 读取返回流结束）");
-            } else {
-                log.event("RTSP_ALT_SCREEN_TEARDOWN_WARN", "exception=" + ex.getClass().getSimpleName());
-            }
-        } finally {
-            // Close the alt-screen TCP socket and encoder only AFTER TEARDOWN completes so
-            // BMW MGU does not treat an early TCP FIN/EOF as a protocol drop before TEARDOWN ACK.
-            if (oldSock != null) {
-                try { oldSock.close(); } catch (Exception ignored) {}
-            }
-            if (oldSrc != null) {
-                try { oldSrc.release(); } catch (Exception ignored) {}
-            }
-            log.event("RTSP_ALT_SCREEN_SOCKET_CLOSED_POST_TEARDOWN",
-                "closedSock=" + (oldSock != null) + " closedSrc=" + (oldSrc != null));
-        }
-        return cseq;
+        return ClusterStreamCoordinator.handleAltScreenTeardownRequest(
+            in, out, st, targetHost, sessionUuid, log, cseq);
     }
 
-    /**
-     * Returns true when cluster altScreen (type=111) setup or reopen may run: either when the
-     * primary CarPlay video stream is active, or when the head unit explicitly requests the
-     * instrument cluster map via {@code showUI} / reopen while the center screen is taken/borrowed.
-     */
     public static boolean shouldAttemptAltScreenSetup(
             boolean videoPortConfirmed, boolean showUiReceived, boolean reopenRequested) {
-        return videoPortConfirmed || showUiReceived || reopenRequested;
+        return ClusterStreamCoordinator.shouldAttemptAltScreenSetup(
+            videoPortConfirmed, showUiReceived, reopenRequested);
     }
 
-    /**
-     * Returns true when an inbound cluster {@code forceKeyFrame} request should trigger an immediate
-     * SPS/PPS + IDR refresh. Always bypasses the 150ms burst throttle for the first post-{@code showUI}
-     * IDR so a pre-{@code showUI} warmup IDR never causes BMW's post-{@code showUI} keyframe request
-     * to be dropped.
-     */
     public static boolean shouldAllowAltScreenKeyFrame(
             boolean idrSentAfterShowUi, boolean showUiReceived, long elapsedSinceLastIdrMs) {
-        if (!idrSentAfterShowUi && showUiReceived) {
-            return true;
+        return ClusterStreamCoordinator.shouldAllowAltScreenKeyFrame(
+            idrSentAfterShowUi, showUiReceived, elapsedSinceLastIdrMs);
+    }
+
+    public static void notifyClusterSourceChanged() {
+        RtspRunState state = activeMicSessionState;
+        if (state == null || !state.altScreenActive.get()) return;
+        state.clusterScene.incrementAndGet();
+        if (state.altScreenShowUiReceived.get() && !state.altScreenPaused.get()) {
+            state.altScreenKeyFrameRequested.set(true);
         }
-        return elapsedSinceLastIdrMs >= 150L;
+    }
+
+    public static boolean isClusterPaused() {
+        RtspRunState state = activeMicSessionState;
+        return state != null && state.altScreenPaused.get();
+    }
+
+    private static int sendClusterSyncFrame(RtspRunState state, long scene, java.net.Socket socket,
+            java.net.InetAddress target, int port, int width, int height, VideoFrameSource source,
+            ProbeSession.Log log, VideoStreamCipher cipher, boolean strip) {
+        if (state.altScreenPaused.get()) return 0;
+        java.util.List<byte[]> units = source.keyFrameNalUnits();
+        if (!state.acceptsClusterSync(scene, units, source.isHevc())) return 0;
+        return H264VideoStreamer.sendAccessUnitFromSource(null, socket, target, port, width, height,
+            units, source, log, cipher, strip);
     }
 
     private static int attemptSetupAltScreenClusterMap(
@@ -2687,9 +3953,11 @@ public final class StreamSetupProbe {
                 || st.altDisplayUuid == null || st.altDisplayUuid.trim().isEmpty()) {
             return cseq;
         }
-        boolean isReopen = st.altScreenReopenRequested.compareAndSet(true, false) && !st.altScreenActive.get();
+        if (st.altScreenActive.get() || st.altScreenClosedByStopUi.get()) return cseq;
+        boolean isReopen = st.altScreenReopenRequested.compareAndSet(true, false);
         if (isReopen) {
             st.altScreenSetupAttempted.set(false);
+            st.altScreenTornDownOnNavEnd.set(false);
         }
         if (!st.altScreenSetupAttempted.compareAndSet(false, true)) {
             return cseq;
@@ -2706,19 +3974,19 @@ public final class StreamSetupProbe {
                     return cseq;
                 }
             }
-            boolean skipSuggestOnReopen = shouldSkipSuggestUiOnReopen(
+            boolean skipSuggestOnReopen = ClusterStreamCoordinator.shouldSkipSuggestUiOnReopen(
                 isReopen,
                 st.altScreenSuggestUiSent.get(),
                 st.altScreenShowUiReceived.get(),
-                st.altDisplayUuid);
+                st.altDisplayUuid,
+                st.altDisplayIsBmwCluster);
             if (skipSuggestOnReopen) {
                 log.event("RTSP_SUGGEST_UI_SKIPPED", "reason=reopen_after_show_ui");
             } else {
                 int suiCSeq = cseq++;
                 st.lastCSeq = suiCSeq;
-                java.util.List<String> suggestUrls = InfoDescriptorParser.BMW_IC_UUID.equalsIgnoreCase(st.altDisplayUuid)
-                    ? java.util.Arrays.asList("maps:/car/instrumentcluster", "maps:/car/instrumentcluster/map")
-                    : java.util.Collections.singletonList("maps:/car/instrumentcluster/map");
+                java.util.List<String> suggestUrls = ClusterStreamCoordinator.suggestUiUrlsForCluster(
+                    st.altDisplayUuid, st.altDisplayIsBmwCluster);
                 byte[] suiBody = RtspMessage.buildSuggestUiUrlsCommandBinaryPlist(suggestUrls);
                 byte[] suiReq = RtspMessage.postCommand(suiCSeq, sessionUuid, suiBody, st.userAgent);
                 out.write(suiReq);
@@ -2775,13 +4043,23 @@ public final class StreamSetupProbe {
                 } catch (Throwable ignored) {}
             }
 
+            cseq = ClusterStreamCoordinator.sendPeerCloseTeardownIfPending(
+                in, out, st, targetHost, sessionUuid, log, cseq, "peer_close_before_setup");
+            if (st.controlClosed.get() || (canceled != null && canceled.getAsBoolean())) {
+                if (preWarmedSrc != null) {
+                    try { preWarmedSrc.release(); } catch (Throwable ignored) {}
+                    preWarmedSrc = null;
+                }
+                return cseq;
+            }
+
             long altConnId = st.advanceVideoStreamConnectionId() + 200L;
             st.altVideoStreamConnectionId = altConnId;
             byte[] body = RtspMessage.buildCarPlayAltScreenStreamBinaryPlist(altConnId, st.altDisplayUuid);
             int setupCSeq = cseq++;
             st.lastCSeq = setupCSeq;
             byte[] setupReq = RtspMessage.setupAirPlay2Stream(
-                setupCSeq, targetHost, 0, "1", sessionUuid, null, body, st.userAgent);
+                setupCSeq, targetHost, 0, "", sessionUuid, null, body, st.userAgent);
             out.write(setupReq);
             out.flush();
             log.event("RTSP_ALT_SCREEN_SETUP_SENT",
@@ -2815,7 +4093,7 @@ public final class StreamSetupProbe {
                     setupCSeq = cseq++;
                     st.lastCSeq = setupCSeq;
                     setupReq = RtspMessage.setupAirPlay2Stream(
-                        setupCSeq, targetHost, 0, "1", sessionUuid, null, body, st.userAgent);
+                        setupCSeq, targetHost, 0, "", sessionUuid, null, body, st.userAgent);
                     out.write(setupReq);
                     out.flush();
                     log.event("RTSP_ALT_SCREEN_SETUP_SENT",
@@ -2884,9 +4162,8 @@ public final class StreamSetupProbe {
                     st.altVideoSource = altSrc;
                     st.activeAltPumpExitLatch.set(pumpExitLatch);
                     st.altScreenStopRequested.set(false);
-                    st.altScreenPaused.set(false);
-                    st.altScreenIdrResetRequested.set(false);
                     st.altScreenActive.set(true);
+                    st.altScreenReopenRequested.set(false);
 
                     final java.net.Socket fSock = altSock;
                     final VideoStreamCipher fCipher = altCipher;
@@ -2895,7 +4172,7 @@ public final class StreamSetupProbe {
                     final java.net.InetAddress tAddr = java.net.InetAddress.getByName(targetHost);
                     String altBodySummary = altDict != null ? InfoDescriptorParser.summarizeStreamSetupBody(altDict) : "";
                     log.event("RTSP_ALT_SCREEN_STARTED", "port=" + port + " size=" + altW + "x" + altH
-                        + " fps=" + altFps + " reqConnId=" + altConnId
+                        + " fps=" + altFps + " reopen=" + isReopen + " reqConnId=" + altConnId
                         + " respConnId=" + (respConnId != null ? respConnId : -1L)
                         + " effConnId=" + effConnId
                         + (altDict != null ? (" keys=" + altDict.keySet()) : "")
@@ -2903,6 +4180,7 @@ public final class StreamSetupProbe {
                         + " source=" + altSelector.describe());
 
                     Thread altPump = new Thread(() -> {
+                        boolean idrSentAfterShowUi = false;
                         try {
                             long waitShowUiDeadline = System.currentTimeMillis() + 500L;
                             while (!st.altScreenShowUiReceived.get()
@@ -2930,35 +4208,40 @@ public final class StreamSetupProbe {
                             byte[] initAvcc = altSelector.codecConfig();
                             byte[] lastSentAltAvcc = (initAvcc != null && initAvcc.length > 0) ? initAvcc.clone() : null;
                             if (initAvcc != null && initAvcc.length > 0) {
-                                log.event("RTSP_ALT_SCREEN_AVCC_HEX",
-                                    "connId=" + effConnId + " len=" + initAvcc.length
-                                        + " hex=" + H264VideoStreamer.hexBytes(initAvcc, 64));
+                                log.event("RTSP_ALT_SCREEN_CONFIG", "connId=" + effConnId + " len=" + initAvcc.length);
                             }
                             // Match hypercar type=111 wire format by default: strip inline SPS/PPS (NAL 7/8)
                             // from encrypted VideoFrame packets (diagnostic A/B toggle via altScreenStripSpsPps).
                             final boolean stripSpsPps = RtspRunState.altScreenStripSpsPps;
                             final boolean useStatsKa = st.keepAliveSendStatsAsBody;
                             final int kaOpLog = useStatsKa ? 5 : 2;
-                            int initialIdrSent = H264VideoStreamer.injectKeyFrameFromSource(
-                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps);
-                            boolean idrSentAfterShowUi = false;
-                            // When showUI arrived before initial SETUP (reopen after Media->Map switch)
-                            // and we just delivered a fresh avcC + seq=0 IDR, consume the pre-SETUP
-                            // forceKeyFrame so we do not immediately replay a duplicate VideoConfig +
-                            // identical cached IDR 150ms later (which caused BMW MGU-48 cluster black screen).
+                            int initialIdrSent = initialCfgOk ? sendClusterSyncFrame(st, st.clusterScene.get(),
+                                fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps) : 0;
+                            if (initialIdrSent == 0) st.altScreenKeyFrameRequested.set(true);
+                            idrSentAfterShowUi = false;
+                            boolean scheduledInitialShowUiIdr = false;
+                            // When showUI arrived before initial SETUP (reopen after Media->Map switch),
+                            // mark idrSentAfterShowUi=true immediately so frames flow without stalling
+                            // or emitting a duplicate VideoConfig, and arm one clean live pure-IDR at +250ms.
                             if (hadShowUiAtInitial && initialCfgOk && initialIdrSent > 0) {
-                                st.altScreenKeyFrameRequested.set(false);
                                 idrSentAfterShowUi = true;
                                 hadShowUiAtInitial = false;
+                                scheduledInitialShowUiIdr = true;
+                                st.altScreenKeyFrameRequested.set(true);
                             }
                             long lastClusterIdrSentMs = System.currentTimeMillis();
+                            final long altStreamStartedMs = lastClusterIdrSentMs;
                             long nextKeepAliveMs = lastClusterIdrSentMs + 1000L;
                             long nextAltStatsLogMs = lastClusterIdrSentMs + 30_000L;
                             long altFramesSent = initialIdrSent > 0 ? 1L : 0L;
                             long altKaSent = 0L;
                             long altIdrRefreshes = 0L;
+                            int showUiIdrAttempts = 0;
+                            long nextShowUiIdrRetryMs = scheduledInitialShowUiIdr
+                                ? (lastClusterIdrSentMs + 250L) : 0L;
                             int altIdlePolls = 0;
                             boolean altFirstQueuedLogged = false;
+                            int lastAppliedAltBitrateBps = altSelector.configuredBitrateBps();
                             long pollIntervalMs = Math.max(12L, Math.min(20L, 500L / altFps));
                             while (!st.altScreenStopRequested.get()
                                     && !pumpStop.get()
@@ -2970,6 +4253,8 @@ public final class StreamSetupProbe {
                                 if (st.altScreenIdrResetRequested.compareAndSet(true, false)) {
                                     idrSentAfterShowUi = false;
                                     hadShowUiAtInitial = false;
+                                    showUiIdrAttempts = 0;
+                                    nextShowUiIdrRetryMs = 0L;
                                 }
                                 if (nowLoopMs >= nextKeepAliveMs) {
                                     boolean canSendEncryptedKa = fCipher != null && fCipher.matchesSocket(fSock);
@@ -2988,14 +4273,39 @@ public final class StreamSetupProbe {
                                 if (st.altScreenPaused.get()) {
                                     // Drain stale queued encoder frames silently while paused on stopUI
                                     // so resuming on showUI starts cleanly with a fresh VideoConfig + IDR.
-                                    for (int drain = 0; drain < 4; drain++) {
-                                        java.util.List<byte[]> dropped = altSelector.pollQueuedNalUnits();
-                                        if (dropped == null || dropped.isEmpty()) {
-                                            break;
+                                    if (fSrc != null) {
+                                        try { fSrc.drainAndDiscardWhilePaused(); } catch (Throwable ignored) {}
+                                    } else {
+                                        for (int drain = 0; drain < 4; drain++) {
+                                            java.util.List<byte[]> dropped = altSelector.pollQueuedNalUnits();
+                                            if (dropped == null || dropped.isEmpty()) {
+                                                break;
+                                            }
                                         }
                                     }
-                                    try { Thread.sleep(50L); } catch (InterruptedException ignored) { break; }
+                                    try { Thread.sleep(25L); } catch (InterruptedException ignored) { break; }
                                     continue;
+                                }
+                                boolean mainVideoActive = AppCatalog.isKnownVideoPackage(lastKnownPrimaryPackage);
+                                if ((nowLoopMs - altStreamStartedMs) >= DaemonRecoveryPolicy.CLUSTER_BITRATE_WARMUP_MS) {
+                                    int nomAltBitrate = altSelector.configuredBitrateBps();
+                                    int desiredAltBitrate = VideoBitrateAdapter.resolveEffectiveClusterTargetBps(
+                                        nomAltBitrate, mainVideoActive, altSelector.isHevc());
+                                    if (desiredAltBitrate > 0 && desiredAltBitrate != lastAppliedAltBitrateBps) {
+                                        int prevAltBps = lastAppliedAltBitrateBps > 0 ? lastAppliedAltBitrateBps : nomAltBitrate;
+                                        lastAppliedAltBitrateBps = desiredAltBitrate;
+                                        altSelector.updateBitrateBps(desiredAltBitrate);
+                                        log.event("VIDEO_ALT_BITRATE_ADAPTED",
+                                            "bitrate=" + desiredAltBitrate + " prev=" + prevAltBps
+                                                + " mainVideo=" + mainVideoActive + " pkg=" + lastKnownPrimaryPackage);
+                                    }
+                                }
+                                if (DaemonRecoveryPolicy.shouldRequestPeriodicClusterKeyFrame(
+                                        mainVideoActive, st.altScreenShowUiReceived.get(), false, lastClusterIdrSentMs, nowLoopMs)) {
+                                    if (fSrc != null) {
+                                        try { fSrc.requestKeyFrameQuiet(); } catch (Throwable ignored) {}
+                                    }
+                                    lastClusterIdrSentMs = nowLoopMs;
                                 }
                                 if (st.altScreenKeyFrameRequested.get()) {
                                     long nowIdrMs = System.currentTimeMillis();
@@ -3004,12 +4314,13 @@ public final class StreamSetupProbe {
                                     boolean readyToSend = (elapsedSinceLast >= 150L)
                                         || (!hadShowUiAtInitial && shouldAllowAltScreenKeyFrame(
                                             idrSentAfterShowUi, showUiNow, elapsedSinceLast));
+                                    readyToSend &= nowIdrMs >= nextShowUiIdrRetryMs;
+                                    if (!readyToSend && showUiIdrAttempts > 0 && fSrc != null) {
+                                        fSrc.drainAndDiscardWhilePaused();
+                                    }
                                     if (readyToSend && st.altScreenKeyFrameRequested.compareAndSet(true, false)) {
-                                        if (fSrc != null) {
-                                            // Keep firstKeyFrameDelivered=true so pollQueuedNalUnits() drains
-                                            // freshly encoded IDR frames immediately instead of returning empty.
-                                            try { fSrc.requestKeyFrame(); } catch (Throwable ignored) {}
-                                        }
+                                        long requestedScene = st.clusterScene.get();
+                                        if (fSrc != null) fSrc.prepareKeyFrameRefresh();
                                         byte[] curAvcc = altSelector.codecConfig();
                                         boolean avccChanged = curAvcc != null && curAvcc.length > 0
                                             && !java.util.Arrays.equals(lastSentAltAvcc, curAvcc);
@@ -3031,32 +4342,45 @@ public final class StreamSetupProbe {
                                                 lastSentAltAvcc = curAvcc.clone();
                                             }
                                         }
-                                        int idrSent = 0;
-                                        for (int attempt = 0; attempt < 8 && idrSent <= 0; attempt++) {
-                                            if (attempt > 0) {
-                                                try { Thread.sleep(15L); } catch (InterruptedException ignored) { break; }
-                                            }
-                                            idrSent = H264VideoStreamer.injectQueuedFrameFromSource(
-                                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps);
-                                        }
-                                        if (idrSent <= 0) {
-                                            idrSent = H264VideoStreamer.injectKeyFrameFromSource(
-                                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps);
-                                        }
+                                        int idrSent = !sendCfg || cfgRefreshed
+                                            ? sendClusterSyncFrame(st, requestedScene, fSock, tAddr, port, altW, altH,
+                                                altSelector, log, fCipher, stripSpsPps) : 0;
                                         if (idrSent > 0) {
                                             altFramesSent++;
                                             altIdrRefreshes++;
                                         }
                                         lastClusterIdrSentMs = System.currentTimeMillis();
-                                        if (showUiNow) {
-                                            idrSentAfterShowUi = true;
+                                        if (DaemonRecoveryPolicy.shouldMarkIdrSentAfterShowUi(idrSent)) {
+                                            idrSentAfterShowUi = showUiNow;
                                             hadShowUiAtInitial = false;
+                                            showUiIdrAttempts = 0;
+                                            nextShowUiIdrRetryMs = 0L;
+                                        } else if (!st.altScreenPaused.get()) {
+                                            idrSentAfterShowUi = false;
+                                            hadShowUiAtInitial = false;
+                                            showUiIdrAttempts++;
+                                            if (showUiIdrAttempts == 5 && fSrc != null
+                                                    && st.activeAltVideoTcp.get() == fSock && !st.altScreenStopRequested.get()) {
+                                                log.event("RTSP_ALT_SCREEN_REATTACH", "ok=" + fSrc.reattachClusterOutput());
+                                            }
+                                            nextShowUiIdrRetryMs = lastClusterIdrSentMs
+                                                + (showUiIdrAttempts < 10 ? 150L : 2000L);
+                                            st.altScreenKeyFrameRequested.set(true);
                                         }
-                                        log.event("RTSP_ALT_SCREEN_IDR_REFRESHED",
-                                            "afterShowUi=" + showUiNow + " cfgRefreshed=" + cfgRefreshed + " idrSent=" + idrSent);
+                                        log.event(idrSent > 0 ? "RTSP_ALT_SCREEN_IDR_REFRESHED" : "RTSP_ALT_SCREEN_IDR_PENDING",
+                                            "afterShowUi=" + showUiNow + " cfgRefreshed=" + cfgRefreshed
+                                                + " idrSent=" + idrSent + " retry=" + showUiIdrAttempts
+                                                + " scene=" + requestedScene);
                                     }
                                 }
+                                if (st.altScreenPaused.get() || showUiIdrAttempts > 0
+                                        || (st.altScreenShowUiReceived.get() && !idrSentAfterShowUi)) {
+                                    try { Thread.sleep(pollIntervalMs); }
+                                    catch (InterruptedException ignored) { break; }
+                                    continue;
+                                }
                                 for (int burst = 0; burst < 3; burst++) {
+                                    if (st.altScreenPaused.get() || st.altScreenIdrResetRequested.get()) break;
                                     int sent = H264VideoStreamer.injectQueuedFrameFromSource(
                                         null, fSock, tAddr, port, altW, altH, altSelector,
                                         altFirstQueuedLogged ? null : log, fCipher, stripSpsPps);
@@ -3122,13 +4446,22 @@ public final class StreamSetupProbe {
                                 boolean owned = st.activeAltVideoTcp.compareAndSet(fSock, null);
                                 if (owned) {
                                     if (closedByPeer) {
-                                        st.altScreenClosedByPeer.set(true);
-                                        st.altScreenSuggestUiSent.set(false);
-                                        st.altScreenShowUiReceived.set(false);
-                                        long delayMs = DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(
-                                            st.altScreenReconnectAttempts.get());
-                                        st.altScreenReconnectNotBeforeMs.set(
-                                            delayMs >= 0L ? (System.currentTimeMillis() + delayMs) : 0L);
+                                        st.altScreenPeerCloseTeardownPending.set(true);
+                                        if (st.altScreenShowUiReceived.get()
+                                                && !idrSentAfterShowUi
+                                                && !st.altScreenClosedByStopUi.get()) {
+                                            st.altScreenReopenRequested.set(true);
+                                            log.event("RTSP_ALT_SCREEN_RESUME_SOCKET_REOPEN",
+                                                "connId=" + effConnId);
+                                        } else {
+                                            st.altScreenClosedByPeer.set(true);
+                                            st.altScreenSuggestUiSent.set(false);
+                                            st.altScreenShowUiReceived.set(false);
+                                            long delayMs = DaemonRecoveryPolicy.computeAltScreenReconnectDelayMs(
+                                                st.altScreenReconnectAttempts.get());
+                                            st.altScreenReconnectNotBeforeMs.set(
+                                                delayMs >= 0L ? (System.currentTimeMillis() + delayMs) : 0L);
+                                        }
                                     }
                                     st.altScreenActive.set(false);
                                     st.activeAltVideoCipher.set(null);
@@ -3200,11 +4533,13 @@ public final class StreamSetupProbe {
             if (duck) {
                 if (status == 200) {
                     st.navDuckCurrentlyDucked = true;
+                    st.navDuckStartedMs = System.currentTimeMillis();
                 } else if (status > 0) {
                     st.navDuckSupported = false;
                 }
             } else {
                 st.navDuckCurrentlyDucked = false;
+                st.navDuckStartedMs = 0L;
             }
         } catch (Exception ex) {
             if (RtspMessage.isConnectionClosed(ex)) {
@@ -3213,6 +4548,7 @@ public final class StreamSetupProbe {
             }
             if (!duck) {
                 st.navDuckCurrentlyDucked = false;
+                st.navDuckStartedMs = 0L;
             }
             if (log != null) {
                 log.event("RTSP_NAV_DUCK_AUDIO_WARN",
@@ -3236,8 +4572,15 @@ public final class StreamSetupProbe {
             ProbeSession.Log log,
             int cseq) {
         if (st == null || st.controlClosed.get() || !st.videoPortConfirmed.get()
-                || !RtspRunState.independentNavAudioEnabled || !st.supportsNavAudioType101
+                || !st.navAudioSessionEnabled || !st.supportsNavAudioType101
                 || st.navAudioSourceFactory == null) {
+            return cseq;
+        }
+        if (shouldSkipNavAudioForMainStream(
+                st.activeMainAudioStreamType, RtspRunState.lowLatencyMainAudioEnabled)) {
+            log.event("RTSP_NAV_AUDIO_SKIPPED_FOR_TYPE100",
+                "activeMainType=" + st.activeMainAudioStreamType
+                    + " lowLatencyPref=" + RtspRunState.lowLatencyMainAudioEnabled);
             return cseq;
         }
         if (!st.navAudioSetupAttempted.compareAndSet(false, true)) {
@@ -3358,6 +4701,7 @@ public final class StreamSetupProbe {
                     st.activeNavAudioUdp.set(navUdp);
                     st.navAudioSource = navSource;
                     st.navAudioPumpStop.set(false);
+                    st.activeNavAudioConnId = effConnId;
                     st.navAudioActive = true;
                     handedOff = true;
                     CarPlayAudioStreamer.startAudioUdpPumpThread(
@@ -3668,9 +5012,16 @@ public final class StreamSetupProbe {
                                 st.altScreenShowUiReceived.get())
                             && st.altScreenClosedByPeer.compareAndSet(true, false)) {
                         st.altScreenReconnectNotBeforeMs.set(0L);
-                        st.altScreenReopenRequested.set(true);
-                        log.event("RTSP_ALT_SCREEN_AUTO_REOPEN_QUEUED",
-                            "主屏视频通道已重建，自动排队恢复此前因切出 CarPlay 被车机关闭的仪表盘副屏地图 (type=111)");
+                        if (ClusterStreamCoordinator.shouldWaitForShowUiAfterPeerClose(
+                                st.altDisplayUuid, st.altScreenShowUiReceived.get(), st.altDisplayIsBmwCluster)) {
+                            st.altScreenReSuggestPending.set(true);
+                            log.event("RTSP_ALT_SCREEN_RESUGGEST_QUEUED",
+                                "主屏视频通道已重建，改为先补发 changeUIContext+suggestUI 等待车机 showUI 后再建 type=111");
+                        } else {
+                            st.altScreenReopenRequested.set(true);
+                            log.event("RTSP_ALT_SCREEN_AUTO_REOPEN_QUEUED",
+                                "主屏视频通道已重建，自动排队恢复此前因切出 CarPlay 被车机关闭的仪表盘副屏地图 (type=111)");
+                        }
                     }
                     if (successDetail != null) {
                         log.event(phasePrefix + "_SUCCESS", successDetail);
@@ -3849,6 +5200,10 @@ public final class StreamSetupProbe {
             long nextIdleLogMs = nextHeartbeat + 10000L;
             long videoPolls = 0L;
             long realFramesSent = 0L;
+            long nextAvSyncSampleMs = 0L;
+            int lastAvSyncTargetMs = 0;
+            long avSyncDroppedFrames = 0L;
+            long lastBorrowDrainNs = 0L;
             VideoBitrateAdapter bitrateAdapter = null;
             java.net.InetAddress cachedTargetAddr = null;
             while (!pumpStop.get() && !canceled.getAsBoolean() && !st.controlClosed.get()) {
@@ -3886,6 +5241,18 @@ public final class StreamSetupProbe {
                 }
                 int sentNals = 0;
                 boolean borrowedPause = st.screenBorrowed.get();
+                if (borrowedPause) {
+                    if (!st.videoSyncDelayBuffer.isEmpty()) {
+                        st.videoSyncDelayBuffer.clear();
+                    }
+                    long borrowNowNs = System.nanoTime();
+                    if (st.videoSource != null && (lastBorrowDrainNs == 0L || (borrowNowNs - lastBorrowDrainNs) >= 120_000_000L)) {
+                        lastBorrowDrainNs = borrowNowNs;
+                        try { st.videoSource.drainAndDiscardWhilePaused(); } catch (Throwable ignored) {}
+                    }
+                } else {
+                    lastBorrowDrainNs = 0L;
+                }
                 if (!borrowedPause
                         && (st.streamSetupSuccess.get() || st.videoPortConfirmed.get() || st.fallbackUdpStreamActive.get())) {
                     try {
@@ -3897,6 +5264,7 @@ public final class StreamSetupProbe {
                             java.net.DatagramSocket loopUdp = selectFallbackUdpIfNoTcp(st.activeVideoUdp, tcpSock, st.localIp, log);
                             VideoStreamCipher loopCipher = (tcpSock != null) ? st.activeVideoCipher.get() : null;
                             if (st.pendingUnborrowRefresh.compareAndSet(true, false)) {
+                                st.videoSyncDelayBuffer.clear();
                                 if (st.videoSource != null) {
                                     try { st.videoSource.prepareKeyFrameRefresh(); } catch (Throwable ignored) {}
                                 }
@@ -3914,54 +5282,123 @@ public final class StreamSetupProbe {
                                     realFramesSent++;
                                 }
                             }
-                            for (int drainBurst = 0; drainBurst < 4
-                                    && !pumpStop.get() && !canceled.getAsBoolean() && !st.controlClosed.get()
-                                    && !st.screenBorrowed.get(); drainBurst++) {
+                            int avSyncMode = RtspRunState.avSyncMode;
+                            int configuredAvSyncDelayMs = RtspRunState.avSyncVideoDelayMs;
+                            String activeFrontVideoPkg = videoPlayingInFront() ? lastKnownPrimaryPackage : "";
+                            boolean lowLatencyAudioActiveOrPending =
+                                st.activeMainAudioStreamType == CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+                                    || shouldUseLowLatencyMainAudio(st, activeFrontVideoPkg);
+                            int effectiveAvSyncDelayMs = resolveEffectiveAvSyncDelayMs(
+                                lowLatencyAudioActiveOrPending, avSyncMode, configuredAvSyncDelayMs, activeFrontVideoPkg);
+                            st.videoSyncDelayBuffer.setTargetDelayMs(effectiveAvSyncDelayMs);
+                            if (lastAvSyncTargetMs != effectiveAvSyncDelayMs) {
+                                log.event("VIDEO_AV_SYNC_TARGET_CHANGED", "mode=" + avSyncMode
+                                    + " configuredMs=" + configuredAvSyncDelayMs + " targetMs=" + effectiveAvSyncDelayMs);
+                                nextAvSyncSampleMs = now + 3_000L;
+                                lastAvSyncTargetMs = effectiveAvSyncDelayMs;
+                            }
+                            boolean useSyncDelayBuffer = effectiveAvSyncDelayMs > 0 || !st.videoSyncDelayBuffer.isEmpty();
+                            if (!useSyncDelayBuffer) {
+                                for (int drainBurst = 0; drainBurst < 4
+                                        && !pumpStop.get() && !canceled.getAsBoolean() && !st.controlClosed.get()
+                                        && !st.screenBorrowed.get(); drainBurst++) {
+                                    if (loopCipher == null ? (videoPolls % 10L == 0L) : !loopCipher.hasSentCodecConfig()) {
+                                        ProbeSession.Log cfgLog = (loopCipher != null && !loopCipher.hasSentCodecConfig()) ? log : null;
+                                        H264VideoStreamer.injectCodecConfigFromSource(
+                                            loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, cfgLog, loopCipher);
+                                    }
+                                    int nals = (drainBurst == 0)
+                                        ? H264VideoStreamer.injectKeyFrameFromSource(
+                                            loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, null, loopCipher)
+                                        : H264VideoStreamer.injectQueuedFrameFromSource(
+                                            loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, null, loopCipher);
+                                    videoPolls++;
+                                    if (nals <= 0) {
+                                        break;
+                                    }
+                                    sentNals += nals;
+                                    realFramesSent++;
+                                    if (loopCipher != null && loopCipher.matchesSocket(tcpSock)) {
+                                        bitrateAdapter = adaptMainVideoBitrate(bitrateAdapter, st, loopCipher, log);
+                                    }
+                                    if (realFramesSent == 1L || realFramesSent == 300L || realFramesSent % 1800L == 0L) {
+                                        nextIdleLogMs = System.currentTimeMillis() + 60_000L;
+                                        log.event("VIDEO_STREAM_PUMPING",
+                                            "视频推流管线持续活跃: realSent=" + realFramesSent + " polls=" + videoPolls
+                                            + " (实时推流)，帧源=" + st.videoStream.describe()
+                                            + ", vfr=" + queryVfrTierLabel()
+                                            + ", target=" + targetHost + ":" + pumpPort
+                                            + ", fallbackUdp=" + st.fallbackUdpStreamActive.get()
+                                            + ", 累计发送(含心跳/配置) " + VideoSendStats.summary());
+                                    }
+                                }
+                            } else {
                                 if (loopCipher == null ? (videoPolls % 10L == 0L) : !loopCipher.hasSentCodecConfig()) {
                                     ProbeSession.Log cfgLog = (loopCipher != null && !loopCipher.hasSentCodecConfig()) ? log : null;
                                     H264VideoStreamer.injectCodecConfigFromSource(
                                         loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, cfgLog, loopCipher);
                                 }
-                                int nals = (drainBurst == 0)
-                                    ? H264VideoStreamer.injectKeyFrameFromSource(
-                                        loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, null, loopCipher)
-                                    : H264VideoStreamer.injectQueuedFrameFromSource(
-                                        loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, null, loopCipher);
-                                videoPolls++;
-                                if (nals <= 0) {
-                                    break;
-                                }
-                                sentNals += nals;
-                                realFramesSent++;
-                                if (loopCipher != null && loopCipher.matchesSocket(tcpSock)) {
-                                    int nomBitrate = st.videoStream.configuredBitrateBps();
-                                    if (nomBitrate > 0) {
-                                        if (bitrateAdapter == null || bitrateAdapter.getTargetBitrateBps() != nomBitrate) {
-                                            int minFloor = st.videoStream.isHevc()
-                                                ? VideoBitrateAdapter.MIN_HEVC_BITRATE_BPS
-                                                : VideoBitrateAdapter.MIN_BITRATE_BPS;
-                                            bitrateAdapter = new VideoBitrateAdapter(nomBitrate, minFloor);
-                                        }
-                                        long writeMs = loopCipher.getLastWriteMs();
-                                        int prevBps = bitrateAdapter.getCurrentBitrateBps();
-                                        int nextBps = bitrateAdapter.onTcpWriteSample(writeMs, System.currentTimeMillis());
-                                        if (nextBps > 0) {
-                                            st.videoStream.updateBitrateBps(nextBps);
-                                            log.event("VIDEO_BITRATE_ADAPTED",
-                                                "bitrate=" + nextBps + " prev=" + prevBps + " writeMs=" + writeMs);
-                                        }
+                                boolean bufferWasEmpty = st.videoSyncDelayBuffer.isEmpty();
+                                for (int pull = 0; pull < 4
+                                        && !pumpStop.get() && !canceled.getAsBoolean() && !st.controlClosed.get()
+                                        && !st.screenBorrowed.get(); pull++) {
+                                    java.util.List<byte[]> incoming = (pull == 0 && bufferWasEmpty)
+                                        ? st.videoStream.keyFrameNalUnits()
+                                        : st.videoStream.pollQueuedNalUnits();
+                                    if (incoming == null || incoming.isEmpty()) {
+                                        break;
+                                    }
+                                    VideoSyncDelayBuffer.OfferResult offerRes =
+                                        st.videoSyncDelayBuffer.offer(incoming, st.videoStream.isHevc());
+                                    avSyncDroppedFrames += offerRes.droppedFrames;
+                                    if (offerRes.needsSyncFrame) {
+                                        try { st.videoStream.requestKeyFrame(); } catch (Throwable ignored) {}
                                     }
                                 }
-                                if (realFramesSent == 1L || realFramesSent == 300L || realFramesSent % 1800L == 0L) {
-                                    nextIdleLogMs = System.currentTimeMillis() + 60_000L;
-                                    log.event("VIDEO_STREAM_PUMPING",
-                                        "视频推流管线持续活跃: realSent=" + realFramesSent + " polls=" + videoPolls
-                                        + " (实时推流)，帧源=" + st.videoStream.describe()
-                                        + ", vfr=" + queryVfrTierLabel()
-                                        + ", target=" + targetHost + ":" + pumpPort
-                                        + ", fallbackUdp=" + st.fallbackUdpStreamActive.get()
-                                        + ", 累计发送(含心跳/配置) " + VideoSendStats.summary());
+                                for (int emit = 0; emit < 4
+                                        && !pumpStop.get() && !canceled.getAsBoolean() && !st.controlClosed.get()
+                                        && !st.screenBorrowed.get(); emit++) {
+                                    java.util.List<byte[]> readyNals = st.videoSyncDelayBuffer.pollReadyFrame();
+                                    if (readyNals == null || readyNals.isEmpty()) {
+                                        break;
+                                    }
+                                    if (loopCipher != null && !loopCipher.hasSentCodecConfig()) {
+                                        H264VideoStreamer.injectCodecConfigFromSource(
+                                            loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight, st.videoStream, log, loopCipher);
+                                    }
+                                    int nals = H264VideoStreamer.sendAccessUnitFromSource(
+                                        loopUdp, tcpSock, cachedTargetAddr, pumpPort, st.activeDisplayWidth, st.activeDisplayHeight,
+                                        readyNals, st.videoStream, null, loopCipher, false);
+                                    videoPolls++;
+                                    if (nals <= 0) {
+                                        break;
+                                    }
+                                    sentNals += nals;
+                                    realFramesSent++;
+                                    if (loopCipher != null && loopCipher.matchesSocket(tcpSock)) {
+                                        bitrateAdapter = adaptMainVideoBitrate(bitrateAdapter, st, loopCipher, log);
+                                    }
+                                    if (realFramesSent == 1L || realFramesSent == 300L || realFramesSent % 1800L == 0L) {
+                                        nextIdleLogMs = System.currentTimeMillis() + 60_000L;
+                                        log.event("VIDEO_STREAM_PUMPING",
+                                            "视频推流管线持续活跃: realSent=" + realFramesSent + " polls=" + videoPolls
+                                            + " (音画同步延时=" + effectiveAvSyncDelayMs + "ms, q=" + st.videoSyncDelayBuffer.size()
+                                            + ")，帧源=" + st.videoStream.describe()
+                                            + ", vfr=" + queryVfrTierLabel()
+                                            + ", target=" + targetHost + ":" + pumpPort
+                                            + ", fallbackUdp=" + st.fallbackUdpStreamActive.get()
+                                            + ", 累计发送(含心跳/配置) " + VideoSendStats.summary());
+                                    }
                                 }
+                            }
+                            if (useSyncDelayBuffer && now >= nextAvSyncSampleMs) {
+                                nextAvSyncSampleMs = now + 5_000L;
+                                log.event("VIDEO_AV_SYNC_SAMPLE", "targetMs=" + effectiveAvSyncDelayMs
+                                    + " currentMs=" + st.videoSyncDelayBuffer.effectiveDelayNs(System.nanoTime()) / 1_000_000L
+                                    + " lastReleaseAgeMs=" + st.videoSyncDelayBuffer.lastReleaseAgeMs()
+                                    + " queueFrames=" + st.videoSyncDelayBuffer.size()
+                                    + " queueBytes=" + st.videoSyncDelayBuffer.bufferedBytes()
+                                    + " droppedTotal=" + avSyncDroppedFrames);
                             }
                             if (sentNals == 0 && now >= nextIdleLogMs) {
                                 nextIdleLogMs = now + 60_000L;
@@ -3980,6 +5417,12 @@ public final class StreamSetupProbe {
                     long idleSleepMs = borrowedPause ? 25L
                         : ((st.videoStream != null && st.videoStream.describe().startsWith("mediacodec:"))
                             ? DaemonRecoveryPolicy.VIDEO_PUMP_IDLE_SLEEP_MS : 10L);
+                    if (!borrowedPause && !st.videoSyncDelayBuffer.isEmpty()) {
+                        long waitMs = st.videoSyncDelayBuffer.millisUntilNextReady();
+                        if (waitMs >= 0L) {
+                            idleSleepMs = Math.min(idleSleepMs, Math.max(1L, Math.min(6L, waitMs)));
+                        }
+                    }
                     try {
                         Thread.sleep(idleSleepMs);
                     } catch (InterruptedException ie) {
@@ -4053,10 +5496,20 @@ public final class StreamSetupProbe {
             RtspRunState st,
             String targetHost,
             ProbeSession.Log log) {
+        pollControlInbound(ctrlIn, out, st, targetHost, log, 80);
+    }
+
+    private static void pollControlInbound(
+            InputStream ctrlIn,
+            OutputStream out,
+            RtspRunState st,
+            String targetHost,
+            ProbeSession.Log log,
+            int idlePollTimeoutMs) {
         while (!st.controlClosed.get()) {
             int ready;
             try {
-                ready = pollControlReadable(ctrlIn, st.soTimeoutSetter, st.supportsSocketTimeout, 80, 6000);
+                ready = pollControlReadable(ctrlIn, st.soTimeoutSetter, st.supportsSocketTimeout, idlePollTimeoutMs, 6000);
             } catch (Exception ex) {
                 if (RtspMessage.isConnectionClosed(ex) || ex instanceof java.net.SocketException || ex instanceof HapStreamCipher.HapProtocolException) {
                     st.controlClosed.set(true);

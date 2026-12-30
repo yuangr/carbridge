@@ -175,12 +175,16 @@ public final class AmapTrafficLightHelper {
                 selectedLight = null;
             }
         }
-        if (selectedLight != null) {
-            return extractSignalFromLight(selectedLight, selectedMetersToTurn, maneuverType, nowElapsedMs);
+        if (endpoints != null && !endpoints.isEmpty()) {
+            if (selectedLight != null) {
+                return extractSignalFromLight(selectedLight, selectedMetersToTurn, maneuverType, nowElapsedMs);
+            }
+            return null;
         }
-        // Fallback: scan commonInfos in order when endpoints are absent or did not snap
+        // Fallback: scan commonInfos in order only when endpoints are absent
+        long fallbackMetersToTurn = segRemainDisM > 120 ? segRemainDisM : 0L;
         for (String light : lights) {
-            TrafficSignal sig = extractSignalFromLight(light, 0L, maneuverType, nowElapsedMs);
+            TrafficSignal sig = extractSignalFromLight(light, fallbackMetersToTurn, maneuverType, nowElapsedMs);
             if (sig != null) {
                 return sig;
             }
@@ -222,7 +226,10 @@ public final class AmapTrafficLightHelper {
                 fallbackMatch = candidate;
             }
         }
-        return exactMatch != null ? exactMatch : fallbackMatch;
+        if (exactMatch != null) {
+            return exactMatch;
+        }
+        return (expectedAction <= 0 || states.size() == 1) ? fallbackMatch : null;
     }
 
     /**

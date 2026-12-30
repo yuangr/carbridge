@@ -29,6 +29,7 @@ public final class InfoDescriptorParser {
         public final int safeAreaHeight;
         public final int safeAreaOriginX;
         public final int safeAreaOriginY;
+        public final boolean bmwInstrumentCluster;
 
         public AltDisplayDescriptor(
                 String uuid,
@@ -39,6 +40,21 @@ public final class InfoDescriptorParser {
                 int safeAreaHeight,
                 int safeAreaOriginX,
                 int safeAreaOriginY) {
+            this(uuid, widthPixels, heightPixels, maxFps,
+                safeAreaWidth, safeAreaHeight, safeAreaOriginX, safeAreaOriginY,
+                uuid != null && BMW_IC_UUID.equalsIgnoreCase(uuid.trim()));
+        }
+
+        public AltDisplayDescriptor(
+                String uuid,
+                int widthPixels,
+                int heightPixels,
+                int maxFps,
+                int safeAreaWidth,
+                int safeAreaHeight,
+                int safeAreaOriginX,
+                int safeAreaOriginY,
+                boolean bmwInstrumentCluster) {
             this.uuid = uuid;
             this.widthPixels = widthPixels;
             this.heightPixels = heightPixels;
@@ -47,7 +63,146 @@ public final class InfoDescriptorParser {
             this.safeAreaHeight = safeAreaHeight;
             this.safeAreaOriginX = safeAreaOriginX;
             this.safeAreaOriginY = safeAreaOriginY;
+            this.bmwInstrumentCluster = bmwInstrumentCluster;
         }
+    }
+
+    private static final class AltDisplayCandidate {
+        final String uuid;
+        final int width;
+        final int height;
+        final int fps;
+        final int[] viewRect;
+        final int[] safeRect;
+        final int viewAreaCount;
+        final String initialUrl;
+        final Long typeNum;
+        final boolean isBmwIc;
+
+        AltDisplayCandidate(
+                String uuid, int width, int height, int fps,
+                int[] viewRect, int[] safeRect, int viewAreaCount,
+                String initialUrl, Long typeNum, boolean isBmwIc) {
+            this.uuid = uuid;
+            this.width = width;
+            this.height = height;
+            this.fps = fps;
+            this.viewRect = viewRect;
+            this.safeRect = safeRect;
+            this.viewAreaCount = viewAreaCount;
+            this.initialUrl = initialUrl;
+            this.typeNum = typeNum;
+            this.isBmwIc = isBmwIc;
+        }
+    }
+
+    private static Long parsePositiveLongFlexible(Map<String, Object> map, String key) {
+        if (map == null || key == null) return null;
+        Long v = BinaryPlistReader.getLong(map, key);
+        if (v != null && v > 0L) return v;
+        Object raw = map.get(key);
+        if (raw instanceof String) {
+            try {
+                long parsed = Long.parseLong(((String) raw).trim());
+                return parsed > 0L ? parsed : null;
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
+    }
+
+    private static Long parsePixelDimension(Map<String, Object> map, String k1, String k2, String k3) {
+        Long v = parsePositiveLongFlexible(map, k1);
+        if (v == null) v = parsePositiveLongFlexible(map, k2);
+        if (v == null) v = parsePositiveLongFlexible(map, k3);
+        return v;
+    }
+
+    private static int[] parseRect(Object raw) {
+        if (!(raw instanceof Map)) return null;
+        @SuppressWarnings("unchecked")
+        Map<String, Object> m = (Map<String, Object>) raw;
+        Long w = parsePositiveLongFlexible(m, "widthPixels");
+        Long h = parsePositiveLongFlexible(m, "heightPixels");
+        Long x = BinaryPlistReader.getLong(m, "originXPixels");
+        Long y = BinaryPlistReader.getLong(m, "originYPixels");
+        if (w == null || h == null) return null;
+        int ix = (x != null && x >= 0L) ? x.intValue() : 0;
+        int iy = (y != null && y >= 0L) ? y.intValue() : 0;
+        return new int[] { ix, iy, w.intValue(), h.intValue() };
+    }
+
+    private static AltDisplayDescriptor selectAltDisplayCandidate(
+            java.util.List<AltDisplayCandidate> candidates,
+            int primaryCount,
+            int primaryW,
+            int primaryH,
+            String model,
+            String manufacturer) {
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        for (AltDisplayCandidate c : candidates) {
+            if (c.isBmwIc) {
+                int sx = c.safeRect != null ? c.safeRect[0] : 0;
+                int sy = c.safeRect != null ? c.safeRect[1] : 0;
+                int sw = c.safeRect != null ? c.safeRect[2] : 0;
+                int sh = c.safeRect != null ? c.safeRect[3] : 0;
+                return new AltDisplayDescriptor(c.uuid, c.width, c.height, c.fps, sw, sh, sx, sy, true);
+            }
+        }
+        // HyperCar #372: infer IDC23 instrument display alongside complementary main-sized Stage
+        if (HeadunitProfileRegistry.isIdc23BmwModel(model, manufacturer)
+                && primaryCount == 1
+                && candidates.size() == 2) {
+            boolean allValid = true;
+            for (AltDisplayCandidate c : candidates) {
+                if (c.typeNum != null && c.typeNum == 111L) {
+                    boolean badInit = c.initialUrl != null && !c.initialUrl.trim().isEmpty();
+                    if (badInit || c.viewAreaCount != 1 || c.safeRect == null || c.viewRect == null) {
+                        allValid = false;
+                        break;
+                    }
+                }
+            }
+            if (allValid) {
+                AltDisplayCandidate a = candidates.get(0);
+                AltDisplayCandidate b = candidates.get(1);
+                boolean aFull = a.viewRect != null && a.viewRect[0] == 0 && a.viewRect[1] == 0
+                    && a.viewRect[2] == a.width && a.viewRect[3] == a.height;
+                boolean bFull = b.viewRect != null && b.viewRect[0] == 0 && b.viewRect[1] == 0
+                    && b.viewRect[2] == b.width && b.viewRect[3] == b.height;
+                AltDisplayCandidate ic = null;
+                AltDisplayCandidate stage = null;
+                if (aFull && !bFull) {
+                    ic = a;
+                    stage = b;
+                } else if (bFull && !aFull) {
+                    ic = b;
+                    stage = a;
+                }
+                if (ic != null && stage != null && ic.safeRect != null && stage.safeRect != null && stage.viewRect != null) {
+                    int[] s = ic.safeRect;
+                    int[] sb = stage.viewRect;
+                    int[] ss = stage.safeRect;
+                    boolean icInset = s[0] > 0 && s[1] > 0
+                        && (s[0] + s[2]) < ic.width && (s[1] + s[3]) < ic.height;
+                    boolean stageMatchesMain = sb[0] > 0 && sb[1] > 0
+                        && sb[2] < stage.width && sb[3] < stage.height
+                        && ss[0] == sb[0] && ss[1] == sb[1] && ss[2] == sb[2] && ss[3] == sb[3]
+                        && stage.width == primaryW && stage.height == primaryH;
+                    if (icInset && stageMatchesMain) {
+                        return new AltDisplayDescriptor(
+                            ic.uuid, ic.width, ic.height, ic.fps, s[2], s[3], s[0], s[1], true);
+                    }
+                }
+            }
+        }
+        AltDisplayCandidate first = candidates.get(0);
+        int sx = first.safeRect != null ? first.safeRect[0] : 0;
+        int sy = first.safeRect != null ? first.safeRect[1] : 0;
+        int sw = first.safeRect != null ? first.safeRect[2] : 0;
+        int sh = first.safeRect != null ? first.safeRect[3] : 0;
+        return new AltDisplayDescriptor(first.uuid, first.width, first.height, first.fps, sw, sh, sx, sy, false);
     }
 
     /** Negotiated primary CarPlay display geometry extracted from GET /info. */
@@ -73,6 +228,11 @@ public final class InfoDescriptorParser {
         public final CarPlayMicProtocol.MicStreamSpec micStreamSpec;
         public final CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec;
         public final boolean keepAliveSendStatsAsBody;
+        public final int mainHighAudioLatencyMs;
+        public final long lowLatencyMainAudioOutputFormats;
+        public final int lowLatencyMainAudioLatencyMs;
+        public final long alertAudioOutputFormats;
+        public final int alertAudioLatencyMs;
 
         public DisplayDescriptor(
                 String uuid,
@@ -247,6 +407,103 @@ public final class InfoDescriptorParser {
                 CarPlayMicProtocol.MicStreamSpec micStreamSpec,
                 CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec,
                 boolean keepAliveSendStatsAsBody) {
+            this(uuid, widthPixels, heightPixels, maxFps, safeAreaWidth, safeAreaHeight,
+                safeAreaOriginX, safeAreaOriginY, bluetoothId, hidDevices, supportsMainHighAudioAac48k,
+                nightMode, altDisplay, supportsNavAudioType101, navAudioOutputFormats,
+                headunitModel, headunitManufacturer, sourceVersion, micStreamSpec, telephonyStreamSpec,
+                keepAliveSendStatsAsBody, -1);
+        }
+
+        public DisplayDescriptor(
+                String uuid,
+                int widthPixels,
+                int heightPixels,
+                int maxFps,
+                int safeAreaWidth,
+                int safeAreaHeight,
+                int safeAreaOriginX,
+                int safeAreaOriginY,
+                String bluetoothId,
+                java.util.List<CarPlayHidDecoder.HidDeviceInfo> hidDevices,
+                boolean supportsMainHighAudioAac48k,
+                boolean nightMode,
+                AltDisplayDescriptor altDisplay,
+                boolean supportsNavAudioType101,
+                long navAudioOutputFormats,
+                String headunitModel,
+                String headunitManufacturer,
+                String sourceVersion,
+                CarPlayMicProtocol.MicStreamSpec micStreamSpec,
+                CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec,
+                boolean keepAliveSendStatsAsBody,
+                int mainHighAudioLatencyMs) {
+            this(uuid, widthPixels, heightPixels, maxFps, safeAreaWidth, safeAreaHeight,
+                safeAreaOriginX, safeAreaOriginY, bluetoothId, hidDevices, supportsMainHighAudioAac48k,
+                nightMode, altDisplay, supportsNavAudioType101, navAudioOutputFormats,
+                headunitModel, headunitManufacturer, sourceVersion, micStreamSpec, telephonyStreamSpec,
+                keepAliveSendStatsAsBody, mainHighAudioLatencyMs, 0L, -1);
+        }
+
+        public DisplayDescriptor(
+                String uuid,
+                int widthPixels,
+                int heightPixels,
+                int maxFps,
+                int safeAreaWidth,
+                int safeAreaHeight,
+                int safeAreaOriginX,
+                int safeAreaOriginY,
+                String bluetoothId,
+                java.util.List<CarPlayHidDecoder.HidDeviceInfo> hidDevices,
+                boolean supportsMainHighAudioAac48k,
+                boolean nightMode,
+                AltDisplayDescriptor altDisplay,
+                boolean supportsNavAudioType101,
+                long navAudioOutputFormats,
+                String headunitModel,
+                String headunitManufacturer,
+                String sourceVersion,
+                CarPlayMicProtocol.MicStreamSpec micStreamSpec,
+                CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec,
+                boolean keepAliveSendStatsAsBody,
+                int mainHighAudioLatencyMs,
+                long lowLatencyMainAudioOutputFormats,
+                int lowLatencyMainAudioLatencyMs) {
+            this(uuid, widthPixels, heightPixels, maxFps, safeAreaWidth, safeAreaHeight,
+                safeAreaOriginX, safeAreaOriginY, bluetoothId, hidDevices, supportsMainHighAudioAac48k,
+                nightMode, altDisplay, supportsNavAudioType101, navAudioOutputFormats,
+                headunitModel, headunitManufacturer, sourceVersion, micStreamSpec, telephonyStreamSpec,
+                keepAliveSendStatsAsBody, mainHighAudioLatencyMs, lowLatencyMainAudioOutputFormats,
+                lowLatencyMainAudioLatencyMs, 0L, -1);
+        }
+
+        public DisplayDescriptor(
+                String uuid,
+                int widthPixels,
+                int heightPixels,
+                int maxFps,
+                int safeAreaWidth,
+                int safeAreaHeight,
+                int safeAreaOriginX,
+                int safeAreaOriginY,
+                String bluetoothId,
+                java.util.List<CarPlayHidDecoder.HidDeviceInfo> hidDevices,
+                boolean supportsMainHighAudioAac48k,
+                boolean nightMode,
+                AltDisplayDescriptor altDisplay,
+                boolean supportsNavAudioType101,
+                long navAudioOutputFormats,
+                String headunitModel,
+                String headunitManufacturer,
+                String sourceVersion,
+                CarPlayMicProtocol.MicStreamSpec micStreamSpec,
+                CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec,
+                boolean keepAliveSendStatsAsBody,
+                int mainHighAudioLatencyMs,
+                long lowLatencyMainAudioOutputFormats,
+                int lowLatencyMainAudioLatencyMs,
+                long alertAudioOutputFormats,
+                int alertAudioLatencyMs) {
             this.uuid = uuid;
             this.widthPixels = widthPixels;
             this.heightPixels = heightPixels;
@@ -270,6 +527,11 @@ public final class InfoDescriptorParser {
             this.micStreamSpec = micStreamSpec;
             this.telephonyStreamSpec = telephonyStreamSpec;
             this.keepAliveSendStatsAsBody = keepAliveSendStatsAsBody;
+            this.mainHighAudioLatencyMs = mainHighAudioLatencyMs;
+            this.lowLatencyMainAudioOutputFormats = lowLatencyMainAudioOutputFormats;
+            this.lowLatencyMainAudioLatencyMs = lowLatencyMainAudioLatencyMs;
+            this.alertAudioOutputFormats = alertAudioOutputFormats;
+            this.alertAudioLatencyMs = alertAudioLatencyMs;
         }
     }
 
@@ -328,22 +590,27 @@ public final class InfoDescriptorParser {
                     + " has_pk=" + hasPk + " has_pi=" + hasPi);
                 logExtendedInfoSummary(dict, log);
 
+                int displayCount = 0;
+                int primaryDisplayCount = 0;
+                java.util.List<AltDisplayCandidate> altCandidates = new java.util.ArrayList<>();
                 Object displaysObj = dict.get("displays");
                 if (displaysObj instanceof List) {
                     List<?> displays = (List<?>) displaysObj;
+                    displayCount = displays.size();
                     log.event("AIRPLAY_DISPLAYS_COUNT", "displays_count=" + displays.size());
                     for (int i = 0; i < displays.size(); i++) {
                         Object item = displays.get(i);
                         if (item instanceof Map) {
                             @SuppressWarnings("unchecked")
                             Map<String, Object> dispMap = (Map<String, Object>) item;
-                            Long width = BinaryPlistReader.getLong(dispMap, "widthPixels");
-                            if (width == null) width = BinaryPlistReader.getLong(dispMap, "width");
-                            Long height = BinaryPlistReader.getLong(dispMap, "heightPixels");
-                            if (height == null) height = BinaryPlistReader.getLong(dispMap, "height");
-                            Long fps = BinaryPlistReader.getLong(dispMap, "maxFPS");
+                            Long width = parsePixelDimension(dispMap, "widthPixels", "pixelWidth", "width");
+                            Long height = parsePixelDimension(dispMap, "heightPixels", "pixelHeight", "height");
+                            Long fps = parsePositiveLongFlexible(dispMap, "maxFPS");
                             String type = BinaryPlistReader.getString(dispMap, "type");
                             Long typeNum = BinaryPlistReader.getLong(dispMap, "type");
+                            if (typeNum != null && typeNum == 110L) {
+                                primaryDisplayCount++;
+                            }
                             String uuid = BinaryPlistReader.getString(dispMap, "uuid");
                             boolean isPrimaryCandidate = typeNum != null && typeNum == 110L
                                 ? !selectedDisplayIsPrimary
@@ -363,18 +630,12 @@ public final class InfoDescriptorParser {
                                 if (nestedVaForSize instanceof List && !((List<?>) nestedVaForSize).isEmpty()) {
                                     Object firstVa = ((List<?>) nestedVaForSize).get(0);
                                     if (firstVa instanceof Map) {
-                                        Object saObj = ((Map<?, ?>) firstVa).get("safeArea");
-                                        if (saObj instanceof Map) {
-                                            @SuppressWarnings("unchecked")
-                                            Map<String, Object> saMap = (Map<String, Object>) saObj;
-                                            Long sw = BinaryPlistReader.getLong(saMap, "widthPixels");
-                                            Long sh = BinaryPlistReader.getLong(saMap, "heightPixels");
-                                            Long sx = BinaryPlistReader.getLong(saMap, "originXPixels");
-                                            Long sy = BinaryPlistReader.getLong(saMap, "originYPixels");
-                                            if (sw != null && sw > 0) safeW = sw.intValue();
-                                            if (sh != null && sh > 0) safeH = sh.intValue();
-                                            if (sx != null && sx >= 0) safeX = sx.intValue();
-                                            if (sy != null && sy >= 0) safeY = sy.intValue();
+                                        int[] sa = parseRect(((Map<?, ?>) firstVa).get("safeArea"));
+                                        if (sa != null) {
+                                            safeX = sa[0];
+                                            safeY = sa[1];
+                                            safeW = sa[2];
+                                            safeH = sa[3];
                                         }
                                     }
                                 }
@@ -398,42 +659,34 @@ public final class InfoDescriptorParser {
                             boolean isBmwStage = !trimmedUuid.isEmpty() && BMW_STAGE_UUID.equalsIgnoreCase(trimmedUuid);
                             boolean isBmwIc = !trimmedUuid.isEmpty() && BMW_IC_UUID.equalsIgnoreCase(trimmedUuid);
                             boolean isAltCandidate = !isBmwStage && ((typeNum != null && typeNum == 111L)
-                                || (!isPrimaryCandidate && parsedAltDisplay == null
+                                || isBmwIc
+                                || (!isPrimaryCandidate
                                     && !trimmedUuid.isEmpty()
                                     && !trimmedUuid.equals(discoveredScreenUuid)));
-                            if (isAltCandidate && width != null && height != null && width > 0 && height > 0
-                                    && (parsedAltDisplay == null || isBmwIc)) {
-                                int aSafeW = 0;
-                                int aSafeH = 0;
-                                int aSafeX = 0;
-                                int aSafeY = 0;
+                            if (isAltCandidate && width != null && height != null && width > 0 && height > 0) {
+                                int[] aViewRect = null;
+                                int[] aSafeRect = null;
                                 if (nestedVa instanceof List && !((List<?>) nestedVa).isEmpty()) {
                                     Object firstAltVa = ((List<?>) nestedVa).get(0);
                                     if (firstAltVa instanceof Map) {
-                                        Object saObj = ((Map<?, ?>) firstAltVa).get("safeArea");
-                                        if (saObj instanceof Map) {
-                                            @SuppressWarnings("unchecked")
-                                            Map<String, Object> saMap = (Map<String, Object>) saObj;
-                                            Long sw = BinaryPlistReader.getLong(saMap, "widthPixels");
-                                            Long sh = BinaryPlistReader.getLong(saMap, "heightPixels");
-                                            Long sx = BinaryPlistReader.getLong(saMap, "originXPixels");
-                                            Long sy = BinaryPlistReader.getLong(saMap, "originYPixels");
-                                            if (sw != null && sw > 0) aSafeW = sw.intValue();
-                                            if (sh != null && sh > 0) aSafeH = sh.intValue();
-                                            if (sx != null && sx >= 0) aSafeX = sx.intValue();
-                                            if (sy != null && sy >= 0) aSafeY = sy.intValue();
-                                        }
+                                        @SuppressWarnings("unchecked")
+                                        Map<String, Object> vaMap = (Map<String, Object>) firstAltVa;
+                                        aViewRect = parseRect(vaMap);
+                                        aSafeRect = parseRect(vaMap.get("safeArea"));
                                     }
                                 }
-                                parsedAltDisplay = new AltDisplayDescriptor(
-                                    uuid != null ? uuid.trim() : null,
+                                String initUrl = BinaryPlistReader.getString(dispMap, "initialURL");
+                                altCandidates.add(new AltDisplayCandidate(
+                                    !trimmedUuid.isEmpty() ? trimmedUuid : null,
                                     width.intValue(),
                                     height.intValue(),
                                     (fps != null && fps > 0) ? fps.intValue() : 30,
-                                    aSafeW, aSafeH, aSafeX, aSafeY);
+                                    aViewRect, aSafeRect, nestedVaCount, initUrl, typeNum, isBmwIc));
                             }
                         }
                     }
+                    parsedAltDisplay = selectAltDisplayCandidate(
+                        altCandidates, primaryDisplayCount, discoveredWidth, discoveredHeight, model, manufacturer);
                 }
 
                 Object vaObj = dict.get("viewAreas");
@@ -500,11 +753,34 @@ public final class InfoDescriptorParser {
                 }
                 Object kaStatsObj = dict.get("keepAliveSendStatsAsBody");
                 boolean keepAliveStats = !(kaStatsObj instanceof Boolean && !((Boolean) kaStatsObj).booleanValue());
+                int mainHighLatencyMs = parseMainHighAudioLatencyMs(dict);
+                long lowLatencyMainOutFmt = parseLowLatencyMainAudioFormats(dict);
+                int lowLatencyMainLatMs = parseLowLatencyMainAudioLatencyMs(dict);
+                long alertOutFmt = parseAlertAudioFormats(dict);
+                int alertLatMs = parseAlertAudioLatencyMs(dict);
+                String altSummary = parsedAltDisplay != null
+                    ? (parsedAltDisplay.uuid + ":" + parsedAltDisplay.widthPixels + "x" + parsedAltDisplay.heightPixels
+                        + "@" + parsedAltDisplay.maxFps
+                        + ":safe=" + parsedAltDisplay.safeAreaWidth + "x" + parsedAltDisplay.safeAreaHeight
+                        + "+" + parsedAltDisplay.safeAreaOriginX + "+" + parsedAltDisplay.safeAreaOriginY
+                        + ":bmwIc=" + parsedAltDisplay.bmwInstrumentCluster)
+                    : "none";
+                log.event("AIRPLAY_INFO_CAPABILITY_SUMMARY",
+                    "model=" + (model != null ? model : "unknown")
+                        + " mfr=" + (manufacturer != null ? manufacturer : "unknown")
+                        + " displaysCount=" + displayCount
+                        + " main=" + discoveredWidth + "x" + discoveredHeight + "@" + discoveredFps
+                        + " alt=" + altSummary
+                        + " audio102Aac48k=" + supportsMainHighAudioAac48k
+                        + " nav101=" + supportsNavAudioType101
+                        + " hidCount=" + parsedHidDevices.size()
+                        + " features=" + (features != null ? "0x" + Long.toHexString(features) : "unknown"));
                 return new DisplayDescriptor(discoveredScreenUuid, discoveredWidth, discoveredHeight, discoveredFps,
                     safeW, safeH, safeX, safeY, discoveredBluetoothId, parsedHidDevices, supportsMainHighAudioAac48k,
                     parsedNightMode, parsedAltDisplay, supportsNavAudioType101, navAudioOutputFormats,
                     parsedModel, parsedManufacturer, parsedSourceVersion, parsedMicSpec, parsedTelephonySpec,
-                    keepAliveStats);
+                    keepAliveStats, mainHighLatencyMs, lowLatencyMainOutFmt, lowLatencyMainLatMs,
+                    alertOutFmt, alertLatMs);
             } else {
                 log.event("AIRPLAY_PLIST_PARSED", "format=bplist length=" + body.length + "；检测到苹果二进制 Plist 但结构异常");
             }
@@ -753,6 +1029,145 @@ public final class InfoDescriptorParser {
             }
         }
         return new long[] { 0L, 0L };
+    }
+
+    /**
+     * Extracts {@code MainHighAudio (type=102)} output DAC latency in milliseconds from the head
+     * unit's {@code /info audioLatencies} table (e.g. BMW MGU reports {@code 191000} us = {@code 191} ms).
+     * Returns {@code -1} if absent.
+     */
+    public static int parseMainHighAudioLatencyMs(Map<String, Object> dict) {
+        if (dict == null) return -1;
+        Object latObj = dict.get("audioLatencies");
+        if (!(latObj instanceof List)) return -1;
+        int fallbackMs = -1;
+        for (Object item : (List<?>) latObj) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) item;
+            Long type = BinaryPlistReader.getLong(m, "type");
+            Long outLat = BinaryPlistReader.getLong(m, "outputLatencyMicros");
+            if (type != null && type.intValue() == 102 && outLat != null && outLat.longValue() > 0L) {
+                int ms = (int) Math.max(0L, Math.min(2000L, outLat.longValue() / 1000L));
+                Object audioType = m.get("audioType");
+                if ("media".equals(audioType)) {
+                    return ms;
+                }
+                if (fallbackMs < 0) {
+                    fallbackMs = ms;
+                }
+            }
+        }
+        return fallbackMs;
+    }
+
+    /**
+     * Extracts {@code MainAudio (type=100, audioType=default)} output format bitmask from
+     * {@code /info audioFormats} (e.g. BMW MGU reports {@code 0x30000000} = Opus 16k/24k mono).
+     */
+    public static long parseLowLatencyMainAudioFormats(Map<String, Object> dict) {
+        if (dict == null) return 0L;
+        Object fmtObj = dict.get("audioFormats");
+        if (!(fmtObj instanceof List)) return 0L;
+        long fallbackMask = 0L;
+        for (Object item : (List<?>) fmtObj) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) item;
+            Long type = BinaryPlistReader.getLong(m, "type");
+            Long outFmt = BinaryPlistReader.getLong(m, "audioOutputFormats");
+            if (type == null || type.intValue() != CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+                    || outFmt == null || outFmt.longValue() == 0L) {
+                continue;
+            }
+            String audioType = BinaryPlistReader.getString(m, "audioType");
+            if ("default".equals(audioType)) {
+                return outFmt.longValue();
+            }
+            if ((audioType == null || audioType.isEmpty()) && fallbackMask == 0L) {
+                fallbackMask = outFmt.longValue();
+            }
+        }
+        return fallbackMask;
+    }
+
+    /**
+     * Extracts {@code MainAudio (type=100, audioType=default)} output DAC latency in milliseconds
+     * from {@code /info audioLatencies} (e.g. BMW MGU reports {@code 72000} us = {@code 72} ms).
+     */
+    public static int parseLowLatencyMainAudioLatencyMs(Map<String, Object> dict) {
+        if (dict == null) return -1;
+        Object latObj = dict.get("audioLatencies");
+        if (!(latObj instanceof List)) return -1;
+        int fallbackMs = -1;
+        for (Object item : (List<?>) latObj) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) item;
+            Long type = BinaryPlistReader.getLong(m, "type");
+            Long outLat = BinaryPlistReader.getLong(m, "outputLatencyMicros");
+            if (type == null || type.intValue() != CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+                    || outLat == null || outLat.longValue() <= 0L) {
+                continue;
+            }
+            int ms = (int) Math.max(0L, Math.min(2000L, outLat.longValue() / 1000L));
+            Object audioType = m.get("audioType");
+            if ("default".equals(audioType)) {
+                return ms;
+            }
+            if (audioType == null && fallbackMs < 0) {
+                fallbackMs = ms;
+            }
+        }
+        return fallbackMs;
+    }
+
+    /**
+     * Extracts {@code MainAudio (type=100, audioType=alert)} output format bitmask from
+     * {@code /info audioFormats} (e.g. BMW MGU reports {@code 0x40000000} = Opus 48k mono).
+     */
+    public static long parseAlertAudioFormats(Map<String, Object> dict) {
+        if (dict == null) return 0L;
+        Object fmtObj = dict.get("audioFormats");
+        if (!(fmtObj instanceof List)) return 0L;
+        for (Object item : (List<?>) fmtObj) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) item;
+            Long type = BinaryPlistReader.getLong(m, "type");
+            Long outFmt = BinaryPlistReader.getLong(m, "audioOutputFormats");
+            String audioType = BinaryPlistReader.getString(m, "audioType");
+            if (type != null && type.intValue() == CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+                    && "alert".equals(audioType)
+                    && outFmt != null && outFmt.longValue() != 0L) {
+                return outFmt.longValue();
+            }
+        }
+        return 0L;
+    }
+
+    /**
+     * Extracts {@code MainAudio (type=100, audioType=alert)} output DAC latency in milliseconds
+     * from {@code /info audioLatencies} (e.g. BMW MGU reports {@code 191000} us = {@code 191} ms).
+     */
+    public static int parseAlertAudioLatencyMs(Map<String, Object> dict) {
+        if (dict == null) return -1;
+        Object latObj = dict.get("audioLatencies");
+        if (!(latObj instanceof List)) return -1;
+        for (Object item : (List<?>) latObj) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) item;
+            Long type = BinaryPlistReader.getLong(m, "type");
+            Long outLat = BinaryPlistReader.getLong(m, "outputLatencyMicros");
+            Object audioType = m.get("audioType");
+            if (type != null && type.intValue() == CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+                    && "alert".equals(audioType)
+                    && outLat != null && outLat.longValue() > 0L) {
+                return (int) Math.max(0L, Math.min(2000L, outLat.longValue() / 1000L));
+            }
+        }
+        return -1;
     }
 
     private static java.util.List<CarPlayMicProtocol.AudioFormatRow> parseAudioFormatRows(Map<String, Object> dict) {

@@ -26,6 +26,7 @@ import dev.carbridge.probe.domain.AudioPcmProcessor;
 import dev.carbridge.probe.domain.CarPlayAudioStreamer;
 import dev.carbridge.probe.domain.DaemonRecoveryPolicy;
 import dev.carbridge.probe.domain.ProbeSession;
+import dev.carbridge.probe.domain.RtspRunState;
 import dev.carbridge.probe.domain.StreamSetupProbe;
 
 /**
@@ -45,7 +46,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
     private static final int BIT_RATE = 192_000;
     private static final int OPUS_NAV_BIT_RATE = 64_000;
     private static final int FRAME_PCM_BYTES = SAMPLES_PER_FRAME * CHANNEL_COUNT * 2;
-    private static final int ENCODED_QUEUE_CAPACITY = 16;
+    private static final int ENCODED_QUEUE_CAPACITY = 8;
     private static final String MIME = "audio/mp4a-latm";
 
     private final AudioRecord audioRecord;
@@ -55,20 +56,36 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
     private final boolean exclusiveDaemonMode;
     private final boolean navAudioMode;
     private final boolean opusMode;
+    private final int streamType;
+    private final int encodeSampleRate;
     private final int encodeChannels;
     private final int encodeSamplesPerFrame;
     private final int captureFramePcmBytes;
     private final AudioPcmProcessor.NavAudioSilenceGate navSilenceGate;
     private final MediaCodec codec;
+    private static final long STALE_ENCODED_FRAME_AGE_NS = 130_000_000L;
+
+    private static final class EncodedFrame {
+        final byte[] payload;
+        final long captureNanoTime;
+
+        EncodedFrame(byte[] payload, long captureNanoTime) {
+            this.payload = payload;
+            this.captureNanoTime = captureNanoTime;
+        }
+    }
+
     private final ProbeSession.Log log;
     private final MediaCodec.BufferInfo outInfo = new MediaCodec.BufferInfo();
-    private final ArrayBlockingQueue<byte[]> encodedQueue = new ArrayBlockingQueue<>(ENCODED_QUEUE_CAPACITY);
+    private final ArrayBlockingQueue<EncodedFrame> encodedQueue = new ArrayBlockingQueue<>(ENCODED_QUEUE_CAPACITY);
     private final AtomicBoolean codecReleased = new AtomicBoolean(false);
     private final AtomicLong droppedFrames = new AtomicLong(0L);
     private final AudioPcmProcessor.LevelWindow levelWindow = new AudioPcmProcessor.LevelWindow();
     private final AtomicBoolean pendingFadeIn = new AtomicBoolean(false);
     private final int boundSessionGeneration;
     private volatile boolean released;
+    private volatile long lastInputCaptureNanoTime = 0L;
+    private volatile long lastFrameCaptureNanoTime = 0L;
     private Thread feederThread;
 
     private MediaCodecAudioSource(
@@ -79,6 +96,8 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
             ProbeSession.Log log,
             boolean navAudioMode,
             boolean opusMode,
+            int streamType,
+            int encodeSampleRate,
             int encodeChannels,
             int encodeSamplesPerFrame) {
         this.audioRecord = audioRecord;
@@ -88,10 +107,18 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
         this.exclusiveDaemonMode = this.daemonPipeMode && !navAudioMode;
         this.navAudioMode = navAudioMode;
         this.opusMode = opusMode;
+        this.streamType = streamType;
+        this.encodeSampleRate = Math.max(8000, encodeSampleRate);
         this.encodeChannels = Math.max(1, encodeChannels);
         this.encodeSamplesPerFrame = Math.max(1, encodeSamplesPerFrame);
-        this.captureFramePcmBytes = this.encodeSamplesPerFrame * CHANNEL_COUNT * 2;
-        this.navSilenceGate = navAudioMode ? new AudioPcmProcessor.NavAudioSilenceGate() : null;
+        int captureSamples = (this.encodeSampleRate == SAMPLE_RATE)
+            ? this.encodeSamplesPerFrame
+            : (int) Math.max(1L, Math.round(((long) this.encodeSamplesPerFrame * SAMPLE_RATE) / (double) this.encodeSampleRate));
+        this.captureFramePcmBytes = captureSamples * CHANNEL_COUNT * 2;
+        this.navSilenceGate = navAudioMode
+            ? new AudioPcmProcessor.NavAudioSilenceGate(
+                AudioPcmProcessor.NavAudioSilenceGate.DEFAULT_RMS_THRESHOLD_DBFS, 600L)
+            : null;
         this.codec = codec;
         this.log = log;
         this.boundSessionGeneration = CarDisplayController.currentSessionGeneration();
@@ -138,7 +165,9 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
             }
             fis = new FileInputStream(pfd.getFileDescriptor());
             MediaCodecAudioSource source = new MediaCodecAudioSource(
-                null, pfd, fis, encoder, log, true, spec.opus, spec.channelCount, spec.samplesPerFrame);
+                null, pfd, fis, encoder, log, true, spec.opus,
+                CarPlayAudioStreamer.STREAM_TYPE_ALT_AUDIO,
+                spec.sampleRateHz, spec.channelCount, spec.samplesPerFrame);
             source.startFeeder();
             if (log != null) {
                 log.event("AUDIO_NAV_CAPTURE_READY",
@@ -162,6 +191,129 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
             if (encoder != null) {
                 try { encoder.stop(); } catch (Throwable ignored) {}
                 try { encoder.release(); } catch (Throwable ignored) {}
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Creates a synthesized incoming-call ringtone {@link AudioFrameSource} encoded as
+     * {@code OPUS/48000/1} for CarPlay {@code type=100 audioType=alert}. Does not capture mic or
+     * phone speakers and works reliably even when {@code REMOTE_SUBMIX} excludes {@code STREAM_RING}.
+     */
+    public static AudioFrameSource createSynthesizedRingtoneOpusSource(ProbeSession.Log log) {
+        final int rate = 48_000;
+        final int spf = CarPlayAudioStreamer.OPUS_48K_SAMPLES_PER_FRAME;
+        final int frameBytes = spf * 2;
+        MediaCodec encoder = null;
+        try {
+            encoder = createConfiguredOpusEncoder(rate, 1);
+            final MediaCodec fEncoder = encoder;
+            final ArrayBlockingQueue<byte[]> q = new ArrayBlockingQueue<>(4);
+            final AtomicBoolean stop = new AtomicBoolean(false);
+            final AtomicBoolean codecClosed = new AtomicBoolean(false);
+            final AtomicLong lastCapNs = new AtomicLong(0L);
+            final Thread synth = new Thread(() -> {
+                byte[] pcm = new byte[frameBytes];
+                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                long frameIdx = 0L;
+                long ptsUs = 0L;
+                final long startNs = System.nanoTime();
+                long slot = 0L;
+                try {
+                    while (!stop.get()) {
+                        long targetNs = startNs + (slot * spf * 1_000_000_000L) / rate;
+                        long waitNs = targetNs - System.nanoTime();
+                        if (waitNs > 1_000_000L) {
+                            Thread.sleep(waitNs / 1_000_000L, (int) (waitNs % 1_000_000L));
+                        }
+                        if (stop.get()) break;
+                        CarPlayAudioStreamer.generateAlertRingtonePcm16Le(pcm, frameIdx, rate);
+                        frameIdx += spf;
+                        slot++;
+                        lastCapNs.set(System.nanoTime());
+                        int inIdx = fEncoder.dequeueInputBuffer(10_000L);
+                        if (inIdx >= 0) {
+                            ByteBuffer inBuf = fEncoder.getInputBuffer(inIdx);
+                            if (inBuf != null) {
+                                inBuf.clear();
+                                inBuf.put(pcm, 0, frameBytes);
+                                fEncoder.queueInputBuffer(inIdx, 0, frameBytes, ptsUs, 0);
+                                ptsUs += (spf * 1_000_000L) / rate;
+                            } else {
+                                fEncoder.queueInputBuffer(inIdx, 0, 0, 0L, 0);
+                            }
+                        }
+                        while (!stop.get()) {
+                            int outIdx = fEncoder.dequeueOutputBuffer(info, 0L);
+                            if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break;
+                            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
+                            if (outIdx < 0) break;
+                            ByteBuffer outBuf = fEncoder.getOutputBuffer(outIdx);
+                            byte[] raw = null;
+                            if (outBuf != null && info.size > 0
+                                    && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                raw = new byte[info.size];
+                                outBuf.position(info.offset);
+                                outBuf.limit(info.offset + info.size);
+                                outBuf.get(raw);
+                            }
+                            fEncoder.releaseOutputBuffer(outIdx, false);
+                            if (raw != null && raw.length > 0 && !q.offer(raw)) {
+                                q.poll();
+                                q.offer(raw);
+                            }
+                        }
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable t) {
+                    if (log != null && !stop.get()) {
+                        log.event("AUDIO_ALERT_SYNTH_WARN", "class=" + t.getClass().getSimpleName());
+                    }
+                } finally {
+                    if (codecClosed.compareAndSet(false, true)) {
+                        try { fEncoder.stop(); } catch (Throwable ignored) {}
+                        try { fEncoder.release(); } catch (Throwable ignored) {}
+                    }
+                }
+            }, "CarPlay-Alert-Ringtone");
+            synth.setDaemon(true);
+            synth.start();
+            return new AudioFrameSource() {
+                @Override public int sampleRate() { return rate; }
+                @Override public int channelCount() { return 1; }
+                @Override public int samplesPerFrame() { return spf; }
+                @Override public int streamType() { return CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO; }
+                @Override public String codecLabel() { return "OPUS"; }
+                @Override public long lastFrameCaptureNanoTime() { return lastCapNs.get(); }
+                @Override public String describe() { return "synthesized-alert:opus-48k-mono"; }
+                @Override
+                public byte[] nextAacFrame(long timeoutMs) {
+                    if (stop.get()) return null;
+                    try {
+                        return q.poll(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
+                }
+                @Override
+                public void release() {
+                    if (stop.compareAndSet(false, true)) {
+                        synth.interrupt();
+                        q.clear();
+                    }
+                }
+                @Override public void releaseForTelephonyHandoff() { release(); }
+            };
+        } catch (Throwable t) {
+            if (encoder != null) {
+                try { encoder.stop(); } catch (Throwable ignored) {}
+                try { encoder.release(); } catch (Throwable ignored) {}
+            }
+            if (log != null) {
+                log.event("AUDIO_ALERT_ENCODER_FAILED", "class=" + t.getClass().getSimpleName());
             }
             return null;
         }
@@ -194,6 +346,28 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
      * falling back to {@link MediaProjection} playback capture when daemon is offline.
      */
     public static AudioFrameSource create(ProbeSession.Log log) {
+        return createForFormat(log, CarPlayAudioStreamer.AUDIO_FORMAT_AAC_LC_48K_STEREO);
+    }
+
+    /**
+     * Format-aware main audio factory supporting both {@code MainHighAudio (type=102, AAC-LC 48kHz stereo)}
+     * and opt-in low-latency {@code MainAudio (type=100, Opus 24k/16k/48k mono)}.
+     */
+    public static AudioFrameSource createForFormat(ProbeSession.Log log, long audioFormatMask) {
+        CarPlayAudioStreamer.NavAudioFormatSpec lowLatencySpec =
+            (audioFormatMask != 0L && audioFormatMask != CarPlayAudioStreamer.AUDIO_FORMAT_AAC_LC_48K_STEREO)
+                ? CarPlayAudioStreamer.resolveLowLatencyMainAudioSpec(audioFormatMask)
+                : null;
+        boolean useOpus = (lowLatencySpec != null);
+        int targetStreamType = useOpus
+            ? CarPlayAudioStreamer.STREAM_TYPE_MAIN_AUDIO
+            : CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
+        int targetRate = useOpus ? lowLatencySpec.sampleRateHz : SAMPLE_RATE;
+        int targetCh = useOpus ? lowLatencySpec.channelCount : CHANNEL_COUNT;
+        int targetSpf = useOpus ? lowLatencySpec.samplesPerFrame : SAMPLES_PER_FRAME;
+        String codecTag = useOpus ? "opus" : "aac-lc";
+        int targetBitrate = useOpus ? OPUS_NAV_BIT_RATE : BIT_RATE;
+
         // Priority 1: Exclusive UID 2000 REMOTE_SUBMIX via CarDisplayDaemon (mutes phone speaker).
         if (CarDisplayController.isDaemonConnected()) {
             CarDisplayController.snapshotPreCarPlayVolume(log);
@@ -205,21 +379,27 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                 MediaCodec encoder = null;
                 FileInputStream fis = null;
                 try {
-                    encoder = createConfiguredAacEncoder();
+                    encoder = useOpus
+                        ? createConfiguredOpusEncoder(targetRate, targetCh)
+                        : createConfiguredAacEncoder();
                     fis = new FileInputStream(pfd.getFileDescriptor());
                     MediaCodecAudioSource source = new MediaCodecAudioSource(
-                        null, pfd, fis, encoder, log, false, false, CHANNEL_COUNT, SAMPLES_PER_FRAME);
+                        null, pfd, fis, encoder, log, false, useOpus,
+                        targetStreamType, targetRate, targetCh, targetSpf);
                     CarDisplayController.lockFullScaleCarPlayVolume(log);
                     source.startFeeder();
                     if (log != null) {
                         log.event("AUDIO_CAPTURE_READY",
-                            "mode=daemon_remote_submix_exclusive rate=48000 ch=2 codec=aac-lc bitrate=" + BIT_RATE
+                            "mode=daemon_remote_submix_exclusive rate=" + targetRate
+                                + " ch=" + targetCh + " codec=" + codecTag + " bitrate=" + targetBitrate
+                                + " streamType=" + targetStreamType
                                 + " commPolicy=" + CarDisplayController.getLastDaemonCommPolicyStatus());
                     }
                     return source;
                 } catch (Throwable t) {
                     if (log != null) {
-                        log.event("AUDIO_DAEMON_ENCODER_FAILED", "class=" + t.getClass().getSimpleName());
+                        log.event("AUDIO_DAEMON_ENCODER_FAILED",
+                            "codec=" + codecTag + " class=" + t.getClass().getSimpleName());
                     }
                     if (fis != null) { try { fis.close(); } catch (Throwable ignored) {} }
                     try { pfd.close(); } catch (Throwable ignored) {}
@@ -272,15 +452,20 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                 return null;
             }
 
-            encoder = createConfiguredAacEncoder();
+            encoder = useOpus
+                ? createConfiguredOpusEncoder(targetRate, targetCh)
+                : createConfiguredAacEncoder();
             record.startRecording();
 
             MediaCodecAudioSource source = new MediaCodecAudioSource(
-                record, null, null, encoder, log, false, false, CHANNEL_COUNT, SAMPLES_PER_FRAME);
+                record, null, null, encoder, log, false, useOpus,
+                targetStreamType, targetRate, targetCh, targetSpf);
             source.startFeeder();
             if (log != null) {
                 log.event("AUDIO_CAPTURE_READY",
-                    "mode=media_projection_playback_capture rate=48000 ch=2 codec=aac-lc bitrate=" + BIT_RATE);
+                    "mode=media_projection_playback_capture rate=" + targetRate
+                        + " ch=" + targetCh + " codec=" + codecTag + " bitrate=" + targetBitrate
+                        + " streamType=" + targetStreamType);
             }
             return source;
         } catch (Throwable t) {
@@ -355,19 +540,25 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                 CarDisplayController.currentSessionGeneration())) {
             return false;
         }
-        ParcelFileDescriptor pfd = CarDisplayController.startExclusiveAudioCapture(
-            SAMPLE_RATE, CHANNEL_COUNT, log);
+        if (!StreamSetupProbe.canResumeCallMedia()) return false;
+        ParcelFileDescriptor pfd = navAudioMode
+            ? CarDisplayController.startNavAudioCapture(SAMPLE_RATE, CHANNEL_COUNT, log)
+            : CarDisplayController.startExclusiveAudioCapture(SAMPLE_RATE, CHANNEL_COUNT, log);
         if (pfd == null) {
             return false;
         }
         try {
             FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+            if (released || boundSessionGeneration != CarDisplayController.currentSessionGeneration()) {
+                fis.close();
+                pfd.close();
+                return false;
+            }
             daemonAudioPfd = pfd;
             daemonAudioStream = fis;
-            CarDisplayController.lockFullScaleCarPlayVolume(log);
+            if (!navAudioMode) CarDisplayController.lockFullScaleCarPlayVolume(log);
             if (log != null) {
-                log.event("AUDIO_DAEMON_HOT_RECOVERED",
-                    "mode=daemon_remote_submix_exclusive rate=48000 ch=2");
+                log.event("AUDIO_DAEMON_HOT_RECOVERED", "type=" + streamType + " rate=48000 ch=2");
             }
             return true;
         } catch (Throwable t) {
@@ -386,13 +577,16 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                 ? new byte[encodeSamplesPerFrame * 2]
                 : pcm;
             long sampleCount = 0L;
+            float localDuckGain = 1.0f;
             boolean daemonPipeDown = false;
+            boolean signalLogged = false;
+            long feederStartNs = System.nanoTime();
             boolean navWasActive = false;
             long lastReconnectAttemptMs = 0L;
             try {
                 while (!released) {
                     int readTotal;
-                    if (exclusiveDaemonMode && daemonPipeDown) {
+                    if (daemonPipeMode && daemonPipeDown) {
                         if (!CarDisplayController.isSessionMounted()
                                 || boundSessionGeneration != CarDisplayController.currentSessionGeneration()) {
                             break;
@@ -402,6 +596,8 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                             lastReconnectAttemptMs = nowMs;
                             if (tryReconnectDaemonPipe()) {
                                 daemonPipeDown = false;
+                                signalLogged = false;
+                                feederStartNs = System.nanoTime();
                                 pendingFadeIn.set(true);
                                 continue;
                             }
@@ -423,13 +619,13 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                                     || boundSessionGeneration != CarDisplayController.currentSessionGeneration()) {
                                 break;
                             }
-                            if (exclusiveDaemonMode && !released) {
+                            if (daemonPipeMode && !released) {
                                 closeDaemonPipeQuietly();
                                 daemonPipeDown = true;
                                 lastReconnectAttemptMs = 0L;
                                 if (log != null) {
                                     log.event("AUDIO_DAEMON_PIPE_LOST",
-                                        "class=" + ioErr.getClass().getSimpleName() + " action=silence_wait_reconnect");
+                                        "type=" + streamType + " class=" + ioErr.getClass().getSimpleName() + " action=silence_wait_reconnect");
                                 }
                                 continue;
                             }
@@ -444,12 +640,12 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                                     || boundSessionGeneration != CarDisplayController.currentSessionGeneration()) {
                                 break;
                             }
-                            if (exclusiveDaemonMode && !released) {
+                            if (daemonPipeMode && !released) {
                                 closeDaemonPipeQuietly();
                                 daemonPipeDown = true;
                                 lastReconnectAttemptMs = 0L;
                                 if (log != null) {
-                                    log.event("AUDIO_DAEMON_PIPE_LOST", "reason=eof action=silence_wait_reconnect");
+                                    log.event("AUDIO_DAEMON_PIPE_LOST", "type=" + streamType + " reason=eof action=silence_wait_reconnect");
                                 }
                                 continue;
                             }
@@ -459,6 +655,13 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                     if (released || readTotal < captureFramePcmBytes) {
                         if (released) break;
                         continue;
+                    }
+                    long frameDurationNs = (encodeSamplesPerFrame * 1_000_000_000L) / encodeSampleRate;
+                    lastInputCaptureNanoTime = System.nanoTime() - frameDurationNs;
+                    if (!signalLogged && log != null && !daemonPipeDown && !AudioPcmProcessor.isAllZeroPcm(pcm, readTotal)) {
+                        signalLogged = true;
+                        log.event("AUDIO_CAPTURE_FIRST_SIGNAL", "type=" + streamType
+                            + " elapsedMs=" + (System.nanoTime() - feederStartNs) / 1_000_000L);
                     }
                     if (navAudioMode && navSilenceGate != null && !daemonPipeDown) {
                         boolean navActive = navSilenceGate.onPcmFrame(
@@ -472,8 +675,14 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                         }
                     }
                     if (!daemonPipeDown) {
+                        if (!navAudioMode) {
+                            float targetDuck = RtspRunState.navSpeechLocalDuckActive
+                                ? AudioPcmProcessor.NAV_LOCAL_DUCK_GAIN : 1.0f;
+                            localDuckGain = AudioPcmProcessor.applySmoothGainRampPcm16Le(
+                                pcm, 0, readTotal, CHANNEL_COUNT, localDuckGain, targetDuck, SAMPLE_RATE);
+                        }
                         AudioPcmProcessor.applySoftPeakLimiterPcm16Le(pcm, 0, readTotal);
-                        levelWindow.recordPcm16Le(pcm, 0, readTotal);
+                        levelWindow.recordPcm16Le(pcm, 0, readTotal, CHANNEL_COUNT);
                     }
                     if (pendingFadeIn.compareAndSet(true, false)) {
                         AudioPcmProcessor.applyLinearFadeInStereo16Le(
@@ -482,9 +691,15 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                     byte[] payloadPcm = pcm;
                     int payloadBytes = readTotal;
                     if (encodeChannels == 1) {
-                        payloadBytes = AudioPcmProcessor.downmixStereoToMonoPcm16Le(
-                            pcm, 0, readTotal, encodeBuf);
-                        payloadPcm = encodeBuf;
+                        if (encodeSampleRate != SAMPLE_RATE) {
+                            payloadPcm = AudioPcmProcessor.resamplePcm16LeToMono(
+                                pcm, readTotal, SAMPLE_RATE, CHANNEL_COUNT, encodeSampleRate);
+                            payloadBytes = payloadPcm.length;
+                        } else {
+                            payloadBytes = AudioPcmProcessor.downmixStereoToMonoPcm16Le(
+                                pcm, 0, readTotal, encodeBuf);
+                            payloadPcm = encodeBuf;
+                        }
                     }
                     int inIdx = codec.dequeueInputBuffer(20_000L);
                     if (inIdx >= 0) {
@@ -493,7 +708,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                             inBuf.clear();
                             int copyLen = Math.min(payloadBytes, inBuf.remaining());
                             inBuf.put(payloadPcm, 0, copyLen);
-                            long ptsUs = (sampleCount * 1_000_000L) / SAMPLE_RATE;
+                            long ptsUs = (sampleCount * 1_000_000L) / encodeSampleRate;
                             codec.queueInputBuffer(inIdx, 0, copyLen, ptsUs, 0);
                             sampleCount += copyLen / (encodeChannels * 2L);
                         } else {
@@ -510,6 +725,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                 }
             } finally {
                 if (navAudioMode) {
+                    RtspRunState.navSpeechLocalDuckActive = false;
                     if (navWasActive) {
                         StreamSetupProbe.notifyNavAudioSpeakingChanged(false);
                     }
@@ -549,11 +765,17 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
             codec.releaseOutputBuffer(outIdx, false);
             if (raw != null && raw.length > 0) {
                 byte[] frame = opusMode ? raw : stripAdtsIfPresent(raw);
-                if (!encodedQueue.offer(frame)) {
+                long frameDurationNs = (encodeSamplesPerFrame * 1_000_000_000L) / encodeSampleRate;
+                long captureNs = lastInputCaptureNanoTime;
+                if (captureNs <= 0L) {
+                    captureNs = System.nanoTime() - frameDurationNs;
+                }
+                EncodedFrame encodedFrame = new EncodedFrame(frame, captureNs);
+                if (!encodedQueue.offer(encodedFrame)) {
                     encodedQueue.poll();
                     droppedFrames.incrementAndGet();
                     pendingFadeIn.set(true);
-                    encodedQueue.offer(frame);
+                    encodedQueue.offer(encodedFrame);
                 }
             }
         }
@@ -568,7 +790,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
 
     @Override
     public int sampleRate() {
-        return SAMPLE_RATE;
+        return encodeSampleRate;
     }
 
     @Override
@@ -583,9 +805,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
 
     @Override
     public int streamType() {
-        return navAudioMode
-            ? CarPlayAudioStreamer.STREAM_TYPE_ALT_AUDIO
-            : CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
+        return streamType;
     }
 
     @Override
@@ -604,11 +824,33 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
             return null;
         }
         try {
-            return encodedQueue.poll(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+            EncodedFrame ef = encodedQueue.poll(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+            if (ef == null) {
+                return null;
+            }
+            long nowNs = System.nanoTime();
+            while (!encodedQueue.isEmpty()
+                    && ef.captureNanoTime > 0L
+                    && (nowNs - ef.captureNanoTime) > STALE_ENCODED_FRAME_AGE_NS) {
+                EncodedFrame newer = encodedQueue.poll();
+                if (newer == null) {
+                    break;
+                }
+                droppedFrames.incrementAndGet();
+                pendingFadeIn.set(true);
+                ef = newer;
+            }
+            lastFrameCaptureNanoTime = ef.captureNanoTime;
+            return ef.payload;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             return null;
         }
+    }
+
+    @Override
+    public long lastFrameCaptureNanoTime() {
+        return lastFrameCaptureNanoTime;
     }
 
     private static byte[] stripAdtsIfPresent(byte[] frame) {
@@ -640,31 +882,47 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                 ? "daemon-audiopolicy-nav:opus-48k-mono"
                 : "daemon-audiopolicy-nav:aac-lc-48k-stereo";
         }
-        return exclusiveDaemonMode ? "daemon-remote-submix:aac-lc-48k-stereo" : "playback-capture:aac-lc-48k-stereo";
+        String fmt = opusMode
+            ? ("opus-" + (encodeSampleRate / 1000) + "k-mono")
+            : "aac-lc-48k-stereo";
+        return (exclusiveDaemonMode ? "daemon-remote-submix:" : "playback-capture:") + fmt;
     }
 
     @Override
     public void release() {
-        releaseInternal(true);
+        releaseInternal(true, false);
     }
 
     @Override
     public void releaseForTelephonyHandoff() {
-        releaseInternal(false);
+        releaseInternal(false, false);
     }
 
-    private void releaseInternal(boolean pauseActiveMedia) {
+    @Override
+    public void releaseForHotSwap() {
+        releaseInternal(false, true);
+    }
+
+    private void releaseInternal(boolean pauseActiveMedia, boolean preserveDaemonSubmix) {
         released = true;
         if (navAudioMode) {
             CarDisplayController.stopNavAudioCapture();
             closeDaemonPipeQuietly();
         } else {
             if (pauseActiveMedia) {
-                CarDisplayController.pauseActiveMediaForDisconnect(log);
+                CarDisplayController.prepareMediaForDisconnect(log);
+            } else if (exclusiveDaemonMode && !preserveDaemonSubmix) {
+                CarDisplayController.prepareVolumeForSubmixTeardown(true, log);
             }
             if (exclusiveDaemonMode) {
-                CarDisplayController.stopExclusiveAudioCapture();
-                CarDisplayController.restoreCarPlayVolume(log);
+                if (!preserveDaemonSubmix) {
+                    // Lower/mute STREAM_MUSIC BEFORE tearing down REMOTE_SUBMIX so AudioFlinger never
+                    // leaks a full-scale 15/15 burst to the phone speaker on call end or disconnect.
+                    CarDisplayController.stopExclusiveAudioCapture();
+                    if (pauseActiveMedia && !CarDisplayController.isVirtualDisplaySessionMounted()) {
+                        CarDisplayController.restoreCarPlayVolume(log);
+                    }
+                }
                 closeDaemonPipeQuietly();
             } else if (audioRecord != null) {
                 try {

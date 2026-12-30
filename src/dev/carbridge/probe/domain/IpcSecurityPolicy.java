@@ -118,6 +118,98 @@ public final class IpcSecurityPolicy {
         return diff == 0;
     }
 
+    /** Outcome of validating an in-app daemon registration token with explicit TTL enforcement. */
+    public enum TokenValidationOutcome {
+        ALLOW_MANUAL_NO_TOKEN,
+        VALID_MATCH,
+        REJECT_EXPIRED,
+        REJECT_MISMATCH
+    }
+
+    /**
+     * Distinguishes manual ADB launches (no token issued) from expired or mismatched in-app tokens
+     * so an expired spawn token never silently falls back to bypassing token validation.
+     */
+    public static TokenValidationOutcome evaluateRegistrationTokenWithTtl(
+            String expectedToken,
+            String providedToken,
+            long nowMs,
+            long expiryMs) {
+        if (expectedToken == null || expectedToken.isEmpty()) {
+            return TokenValidationOutcome.ALLOW_MANUAL_NO_TOKEN;
+        }
+        if (expiryMs > 0L && nowMs > expiryMs) {
+            return TokenValidationOutcome.REJECT_EXPIRED;
+        }
+        return isValidRegistrationToken(expectedToken, providedToken, true)
+            ? TokenValidationOutcome.VALID_MATCH
+            : TokenValidationOutcome.REJECT_MISMATCH;
+    }
+
+    /** Returns {@code true} only for local loopback hosts permitted for built-in Wireless ADB TLS. */
+    public static boolean isLoopbackAdbHost(String host) {
+        if (host == null) return false;
+        String h = stripIpv6Scope(host);
+        return "127.0.0.1".equals(h)
+            || "localhost".equalsIgnoreCase(h)
+            || "::1".equals(h)
+            || "0:0:0:0:0:0:0:1".equals(h);
+    }
+
+    /**
+     * Returns {@code true} when {@code host} is either loopback or matches one of this device's
+     * local network interface addresses (after stripping any IPv6 {@code %scope} suffix).
+     */
+    public static boolean isLocalDeviceAdbHost(String host, java.util.Collection<String> localInterfaceHosts) {
+        String normalized = stripIpv6Scope(host);
+        if (normalized.isEmpty()) {
+            return false;
+        }
+        if (isLoopbackAdbHost(normalized)) {
+            return true;
+        }
+        if (localInterfaceHosts == null || localInterfaceHosts.isEmpty()) {
+            return false;
+        }
+        for (String candidate : localInterfaceHosts) {
+            String local = stripIpv6Scope(candidate);
+            if (!local.isEmpty() && local.equalsIgnoreCase(normalized)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String stripIpv6Scope(String host) {
+        if (host == null) return "";
+        String trimmed = host.trim();
+        int pct = trimmed.indexOf('%');
+        return pct >= 0 ? trimmed.substring(0, pct).trim() : trimmed;
+    }
+
+    /** Validates allowlisted navigation voice deep-link URIs before daemon-side launch. */
+    public static boolean isSafeNavigationVoiceUri(String uri) {
+        if (uri == null || uri.length() < 10 || uri.length() > 256) {
+            return false;
+        }
+        boolean allowedScheme = uri.startsWith("amapuri://")
+            || uri.startsWith("androidamap://")
+            || uri.startsWith("amapauto://");
+        if (!allowedScheme) {
+            return false;
+        }
+        for (int i = 0; i < uri.length(); i++) {
+            char c = uri.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == ':' || c == '/' || c == '?' || c == '&'
+                || c == '=' || c == '_' || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     /** Validates an Android package name (at least one dot, safe ASCII identifier chars only). */
     public static boolean isSafePackageName(String pkg) {
         if (pkg == null || pkg.length() < 3 || pkg.length() > MAX_IDENTIFIER_LEN) {

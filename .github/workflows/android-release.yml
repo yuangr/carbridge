@@ -3,7 +3,6 @@ name: Android APK
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -70,29 +69,3 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: android-apk
-          path: release-assets
-      - name: Publish APK release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          APP_VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          test -f "releases/$RELEASE_TAG.md"
-          gh release create "$RELEASE_TAG" \
-            "release-assets/carbridge-$APP_VERSION.apk" \
-            "release-assets/build-info.json" \
-            "release-assets/SHA256SUMS.txt" \
-            --verify-tag --latest --title "CarBridge $APP_VERSION" \
-            --notes-file "releases/$RELEASE_TAG.md"

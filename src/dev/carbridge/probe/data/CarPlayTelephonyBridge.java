@@ -48,7 +48,10 @@ import dev.carbridge.probe.domain.VoipCallAudioPolicy;
 public final class CarPlayTelephonyBridge {
 
     private static final Object MONITOR_LOCK = new Object();
-    private static AudioManager monitoredAudioManager;
+    private static volatile AudioManager monitoredAudioManager;
+    private static final AtomicInteger callEpoch = new AtomicInteger();
+
+    static int currentCallEpoch() { return callEpoch.get(); }
     private static AudioManager.OnModeChangedListener modeListener;
     private static AudioManager.OnCommunicationDeviceChangedListener commDeviceListener;
     private static ExecutorService modeExecutor;
@@ -57,6 +60,7 @@ public final class CarPlayTelephonyBridge {
     private static volatile long suppressVoipUntilMs = 0L;
     private static volatile VoipCallAudioPolicy.CallKind activeOrPendingCallKind =
         VoipCallAudioPolicy.CallKind.NONE;
+    private static volatile boolean hfpYieldedInCurrentCall = false;
     private static final AtomicInteger VOIP_WATCH_GEN = new AtomicInteger(0);
     private static final AtomicInteger PSTN_START_GEN = new AtomicInteger(0);
 
@@ -69,6 +73,7 @@ public final class CarPlayTelephonyBridge {
             stopCallMonitorLocked();
             monitorLog = log;
             StreamSetupProbe.setCarTelephonyHandler(CarPlayTelephonyBridge::startBridge);
+            StreamSetupProbe.setAudioModeSupplier(CarPlayTelephonyBridge::getCurrentAudioModeSafe);
             StreamSetupProbe.setTelephonySpecListener(spec -> {
                 if (spec != null && spec.format != null) {
                     CarDisplayController.configureVoipCallBridge(
@@ -87,14 +92,20 @@ public final class CarPlayTelephonyBridge {
                 AudioManager am = (AudioManager) context.getApplicationContext()
                     .getSystemService(Context.AUDIO_SERVICE);
                 if (am == null) return;
+                monitoredAudioManager = am;
                 ExecutorService exec = Executors.newSingleThreadExecutor(r -> {
                     Thread t = new Thread(r, "CarBridge-CallModeMonitor");
                     t.setDaemon(true);
                     return t;
                 });
-                AudioManager.OnModeChangedListener listener = mode -> handleAudioModeChanged(mode);
+                AudioManager.OnModeChangedListener listener = mode -> {
+                    int actualMode = mode;
+                    try {
+                        actualMode = am.getMode();
+                    } catch (Throwable ignored) {}
+                    handleAudioModeChanged(actualMode);
+                };
                 am.addOnModeChangedListener(exec, listener);
-                monitoredAudioManager = am;
                 modeListener = listener;
                 modeExecutor = exec;
                 try {
@@ -130,10 +141,12 @@ public final class CarPlayTelephonyBridge {
     public static void stopCallMonitor() {
         VOIP_WATCH_GEN.incrementAndGet();
         activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+        hfpYieldedInCurrentCall = false;
         synchronized (MONITOR_LOCK) {
             stopCallMonitorLocked();
         }
         StreamSetupProbe.setTelephonySpecListener(null);
+        StreamSetupProbe.setAudioModeSupplier(null);
         StreamSetupProbe.requestTelephonyCallEnd();
         CarDisplayController.configureVoipCallBridge(false, 0, null);
         CarDisplayController.stopPstnCallAudio();
@@ -141,6 +154,7 @@ public final class CarPlayTelephonyBridge {
     }
 
     private static void stopCallMonitorLocked() {
+        callEpoch.incrementAndGet();
         if (monitoredAudioManager != null && commDeviceListener != null) {
             try {
                 monitoredAudioManager.removeOnCommunicationDeviceChangedListener(commDeviceListener);
@@ -164,6 +178,21 @@ public final class CarPlayTelephonyBridge {
     private static boolean isBluetoothScoDeviceType(int type) {
         return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
             || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
+    }
+
+    static boolean isBluetoothHfpScoActiveNow() {
+        return isBluetoothHfpScoActive(monitoredAudioManager);
+    }
+
+    static boolean isInCallOrCommunicationModeNow() {
+        AudioManager am = monitoredAudioManager;
+        if (am == null) return false;
+        try {
+            int m = am.getMode();
+            return m == AudioManager.MODE_IN_CALL || m == AudioManager.MODE_IN_COMMUNICATION;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isBluetoothHfpScoActive(AudioManager am) {
@@ -198,8 +227,26 @@ public final class CarPlayTelephonyBridge {
 
     private static void handleCommunicationDeviceChanged(AudioDeviceInfo device) {
         AudioManager am = monitoredAudioManager;
+        boolean scoActiveNow = isBluetoothHfpScoActive(am);
         if (device == null || !isBluetoothScoDeviceType(device.getType())) {
-            if (!isBluetoothHfpScoActive(am)) {
+            if (!scoActiveNow) {
+                if (am != null) {
+                    int modeNow = AudioManager.MODE_NORMAL;
+                    try { modeNow = am.getMode(); } catch (Exception ignored) {}
+                    if (VoipCallAudioPolicy.shouldReclaimFromHfpYield(
+                            modeNow, AudioManager.MODE_IN_CALL,
+                            hfpYieldedInCurrentCall, false,
+                            RtspRunState.telephonyCallBridgeEnabled)
+                            && !StreamSetupProbe.isTelephonyActive()) {
+                        hfpYieldedInCurrentCall = false;
+                        activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.PSTN;
+                        boolean queued = StreamSetupProbe.requestTelephonyCallStart();
+                        ProbeSession.Log log = monitorLog;
+                        if (log != null) {
+                            log.event("TELEPHONY_HFP_RECLAIM_AFTER_SCO_EXIT", "queued=" + queued);
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -213,6 +260,7 @@ public final class CarPlayTelephonyBridge {
             suppressVoipUntilMs = cooldownUntil;
         } else {
             suppressInCallUntilMs = cooldownUntil;
+            hfpYieldedInCurrentCall = true;
         }
         PSTN_START_GEN.incrementAndGet();
         VOIP_WATCH_GEN.incrementAndGet();
@@ -225,6 +273,18 @@ public final class CarPlayTelephonyBridge {
         StreamSetupProbe.requestTelephonyCallEnd();
         CarDisplayController.stopPstnCallAudio();
         CarDisplayController.stopVoipCallAudio();
+    }
+
+    private static int getCurrentAudioModeSafe() {
+        AudioManager am = monitoredAudioManager;
+        if (am == null) {
+            return -1;
+        }
+        try {
+            return am.getMode();
+        } catch (Throwable ignored) {
+            return -1;
+        }
     }
 
     private static String audioModeName(int mode) {
@@ -241,8 +301,23 @@ public final class CarPlayTelephonyBridge {
     }
 
     private static void handleAudioModeChanged(int mode) {
+        if (mode != AudioManager.MODE_NORMAL) callEpoch.incrementAndGet();
         ProbeSession.Log log = monitorLog;
+        if (mode == AudioManager.MODE_RINGTONE) {
+            CarPlaySessionService.wakeScreenForIncomingCall("mode_ringtone");
+            boolean hfpScoActive = isBluetoothHfpScoActive(monitoredAudioManager);
+            boolean queued = !hfpScoActive
+                && !StreamSetupProbe.isTelephonyActive()
+                && StreamSetupProbe.requestIncomingRingtoneStart("mode_ringtone");
+            if (log != null) {
+                log.event("TELEPHONY_RINGTONE_DETECTED",
+                    "mode=MODE_RINGTONE alertQueued=" + queued + " hfpScoActive=" + hfpScoActive);
+            }
+            return;
+        }
         if (mode == AudioManager.MODE_IN_CALL) {
+            CarPlaySessionService.wakeScreenForIncomingCall("mode_in_call");
+            StreamSetupProbe.requestIncomingRingtoneStop("answered_in_call");
             if (!RtspRunState.telephonyCallBridgeEnabled) {
                 if (log != null) {
                     log.event("TELEPHONY_CALL_MODE_IGNORED",
@@ -274,6 +349,7 @@ public final class CarPlayTelephonyBridge {
             final AudioManager am = monitoredAudioManager;
             if (VoipCallAudioPolicy.shouldYieldCallBridgeToBluetoothSco(isBluetoothHfpScoActive(am))) {
                 activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+                hfpYieldedInCurrentCall = true;
                 if (log != null) {
                     log.event("TELEPHONY_HFP_SCO_YIELD", "kind=pstn reason=sco_active");
                 }
@@ -349,6 +425,8 @@ public final class CarPlayTelephonyBridge {
                 log.event("TELEPHONY_CALL_MODE_DETECTED", detail);
             }
         } else if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+            CarPlaySessionService.wakeScreenForIncomingCall("mode_in_comm");
+            StreamSetupProbe.requestIncomingRingtoneStop("mode_in_comm");
             if (log != null) {
                 log.event("TELEPHONY_AUDIO_MODE_CHANGED", "mode=MODE_IN_COMMUNICATION code=3");
             }
@@ -358,10 +436,18 @@ public final class CarPlayTelephonyBridge {
             VOIP_WATCH_GEN.incrementAndGet();
             suppressInCallUntilMs = 0L;
             suppressVoipUntilMs = 0L;
+            hfpYieldedInCurrentCall = false;
             activeOrPendingCallKind = VoipCallAudioPolicy.CallKind.NONE;
+            StreamSetupProbe.requestIncomingRingtoneStop("mode_normal");
             StreamSetupProbe.requestTelephonyCallEnd();
             CarDisplayController.stopPstnCallAudio();
             CarDisplayController.stopVoipCallAudio();
+            int epoch = currentCallEpoch();
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                if (epoch == currentCallEpoch() && StreamSetupProbe.canResumeCallMedia()) {
+                    CarDisplayController.lockFullScaleCarPlayVolume(monitorLog);
+                }
+            }, dev.carbridge.probe.domain.DaemonRecoveryPolicy.AUDIO_VOLUME_REVERIFY_DELAY_MS);
             if (log != null) {
                 log.event("TELEPHONY_CALL_MODE_ENDED", "mode=MODE_NORMAL");
             }
@@ -865,7 +951,8 @@ public final class CarPlayTelephonyBridge {
                         }
                     }
                 } catch (Throwable t) {
-                    if (log != null && activeFlag.get() && writerAlive.get()) {
+                    boolean isExpectedEof = t instanceof java.io.IOException && !activeFlag.get();
+                    if (!isExpectedEof && log != null && activeFlag.get() && writerAlive.get()) {
                         log.event("TELEPHONY_UL_WARN", "writerException=" + t.getClass().getSimpleName());
                     }
                 }

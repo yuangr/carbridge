@@ -583,6 +583,26 @@ final class AirplayPlistBuilders {
         return BinaryPlistWriter.write(root);
     }
 
+    /**
+     * Builds an opt-in {@code changeModes} command requesting main screen ownership
+     * ({@code resourceID=1, transferType=1 Take, transferPriority=500, takeConstraint=2 UserInitiated})
+     * so head units staying on native OEM UI after RECORD can jump into CarPlay without sending
+     * bare {@code requestUI} (which asks for OEM UI on BMW MGU).
+     */
+    public static byte[] buildChangeModesTakeScreenPlist() {
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("type", "changeModes");
+        Map<String, Object> params = new LinkedHashMap<>();
+        Map<String, Object> screenRes = new LinkedHashMap<>();
+        screenRes.put("resourceID", 1L);
+        screenRes.put("transferType", 1L);
+        screenRes.put("transferPriority", 500L);
+        screenRes.put("takeConstraint", 2L);
+        params.put("resources", Collections.singletonList(screenRes));
+        root.put("params", params);
+        return BinaryPlistWriter.write(root);
+    }
+
     public static byte[] buildChangeModesResponsePlist(boolean acceptScreen, boolean acceptAudio) {
         return buildChangeModesResponsePlist(
             acceptScreen ? 1L : 2L, acceptScreen ? 1L : 2L,
@@ -660,9 +680,15 @@ final class AirplayPlistBuilders {
     }
 
     /** Builds a stream-scoped TEARDOWN binary plist for {@code MainHighAudio (type=102)}. */
+    /** Builds a stream-scoped TEARDOWN binary plist for {@code MainHighAudio (type=102)}. */
     public static byte[] buildMainAudioTeardownPlist(long streamConnectionId) {
+        return buildMainAudioTeardownPlist(CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO, streamConnectionId);
+    }
+
+    /** Builds a stream-scoped TEARDOWN binary plist for the active main audio stream ({@code type=102} or {@code type=100}). */
+    public static byte[] buildMainAudioTeardownPlist(int streamType, long streamConnectionId) {
         Map<String, Object> stream = new LinkedHashMap<>();
-        stream.put("type", CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO);
+        stream.put("type", streamType > 0 ? streamType : CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO);
         if (streamConnectionId > 0L) {
             stream.put("streamConnectionID", streamConnectionId);
         }
@@ -718,8 +744,8 @@ final class AirplayPlistBuilders {
 
     /**
      * Builds a secondary cluster-map {@code altScreen} SETUP payload ({@code type=111}) targeting
-     * the secondary display UUID parsed from {@code /info}, retaining {@code latencyMs=50} to match
-     * the verified BMW {@code MGU-48} {@code v0.7.8} cluster baseline ({@code len=160}).
+     * the secondary display UUID parsed from {@code /info}, matching HyperCar's minimal 3-key wire
+     * format ({@code type}, {@code streamConnectionID}, {@code uuid}) without {@code latencyMs}.
      */
     public static byte[] buildCarPlayAltScreenStreamBinaryPlist(long streamConnectionId, String altDisplayUuid) {
         long connId = streamConnectionId != 0L ? streamConnectionId : 201L;
@@ -730,7 +756,6 @@ final class AirplayPlistBuilders {
         if (altDisplayUuid != null && !altDisplayUuid.trim().isEmpty()) {
             stream111.put("uuid", altDisplayUuid.trim());
         }
-        stream111.put("latencyMs", 50);
         root.put("streams", Collections.singletonList(stream111));
         return BinaryPlistWriter.write(root);
     }
@@ -783,6 +808,25 @@ final class AirplayPlistBuilders {
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("durationMs", Integer.valueOf(Math.max(50, Math.min(2000, durationMs))));
         root.put("params", params);
+        return BinaryPlistWriter.write(root);
+    }
+
+    /** Builds a binary plist payload {@code {"rate": rate}} for AirPlay {@code GETANCHOR}. */
+    public static byte[] buildGetAnchorRatePlist(int rate) {
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("rate", (long) rate);
+        return BinaryPlistWriter.write(root);
+    }
+
+    /** Builds a stream-scoped TEARDOWN binary plist for buffered main audio ({@code type=103}). */
+    public static byte[] buildBufferedAudioTeardownBinaryPlist(long streamConnectionId) {
+        Map<String, Object> root = new LinkedHashMap<>();
+        Map<String, Object> stream = new LinkedHashMap<>();
+        stream.put("type", 103L);
+        if (streamConnectionId > 0L) {
+            stream.put("streamConnectionID", streamConnectionId);
+        }
+        root.put("streams", Collections.singletonList(stream));
         return BinaryPlistWriter.write(root);
     }
 

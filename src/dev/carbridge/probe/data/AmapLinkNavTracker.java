@@ -79,6 +79,10 @@ public final class AmapLinkNavTracker {
     private static Context boundAppContext;
     private static ServiceConnection activeConn;
     private static IBinder serviceBinder;
+    private static IBinder.DeathRecipient activeDeathRecipient;
+    private static long lastAutoRebindMs = 0L;
+    private static long lastRouteSegRefreshMs = 0L;
+    private static volatile String activeAuthToken = "";
     private static int sessionToken = 0;
     private static boolean authenticated = false;
     private static boolean registered = false;
@@ -163,18 +167,88 @@ public final class AmapLinkNavTracker {
     public static void onAmapAppLaunched(Context ctx) {
         if (ctx == null) return;
         final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        ServiceConnection staleConn = null;
+        IBinder staleBinder = null;
+        IBinder.DeathRecipient staleDr = null;
         synchronized (LOCK) {
-            if (activeConn != null && registered) {
+            if (activeConn != null && registered && serviceBinder != null && serviceBinder.pingBinder()) {
                 return;
             }
+            if (activeConn != null && !registered && (serviceBinder == null || !serviceBinder.pingBinder())) {
+                staleConn = activeConn;
+                staleBinder = serviceBinder;
+                staleDr = activeDeathRecipient;
+                activeConn = null;
+                serviceBinder = null;
+                activeDeathRecipient = null;
+                authenticated = false;
+                registered = false;
+            }
+        }
+        if (staleBinder != null && staleDr != null) {
+            try { staleBinder.unlinkToDeath(staleDr, 0); } catch (Throwable ignored) {}
+        }
+        if (staleConn != null) {
+            try { app.unbindService(staleConn); } catch (Throwable ignored) {}
+        }
+        synchronized (LOCK) {
             if (activeConn == null) {
                 bindRetryCount = 0;
+                retryCount = 0;
+                cancelPendingRetryLocked();
                 cancelPendingBindRetryLocked();
                 if (sessionToken <= 0) {
                     sessionToken = 1;
                 }
                 attemptBindLocked(app, sessionToken);
             }
+        }
+    }
+
+    private static void handleBinderLost(
+            final Context app,
+            final ServiceConnection connRef,
+            final IBinder binderRef,
+            final int myToken,
+            final String reason) {
+        IBinder.DeathRecipient drToUnlink = null;
+        boolean shouldRebind = false;
+        synchronized (LOCK) {
+            if (connRef != null && activeConn != connRef) {
+                return;
+            }
+            if (binderRef != null && serviceBinder != null && serviceBinder != binderRef) {
+                return;
+            }
+            drToUnlink = activeDeathRecipient;
+            activeDeathRecipient = null;
+            serviceBinder = null;
+            authenticated = false;
+            registered = false;
+            activeConn = null;
+            shouldRebind = (myToken == sessionToken) && CarDisplayController.isVirtualDisplaySessionMounted();
+        }
+        if (binderRef != null && drToUnlink != null) {
+            try { binderRef.unlinkToDeath(drToUnlink, 0); } catch (Throwable ignored) {}
+        }
+        if (connRef != null && app != null) {
+            try { app.unbindService(connRef); } catch (Throwable ignored) {}
+        }
+        CarDisplayController.logSessionEvent("AMAP_LINK_DISCONNECTED", "reason=" + reason + " rebind=" + shouldRebind);
+        if (shouldRebind && app != null) {
+            MAIN.postDelayed(() -> {
+                synchronized (LOCK) {
+                    if (myToken != sessionToken || activeConn != null
+                            || !CarDisplayController.isVirtualDisplaySessionMounted()) {
+                        return;
+                    }
+                    bindRetryCount = 0;
+                    retryCount = 0;
+                    cancelPendingRetryLocked();
+                    cancelPendingBindRetryLocked();
+                    attemptBindLocked(app, myToken);
+                }
+            }, 2_000L);
         }
     }
 
@@ -185,13 +259,30 @@ public final class AmapLinkNavTracker {
         ServiceConnection conn = new ServiceConnection() {
             @Override
             public void onServiceConnected(ComponentName name, IBinder service) {
+                final ServiceConnection selfConn = this;
+                IBinder prevBinder = null;
+                IBinder.DeathRecipient prevDr = null;
+                IBinder.DeathRecipient dr = () ->
+                    handleBinderLost(app, selfConn, service, myToken, "binder_died");
                 synchronized (LOCK) {
                     if (myToken != sessionToken || activeConn != this) {
                         return;
                     }
+                    prevBinder = serviceBinder;
+                    prevDr = activeDeathRecipient;
                     serviceBinder = service;
+                    activeDeathRecipient = dr;
                     bindRetryCount = 0;
                     cancelPendingBindRetryLocked();
+                }
+                if (prevBinder != null && prevDr != null) {
+                    try { prevBinder.unlinkToDeath(prevDr, 0); } catch (Throwable ignored) {}
+                }
+                try {
+                    service.linkToDeath(dr, 0);
+                } catch (Throwable linkErr) {
+                    handleBinderLost(app, selfConn, service, myToken, "link_to_death_failed");
+                    return;
                 }
                 CarDisplayController.logSessionEvent(
                     "AMAP_LINK_SERVICE_CONNECTED",
@@ -201,14 +292,7 @@ public final class AmapLinkNavTracker {
 
             @Override
             public void onServiceDisconnected(ComponentName name) {
-                synchronized (LOCK) {
-                    if (activeConn == this) {
-                        serviceBinder = null;
-                        authenticated = false;
-                        registered = false;
-                    }
-                }
-                CarDisplayController.logSessionEvent("AMAP_LINK_DISCONNECTED", "reason=binder_died");
+                handleBinderLost(app, this, null, myToken, "service_disconnected");
             }
         };
 
@@ -280,6 +364,7 @@ public final class AmapLinkNavTracker {
         ServiceConnection connToUnbind;
         Context appToUnbind;
         IBinder svcToUnreg;
+        IBinder.DeathRecipient drToUnlink;
         boolean wasRegistered;
         synchronized (LOCK) {
             sessionToken++;
@@ -290,10 +375,12 @@ public final class AmapLinkNavTracker {
                 ? boundAppContext
                 : (ctx != null && ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx);
             svcToUnreg = serviceBinder;
+            drToUnlink = activeDeathRecipient;
             wasRegistered = registered;
             activeConn = null;
             boundAppContext = null;
             serviceBinder = null;
+            activeDeathRecipient = null;
             authenticated = false;
             registered = false;
             retryCount = 0;
@@ -303,6 +390,11 @@ public final class AmapLinkNavTracker {
             latestSnapshot = Iap2RouteGuidanceHelper.RouteGuidanceSnapshot.idle();
             latestLinkEndpoints = Collections.emptyList();
             latestTrafficSignal = null;
+            activeAuthToken = "";
+            lastRouteSegRefreshMs = 0L;
+        }
+        if (svcToUnreg != null && drToUnlink != null) {
+            try { svcToUnreg.unlinkToDeath(drToUnlink, 0); } catch (Throwable ignored) {}
         }
         if (svcToUnreg != null && wasRegistered) {
             WORKER.execute(() -> unregisterCallbackWithService(svcToUnreg));
@@ -334,10 +426,25 @@ public final class AmapLinkNavTracker {
     /** Fallback update from Amap navigation notification text when it contains countdown info. */
     public static void onAmapNotificationText(String text) {
         if (text == null || text.isEmpty()) return;
+        long now = SystemClock.elapsedRealtime();
         AmapTrafficLightHelper.TrafficSignal sig =
-            AmapTrafficLightHelper.parseNotificationText(text, SystemClock.elapsedRealtime());
+            AmapTrafficLightHelper.parseNotificationText(text, now);
         if (sig != null) {
+            AmapTrafficLightHelper.TrafficSignal prevSig = latestTrafficSignal;
             latestTrafficSignal = sig;
+            if (isTrafficSignalChanged(prevSig, sig, now)) {
+                CarDisplayController.invalidateMediaCard();
+            }
+        }
+        Context rebindCtx = null;
+        synchronized (LOCK) {
+            if (!registered && boundAppContext != null && (now - lastAutoRebindMs) >= 10_000L) {
+                lastAutoRebindMs = now;
+                rebindCtx = boundAppContext;
+            }
+        }
+        if (rebindCtx != null) {
+            onAmapAppLaunched(rebindCtx);
         }
     }
 
@@ -380,6 +487,7 @@ public final class AmapLinkNavTracker {
             synchronized (LOCK) {
                 if (myToken != sessionToken) return;
                 authenticated = true;
+                activeAuthToken = authToken;
             }
 
             // Step 2: transact(3, CALLBACK_STUB) -> register callback (int != 0 means accepted)
@@ -547,6 +655,7 @@ public final class AmapLinkNavTracker {
             Iap2RouteGuidanceHelper.parseAmapLinkBiz113Payload(decoded, prev, nowElapsed, nowEpochSec);
         latestSnapshot = next;
         updateTrafficLightFromBiz113(decoded, next, nowElapsed);
+        requestRouteSegmentsRefreshIfMissing(next, nowElapsed);
         boolean prevActive = prev != null && prev.isActiveRoute();
         boolean nextActive = next != null && next.isActiveRoute();
         if (!prevActive && nextActive) {
@@ -585,9 +694,13 @@ public final class AmapLinkNavTracker {
                 AmapTrafficLightHelper.TrafficSignal sig = AmapTrafficLightHelper.parseType12TrafficLight(
                     item.dataJson, latestLinkEndpoints, segRemain, maneuver, nowElapsed);
                 if (sig != null) {
+                    AmapTrafficLightHelper.TrafficSignal prevSig = latestTrafficSignal;
                     latestTrafficSignal = sig;
                     synchronized (LOCK) {
                         trafficLightParsedCount++;
+                    }
+                    if (isTrafficSignalChanged(prevSig, sig, nowElapsed)) {
+                        CarDisplayController.invalidateMediaCard();
                     }
                 }
             }
@@ -621,6 +734,56 @@ public final class AmapLinkNavTracker {
                 "count=%d src=%s bytes=%d dec=%s biz113=%s active=%s mType=%d distM=%d remM=%d lanes=%d tl12=%d tlOk=%d tMask=0x%x",
                 count, sourceKind, rawBytes, decrypted, isBiz113, active, maneuver, distM, remM, lanes, tl12, tlOk, typeMask));
         }
+    }
+
+    private static boolean isTrafficSignalChanged(
+            AmapTrafficLightHelper.TrafficSignal prev,
+            AmapTrafficLightHelper.TrafficSignal next,
+            long nowElapsed) {
+        if (next == null) return prev != null;
+        if (prev == null) return true;
+        if (prev.color != next.color || prev.straightThrough != next.straightThrough) {
+            return true;
+        }
+        return !prev.formatLabel(nowElapsed).equals(next.formatLabel(nowElapsed));
+    }
+
+    private static void requestRouteSegmentsRefreshIfMissing(
+            Iap2RouteGuidanceHelper.RouteGuidanceSnapshot snap,
+            long nowElapsed) {
+        if (snap == null || !snap.isActiveRoute()) return;
+        boolean missing = snap.routeSegments == null || snap.routeSegments.isEmpty();
+        boolean exhausted = snap.currentSegmentIndex >= 0
+            && snap.routeSegments != null
+            && snap.currentSegmentIndex + 1 >= snap.routeSegments.size()
+            && snap.routeRemainDisM > 200;
+        if (!missing && !exhausted) return;
+        final IBinder svc;
+        final String token;
+        final int myToken;
+        synchronized (LOCK) {
+            if (!authenticated || !registered || serviceBinder == null || !serviceBinder.pingBinder()) {
+                return;
+            }
+            if (activeAuthToken == null || activeAuthToken.isEmpty()) {
+                return;
+            }
+            if (lastRouteSegRefreshMs > 0L && (nowElapsed - lastRouteSegRefreshMs) < 8_000L) {
+                return;
+            }
+            lastRouteSegRefreshMs = nowElapsed;
+            svc = serviceBinder;
+            token = activeAuthToken;
+            myToken = sessionToken;
+        }
+        WORKER.execute(() -> {
+            try {
+                int reqId = REQUEST_SEQ.incrementAndGet();
+                String queryJson = AmapLinkProtocol.buildGuidanceQueryJson(
+                    7, reqId, token, "carbridge-" + myToken);
+                callStringTransact(svc, 2, queryJson);
+            } catch (Throwable ignored) {}
+        });
     }
 
     private static String readBoundedFdUtf8(ParcelFileDescriptor pfd) {

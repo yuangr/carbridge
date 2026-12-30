@@ -42,6 +42,7 @@ public final class ReportStore {
             this.targetFile=targetFile;this.payload=payload;this.seq=seq;
         }
     }
+    private final Context appContext;
     private final File directory;
     private final ScheduledExecutorService ioExecutor=Executors.newSingleThreadScheduledExecutor(r->{
         Thread t=new Thread(r,"CarBridge-Report-IO");
@@ -59,7 +60,9 @@ public final class ReportStore {
     private long snapshotSeq;
     private long lastWrittenSeq;
     private String persistenceError;
+    private dev.carbridge.probe.domain.SessionHealthSummary health = new dev.carbridge.probe.domain.SessionHealthSummary();
     public ReportStore(Context context){
+        this.appContext=context!=null?(context.getApplicationContext()!=null?context.getApplicationContext():context):null;
         directory=new File(context.getFilesDir(),"reports");directory.mkdirs();
         File[] existing=files();
         if(existing.length>0)try{
@@ -86,6 +89,7 @@ public final class ReportStore {
             started=android.os.SystemClock.elapsedRealtime();
             persistenceError=null;
             eventBuffer.clear();
+            health = new dev.carbridge.probe.domain.SessionHealthSummary();
             visibleEvents.setLength(0);
             flushScheduled.set(false);
             current=new File(directory,"session-"+System.currentTimeMillis()+".json");
@@ -135,6 +139,7 @@ public final class ReportStore {
             JSONObject item=new JSONObject().put("elapsed_ms",Math.max(0,android.os.SystemClock.elapsedRealtime()-started))
                 .put("stage",stage).put("detail",detail);
             eventBuffer.add(item);
+            health.record(stage,detail);
             appendVisibleEvent(item);
             if(eventBuffer.isLimitReached()){
                 report.put("event_limit_reached",true);
@@ -148,14 +153,7 @@ public final class ReportStore {
             if(report==null)return;
             try{
                 long durationMs=Math.max(0,android.os.SystemClock.elapsedRealtime()-started);
-                dev.carbridge.probe.domain.SessionHealthSummary summary=
-                    new dev.carbridge.probe.domain.SessionHealthSummary();
-                for(JSONObject ev:eventBuffer.snapshot()){
-                    if(ev!=null){
-                        summary.record(ev.optString("stage"),ev.optString("detail"));
-                    }
-                }
-                String summaryText=summary.formatSummary(durationMs);
+                String summaryText=health.formatSummary(durationMs);
                 JSONObject summaryEv=new JSONObject()
                     .put("elapsed_ms",durationMs)
                     .put("stage","SESSION_HEALTH_SUMMARY")
@@ -165,6 +163,9 @@ public final class ReportStore {
                 report.put("health_summary",summaryText)
                     .put("result",result)
                     .put("duration_ms",durationMs);
+                if(appContext!=null){
+                    AppPreferences.saveLastSessionHealthSummary(appContext,summaryText,System.currentTimeMillis());
+                }
             }
             catch(Exception e){throw new IllegalStateException(e);}
         }

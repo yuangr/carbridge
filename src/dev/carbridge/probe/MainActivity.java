@@ -5,14 +5,18 @@ package dev.carbridge.probe;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -64,6 +68,7 @@ public final class MainActivity extends Activity
     private static final int REQUEST_POST_NOTIFICATIONS = 12;
     private static final int REQUEST_MEDIA_PROJECTION = 21;
     private static final int REQUEST_EXPORT_JSON = 22;
+    private static final long DISPLAY_ENGINE_UPDATE_GRACE_MS = 12_000L;
 
     private UiTheme theme;
     private CarBridgeEngine engine;
@@ -89,10 +94,14 @@ public final class MainActivity extends Activity
     private Object backInvokedBridge;
     private boolean backCallbackRegistered = false;
     private boolean destroyed = false;
+    private boolean resumed = false;
     private boolean recordAudioPrompted = false;
     private Runnable pendingAfterRecordAudio;
     private Runnable pendingAfterScreenConsent;
     private String pendingExportJson;
+    private long pendingDisplayEngineCheckInstall = 0L;
+    private final Handler displayEngineCheckHandler = new Handler(Looper.getMainLooper());
+    private final Runnable displayEngineCheck = this::finishDisplayEngineUpdateCheck;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -104,6 +113,7 @@ public final class MainActivity extends Activity
         theme.applySystemBars(this);
         engine = CarBridgeEngine.getInstance(this);
         AppPreferences.syncRuntimeOptions(this);
+        pendingDisplayEngineCheckInstall = findPendingDisplayEngineCheckInstall();
 
         buildUi();
         engine.addListener(this);
@@ -133,6 +143,7 @@ public final class MainActivity extends Activity
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         CarPlayAccessibilityService.tryEnsureEnabledViaSecureSettings(this);
         if (engine != null) {
             if (engine.hasBluetoothPermissions()) {
@@ -148,7 +159,62 @@ public final class MainActivity extends Activity
                 }
             }
             refreshAllTabs();
+            scheduleDisplayEngineUpdateCheck();
         }
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        displayEngineCheckHandler.removeCallbacks(displayEngineCheck);
+        super.onPause();
+    }
+
+    private long findPendingDisplayEngineCheckInstall() {
+        try {
+            PackageInfo installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+            long updatedAtMs = installed.lastUpdateTime;
+            if (updatedAtMs > installed.firstInstallTime
+                    && updatedAtMs > AppPreferences.loadDisplayEngineCheckedInstall(this)) {
+                return updatedAtMs;
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        return 0L;
+    }
+
+    private void scheduleDisplayEngineUpdateCheck() {
+        if (resumed && pendingDisplayEngineCheckInstall > 0L && !engine.isBusy()
+                && !CarDisplayController.isVirtualDisplaySessionMounted()
+                && CarDisplayController.isVirtualDisplayModeEnabled()
+                && !displayEngineCheckHandler.hasCallbacks(displayEngineCheck)) {
+            displayEngineCheckHandler.postDelayed(displayEngineCheck, DISPLAY_ENGINE_UPDATE_GRACE_MS);
+        }
+    }
+
+    private void finishDisplayEngineUpdateCheck() {
+        if (!resumed || destroyed || isFinishing() || pendingDisplayEngineCheckInstall <= 0L
+                || engine.isBusy() || CarDisplayController.isVirtualDisplaySessionMounted()
+                || !CarDisplayController.isVirtualDisplayModeEnabled()) {
+            return;
+        }
+
+        boolean ready = CarDisplayController.isDaemonConnected() && !CarDisplayController.isDaemonProtocolOutdated();
+        if (!ready && (BuiltinAdbEngine.isActivating() || !hasWindowFocus())) {
+            displayEngineCheckHandler.postDelayed(displayEngineCheck, 2_000L);
+            return;
+        }
+
+        if (!ready) {
+            new AlertDialog.Builder(this)
+                .setTitle("检查独立车机屏服务")
+                .setMessage("App 已更新，独立车机屏服务尚未就绪。请在「使用准备」中更新或启动服务，完成后再连接车机。")
+                .setNegativeButton("稍后", null)
+                .setPositiveButton("去检查", (dialog, which) -> onOpenEnvironmentPage())
+                .show();
+        }
+        AppPreferences.saveDisplayEngineCheckedInstall(this, pendingDisplayEngineCheckInstall);
+        pendingDisplayEngineCheckInstall = 0L;
     }
 
     @Override
@@ -394,6 +460,7 @@ public final class MainActivity extends Activity
     public void onEngineStateChanged() {
         if (!destroyed) {
             refreshAllTabs();
+            scheduleDisplayEngineUpdateCheck();
         }
     }
 
