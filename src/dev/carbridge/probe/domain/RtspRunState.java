@@ -358,6 +358,8 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenPaused =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicLong altScreenPausedSinceMs =
+        new java.util.concurrent.atomic.AtomicLong(0L);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenIdrResetRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenStopRequested =

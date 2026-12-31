@@ -187,9 +187,16 @@ public final class CarMediaNotificationListener extends NotificationListenerServ
         if (isIncomingCall) {
             activeIncomingCallNotifKey = key;
             CarPlaySessionService.wakeScreenForIncomingCall("call_notif");
-            if (!dev.carbridge.probe.domain.StreamSetupProbe.isTelephonyActive()
-                    && !CarPlayTelephonyBridge.isInCallOrCommunicationModeNow()
-                    && !CarPlayTelephonyBridge.isBluetoothHfpScoActiveNow()) {
+            boolean isVoipPkg = AppCatalog.isKnownVoipPackage(sbn.getPackageName());
+            boolean allowAlert = VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(
+                isVoipPkg,
+                RtspRunState.telephonyCallBridgeEnabled,
+                RtspRunState.voipCallBridgeEnabled,
+                CarPlayTelephonyBridge.isBluetoothHfpScoActiveNow(),
+                CarPlayTelephonyBridge.isBluetoothScoDeviceAvailableNow());
+            if (allowAlert
+                    && !dev.carbridge.probe.domain.StreamSetupProbe.isTelephonyActive()
+                    && !CarPlayTelephonyBridge.isInCallOrCommunicationModeNow()) {
                 dev.carbridge.probe.domain.StreamSetupProbe.requestIncomingRingtoneStart("call_notif");
             }
         } else if (key != null && key.equals(activeIncomingCallNotifKey)) {

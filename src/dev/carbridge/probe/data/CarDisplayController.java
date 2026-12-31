@@ -3179,6 +3179,11 @@ public final class CarDisplayController {
             int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
             if (max <= 0) return;
             int clamped = Math.max(0, Math.min(max, target));
+            if (keepMutedForInSessionHandoff) {
+                try {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                } catch (Throwable ignored) {}
+            }
             am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
             ProbeSession.Log effLog = log != null ? log : mountedLog;
             if (effLog != null) {

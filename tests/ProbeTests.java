@@ -44,6 +44,7 @@ import dev.carbridge.probe.domain.VideoSyncDelayBuffer;
 import dev.carbridge.probe.domain.StreamSetupProbe;
 import dev.carbridge.probe.domain.TargetHostSelector;
 import dev.carbridge.probe.domain.InfoDescriptorParser;
+import dev.carbridge.probe.domain.VoipCallAudioPolicy;
 import dev.carbridge.probe.domain.PairingProbe;
 import dev.carbridge.probe.domain.HapPairingStore;
 import dev.carbridge.probe.domain.MdnsCarPlayResponder;
@@ -22547,6 +22548,60 @@ public final class ProbeTests {
         ok(spanX > 0.1f && Math.abs(uAtQuadLeft) < 1e-4f && Math.abs(uAtQuadRight - 1f) < 1e-4f
                 && Arrays.equals(fallbackUv, new float[] { 0f, 1f, 0f, 1f }),
             "R264d: ambient backdrop UV aligns u=0 and u=1 exactly with foreground quad edges");
+        runRound265Tests();
+    }
+
+    private static void runRound265Tests() {
+        // R265a (Fix 1): HFP foreign-call guard prevents CarPlay alert ringtone from preempting native HFP
+        ok(!VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(false, true, true, false, true)
+                && !VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(false, false, true, false, false)
+                && !VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(false, true, true, true, false)
+                && VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(false, true, true, false, false),
+            "R265a: PSTN incoming ringtone alert suppressed when HFP device available, SCO active, or PSTN disabled");
+        ok(VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(true, true, true, false, true)
+                && !VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(true, true, false, false, true)
+                && !VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(true, true, true, true, true),
+            "R265a: VoIP incoming ringtone alert allowed with paired HFP when VoIP enabled and SCO inactive");
+
+        // R265b (Fix 3): MODE_RINGTONE arms silent-only watch without forcing unconditional AudioPolicy refresh
+        ok(DaemonRecoveryPolicy.shouldForceRefreshAfterCallMode(DaemonRecoveryPolicy.AUDIO_MODE_IN_CALL)
+                && DaemonRecoveryPolicy.shouldForceRefreshAfterCallMode(DaemonRecoveryPolicy.AUDIO_MODE_CALL_REDIRECT)
+                && DaemonRecoveryPolicy.shouldForceRefreshAfterCallMode(DaemonRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION)
+                && !DaemonRecoveryPolicy.shouldForceRefreshAfterCallMode(DaemonRecoveryPolicy.AUDIO_MODE_RINGTONE)
+                && !DaemonRecoveryPolicy.shouldForceRefreshAfterCallMode(DaemonRecoveryPolicy.AUDIO_MODE_NORMAL),
+            "R265b: shouldForceRefreshAfterCallMode covers IN_CALL/REDIRECT/IN_COMM only");
+        ok(DaemonRecoveryPolicy.shouldArmPostCallSilentWatch(DaemonRecoveryPolicy.AUDIO_MODE_RINGTONE)
+                && DaemonRecoveryPolicy.shouldArmPostCallSilentWatch(DaemonRecoveryPolicy.AUDIO_MODE_IN_CALL)
+                && DaemonRecoveryPolicy.shouldArmPostCallSilentWatch(DaemonRecoveryPolicy.AUDIO_MODE_CALL_REDIRECT)
+                && DaemonRecoveryPolicy.shouldArmPostCallSilentWatch(DaemonRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION)
+                && !DaemonRecoveryPolicy.shouldArmPostCallSilentWatch(DaemonRecoveryPolicy.AUDIO_MODE_NORMAL),
+            "R265b: shouldArmPostCallSilentWatch includes MODE_RINGTONE for rejected-call recovery");
+
+        // R265c (Fix 4): long stopUI (>=180s) gracefully tears down stale type=111 while short switches stay alive
+        ok(ClusterStreamCoordinator.CLUSTER_STOP_UI_MAX_KEEPALIVE_MS == 180_000L
+                && !ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(false, true, 1_000L, 200_000L)
+                && !ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(true, false, 1_000L, 200_000L)
+                && !ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(true, true, 0L, 200_000L)
+                && !ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(true, true, 1_000L, 180_999L)
+                && ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(true, true, 1_000L, 181_000L),
+            "R265c: long stopUI teardown fires strictly at >=180s continuous pause");
+
+        // R265d (Fix 5): RTSP_FEEDBACK_STATS dedup ignores jittering sr=... floats and logs topology changes or >=30s
+        String fb1 = "keys=[streams] streamsCount=2 s[0]={conn=153(other) type=101 sr=47999.90} s[1]={conn=102(other) type=102 sr=47997.94}";
+        String fb2 = "keys=[streams] streamsCount=2 s[0]={conn=153(other) type=101 sr=48000.12} s[1]={conn=102(other) type=102 sr=47996.05}";
+        String fbTopo = "keys=[streams] streamsCount=2 s[0]={conn=169(other) type=101 sr=48000.12} s[1]={conn=118(other) type=102 sr=47996.05}";
+        String norm1 = InfoDescriptorParser.normalizeFeedbackSummaryForChangeCheck(fb1);
+        String norm2 = InfoDescriptorParser.normalizeFeedbackSummaryForChangeCheck(fb2);
+        String normTopo = InfoDescriptorParser.normalizeFeedbackSummaryForChangeCheck(fbTopo);
+        ok(norm1.equals(norm2) && !norm1.equals(normTopo) && !norm1.contains("sr="),
+            "R265d: normalizeFeedbackSummaryForChangeCheck strips sr= jitter while preserving topology");
+        ok(StreamSetupProbe.FEEDBACK_STATS_LOG_INTERVAL_MS == 30_000L
+                && StreamSetupProbe.shouldLogFeedbackStats(norm1, "", 0L, 5_000L)
+                && !StreamSetupProbe.shouldLogFeedbackStats(norm2, norm1, 10_000L, 12_000L)
+                && !StreamSetupProbe.shouldLogFeedbackStats(norm2, norm1, 10_000L, 39_999L)
+                && StreamSetupProbe.shouldLogFeedbackStats(norm2, norm1, 10_000L, 40_000L)
+                && StreamSetupProbe.shouldLogFeedbackStats(normTopo, norm1, 10_000L, 12_000L),
+            "R265d: shouldLogFeedbackStats throttles steady-state to 30s and logs topology changes immediately");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

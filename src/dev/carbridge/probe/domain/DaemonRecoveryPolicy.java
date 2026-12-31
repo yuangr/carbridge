@@ -1179,6 +1179,28 @@ public final class DaemonRecoveryPolicy {
 
     /** Android {@code AudioManager.MODE_NORMAL} mirrored here so domain stays pure Java. */
     public static final int AUDIO_MODE_NORMAL = 0;
+    public static final int AUDIO_MODE_RINGTONE = 1;
+    public static final int AUDIO_MODE_IN_CALL = 2;
+    public static final int AUDIO_MODE_IN_COMMUNICATION = 3;
+    public static final int AUDIO_MODE_CALL_REDIRECT = 5;
+
+    /**
+     * Returns true when exiting this audio mode warrants forcing a mute-protected
+     * {@code REMOTE_SUBMIX} capture refresh so post-call AudioFlinger routing recovers cleanly.
+     */
+    public static boolean shouldForceRefreshAfterCallMode(int mode) {
+        return mode == AUDIO_MODE_IN_CALL
+            || mode == AUDIO_MODE_CALL_REDIRECT
+            || mode == AUDIO_MODE_IN_COMMUNICATION;
+    }
+
+    /**
+     * Returns true when entering this audio mode should arm the post-call silent-capture
+     * watch window (includes {@code MODE_RINGTONE} for rejected incoming calls).
+     */
+    public static boolean shouldArmPostCallSilentWatch(int mode) {
+        return mode == AUDIO_MODE_RINGTONE || shouldForceRefreshAfterCallMode(mode);
+    }
     /** Settle delay after {@code MODE_NORMAL} before re-registering post-call {@code AudioPolicy} loopbacks. */
     public static final long POST_TELEPHONY_MODE_NORMAL_SETTLE_MS = 350L;
     /** Post-call watch window during which continuous digital-zero submix triggers capture hot-swap. */

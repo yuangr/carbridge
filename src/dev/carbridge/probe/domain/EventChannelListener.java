@@ -465,6 +465,7 @@ public final class EventChannelListener {
             }
             st.clusterScene.incrementAndGet();
             boolean wasPaused = st.altScreenPaused.getAndSet(false);
+            st.altScreenPausedSinceMs.set(0L);
             st.altScreenShowUiReceived.set(true);
             st.altScreenKeyFrameRequested.set(true);
             st.altScreenNavEverActive = false;
@@ -513,6 +514,7 @@ public final class EventChannelListener {
             // Keep the type=111 cluster stream and TCP 6031 alive across stopUI (Media<->Map switch):
             // BMW MGU emits showUI + forceKeyFrame (+3ms) on return and won't resend forceKeyFrame
             st.altScreenPaused.set(true);
+            st.altScreenPausedSinceMs.compareAndSet(0L, System.currentTimeMillis());
             st.clusterScene.incrementAndGet();
             st.altScreenIdrResetRequested.set(true);
             st.altScreenReopenRequested.set(false);

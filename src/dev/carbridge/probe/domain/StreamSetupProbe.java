@@ -1511,6 +1511,16 @@ public final class StreamSetupProbe {
                             break;
                         }
                     }
+                    if (ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(
+                            st.altScreenActive.get(),
+                            st.altScreenPaused.get(),
+                            st.altScreenPausedSinceMs.get(),
+                            System.currentTimeMillis())) {
+                        long pausedForMs = Math.max(0L, System.currentTimeMillis() - st.altScreenPausedSinceMs.getAndSet(0L));
+                        st.altScreenTeardownPending.set(true);
+                        log.event("RTSP_ALT_SCREEN_LONG_STOP_UI_TEARDOWN",
+                            "pausedMs=" + pausedForMs + " maxMs=" + ClusterStreamCoordinator.CLUSTER_STOP_UI_MAX_KEEPALIVE_MS);
+                    }
                     if (st.altScreenTeardownPending.compareAndSet(true, false)) {
                         cseq = handleAltScreenTeardownRequest(
                             ctrlIn, out, st, targetHost, sessionUuid, log, cseq);
@@ -1735,9 +1745,9 @@ public final class StreamSetupProbe {
                                 st.feedbackKeepAliveCount++;
                                 String fbSummary = InfoDescriptorParser.summarizeFeedbackBody(
                                     fbRsp.body, st.videoStreamConnectionId, st.altVideoStreamConnectionId);
-                                boolean fbChanged = !fbSummary.equals(st.lastFeedbackStatsSummary);
-                                if (fbChanged || (now - st.lastFeedbackStatsLogMs) >= 10_000L) {
-                                    st.lastFeedbackStatsSummary = fbSummary;
+                                String fbNorm = InfoDescriptorParser.normalizeFeedbackSummaryForChangeCheck(fbSummary);
+                                if (shouldLogFeedbackStats(fbNorm, st.lastFeedbackStatsSummary, st.lastFeedbackStatsLogMs, now)) {
+                                    st.lastFeedbackStatsSummary = fbNorm;
                                     st.lastFeedbackStatsLogMs = now;
                                     log.event("RTSP_FEEDBACK_STATS",
                                         "cseq=" + fbRsp.getCSeq()
@@ -4019,6 +4029,23 @@ public final class StreamSetupProbe {
         }
     }
 
+    /** Returns true while post-call audio restoration is still pending. */
+    public static boolean isPostCallAudioRestorePending() {
+        RtspRunState st = activeMicSessionState;
+        return st != null && st.postCallRestore.isPending();
+    }
+
+    /** Steady-state interval between identical {@code RTSP_FEEDBACK_STATS} log entries. */
+    public static final long FEEDBACK_STATS_LOG_INTERVAL_MS = 30_000L;
+
+    /** Returns true when a normalized {@code RTSP_FEEDBACK_STATS} summary should be logged. */
+    public static boolean shouldLogFeedbackStats(
+            String normalizedSummary, String lastNormalizedSummary, long lastLogMs, long nowMs) {
+        if (lastLogMs <= 0L) return true;
+        if (normalizedSummary != null && !normalizedSummary.equals(lastNormalizedSummary)) return true;
+        return (nowMs - lastLogMs) >= FEEDBACK_STATS_LOG_INTERVAL_MS;
+    }
+
     public static boolean isClusterPaused() {
         RtspRunState state = activeMicSessionState;
         return state != null && state.altScreenPaused.get();
@@ -4455,6 +4482,9 @@ public final class StreamSetupProbe {
                                             hadShowUiAtInitial = false;
                                             showUiIdrAttempts = 0;
                                             nextShowUiIdrRetryMs = 0L;
+                                            if (showUiNow) {
+                                                nextAltStatsLogMs = Math.min(nextAltStatsLogMs, System.currentTimeMillis() + 5_000L);
+                                            }
                                         } else if (!st.altScreenPaused.get()) {
                                             idrSentAfterShowUi = false;
                                             hadShowUiAtInitial = false;

@@ -92,6 +92,25 @@ public final class VoipCallAudioPolicy {
         return scoActive;
     }
 
+    /**
+     * Returns whether incoming-call ringing may open CarPlay {@code type=100 alert}
+     * (which pauses media/nav audio and claims {@code phoneCall=controller}).
+     * Mirrors the foreign-telephony guard: when a car Bluetooth HFP device is available
+     * (or PSTN bridge is disabled), PSTN ringing stays strictly on native HFP.
+     */
+    public static boolean shouldAllowIncomingRingtoneAlert(
+            boolean isVoipPackage,
+            boolean pstnBridgeEnabled,
+            boolean voipBridgeEnabled,
+            boolean hfpScoActive,
+            boolean hfpScoDeviceAvailable) {
+        if (hfpScoActive) return false;
+        if (isVoipPackage) {
+            return voipBridgeEnabled;
+        }
+        return pstnBridgeEnabled && !hfpScoDeviceAvailable;
+    }
+
     /** Returns whether PSTN bridge startup should wait briefly for HFP SCO handoff before taking type=100. */
     public static boolean shouldWaitForBluetoothScoGrace(boolean scoActive, boolean scoDeviceAvailable) {
         return !scoActive && scoDeviceAvailable;

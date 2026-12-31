@@ -1700,6 +1700,19 @@ public final class CarDisplayDaemon {
             boolean strict = audioCaptureStrictExcludeNav;
             ParcelFileDescriptor writeEnd = audioPipeWriteEnd;
 
+            // Mute STREAM_MUSIC synchronously BEFORE tearing down the old AudioPolicy so
+            // AudioFlinger never leaks a full-scale burst to the phone speaker during handoff.
+            AudioManager muteAm = getShellAudioManager();
+            boolean mutedByRefresh = false;
+            if (muteAm != null) {
+                try {
+                    if (!muteAm.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                        muteAm.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                        mutedByRefresh = true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            try {
             // Release old AudioRecord and AudioPolicy synchronously BEFORE registering the
             // replacement policy while keeping the app-facing write pipe open (zero EOF).
             activeAudioRecord = null;
@@ -1761,6 +1774,9 @@ public final class CarDisplayDaemon {
                     lastCommPolicyStatus = "suspended_voip";
                 }
                 spawnMainAudioCaptureThreadLocked(newRec, writeEnd, frameBytes, rate, ch);
+                if (mutedByRefresh) {
+                    try { Thread.sleep(50L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                }
             } catch (Throwable ignored) {
                 if (newRec != null) {
                     try { newRec.release(); } catch (Throwable ignored2) {}
@@ -1780,6 +1796,13 @@ public final class CarDisplayDaemon {
                     audioPipeWriteEnd = null;
                 }
                 audioCaptureThread = null;
+            }
+            } finally {
+                if (mutedByRefresh && muteAm != null) {
+                    try {
+                        muteAm.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                    } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -2727,14 +2750,17 @@ public final class CarDisplayDaemon {
         } catch (Exception ignored) {
             return;
         }
-        if (mode == AudioManager.MODE_IN_CALL
-                || mode == 5 /* AudioManager.MODE_CALL_REDIRECT */
-                || mode == AudioManager.MODE_IN_COMMUNICATION) {
+        if (DaemonRecoveryPolicy.shouldArmPostCallSilentWatch(mode)) {
             postCallWatchUntilMs = 0L;
             postCallCaptureRefreshNeeded = true;
             postCallMainSignalConfirmed = false;
-            preCallMainRecord = activeAudioRecord;
-            preCallNavRecord = activeNavAudioRecord;
+            if (DaemonRecoveryPolicy.shouldForceRefreshAfterCallMode(mode)) {
+                preCallMainRecord = activeAudioRecord;
+                preCallNavRecord = activeNavAudioRecord;
+            } else {
+                preCallMainRecord = null;
+                preCallNavRecord = null;
+            }
             mainHandler.removeCallbacks(postCallCaptureRefreshTask);
         } else if (mode == AudioManager.MODE_NORMAL) {
             voipBridge.onModeNormal();

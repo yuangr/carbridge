@@ -913,6 +913,7 @@ public final class MediaCodecAudioSource implements AudioFrameSource {
                 CarDisplayController.prepareMediaForDisconnect(log);
             } else if (exclusiveDaemonMode && !preserveDaemonSubmix) {
                 CarDisplayController.prepareVolumeForSubmixTeardown(true, log);
+                try { Thread.sleep(60L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
             }
             if (exclusiveDaemonMode) {
                 if (!preserveDaemonSubmix) {

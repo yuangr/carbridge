@@ -184,6 +184,10 @@ public final class CarPlayTelephonyBridge {
         return isBluetoothHfpScoActive(monitoredAudioManager);
     }
 
+    static boolean isBluetoothScoDeviceAvailableNow() {
+        return isBluetoothScoDeviceAvailable(monitoredAudioManager);
+    }
+
     static boolean isInCallOrCommunicationModeNow() {
         AudioManager am = monitoredAudioManager;
         if (am == null) return false;
@@ -306,12 +310,17 @@ public final class CarPlayTelephonyBridge {
         if (mode == AudioManager.MODE_RINGTONE) {
             CarPlaySessionService.wakeScreenForIncomingCall("mode_ringtone");
             boolean hfpScoActive = isBluetoothHfpScoActive(monitoredAudioManager);
-            boolean queued = !hfpScoActive
+            boolean hfpScoAvail = isBluetoothScoDeviceAvailable(monitoredAudioManager);
+            boolean allowAlert = VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert(
+                false, RtspRunState.telephonyCallBridgeEnabled, RtspRunState.voipCallBridgeEnabled,
+                hfpScoActive, hfpScoAvail);
+            boolean queued = allowAlert
                 && !StreamSetupProbe.isTelephonyActive()
                 && StreamSetupProbe.requestIncomingRingtoneStart("mode_ringtone");
             if (log != null) {
                 log.event("TELEPHONY_RINGTONE_DETECTED",
-                    "mode=MODE_RINGTONE alertQueued=" + queued + " hfpScoActive=" + hfpScoActive);
+                    "mode=MODE_RINGTONE alertQueued=" + queued
+                        + " hfpScoActive=" + hfpScoActive + " hfpScoAvail=" + hfpScoAvail);
             }
             return;
         }
@@ -444,7 +453,9 @@ public final class CarPlayTelephonyBridge {
             CarDisplayController.stopVoipCallAudio();
             int epoch = currentCallEpoch();
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-                if (epoch == currentCallEpoch() && StreamSetupProbe.canResumeCallMedia()) {
+                if (epoch == currentCallEpoch()
+                        && StreamSetupProbe.canResumeCallMedia()
+                        && !StreamSetupProbe.isPostCallAudioRestorePending()) {
                     CarDisplayController.lockFullScaleCarPlayVolume(monitorLog);
                 }
             }, dev.carbridge.probe.domain.DaemonRecoveryPolicy.AUDIO_VOLUME_REVERIFY_DELAY_MS);

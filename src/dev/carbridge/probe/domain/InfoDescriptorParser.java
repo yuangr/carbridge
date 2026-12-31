@@ -1420,6 +1420,12 @@ public final class InfoDescriptorParser {
      * {@code video_feedback.rs}). Missing numeric fields stay omitted while explicit zeros are
      * preserved verbatim so vehicle logs can distinguish "receiver not decoding" vs "0 fps".
      */
+    /** Strips jittering floating-point sample-rate readings ({@code sr=47999.90}) for change detection. */
+    public static String normalizeFeedbackSummaryForChangeCheck(String summary) {
+        if (summary == null || summary.isEmpty()) return "";
+        return summary.replaceAll(" sr=[-+]?[0-9]+(?:\\.[0-9]+)?", "");
+    }
+
     public static String summarizeFeedbackBody(byte[] body, long mainConnId, long altConnId) {
         if (body == null || body.length == 0) {
             return "state=empty_body";

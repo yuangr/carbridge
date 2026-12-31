@@ -19,6 +19,20 @@ import java.util.concurrent.TimeUnit;
  */
 public final class ClusterStreamCoordinator {
 
+    /** Maximum continuous {@code stopUI} keepalive before gracefully tearing down {@code type=111}. */
+    public static final long CLUSTER_STOP_UI_MAX_KEEPALIVE_MS = 180_000L;
+
+    /**
+     * Returns true when an active cluster stream has remained paused by {@code stopUI} long enough
+     * that gracefully tearing it down prevents stale head-unit decoder desync on later {@code showUI}.
+     */
+    public static boolean shouldTeardownClusterAfterLongStopUi(
+            boolean altActive, boolean altPaused, long pausedSinceMs, long nowMs) {
+        return altActive && altPaused && pausedSinceMs > 0L
+            && nowMs >= pausedSinceMs
+            && (nowMs - pausedSinceMs) >= CLUSTER_STOP_UI_MAX_KEEPALIVE_MS;
+    }
+
     private ClusterStreamCoordinator() {}
 
     /**

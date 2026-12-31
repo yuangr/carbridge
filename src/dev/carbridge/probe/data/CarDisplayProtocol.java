@@ -48,7 +48,7 @@ public final class CarDisplayProtocol {
     public static final int PROTOCOL_VERSION_TOUCH_BLANKING = 32;
     public static final int PROTOCOL_VERSION_DUAL_APP_DISPLAY = 33;
     public static final int PROTOCOL_VERSION = PROTOCOL_VERSION_DUAL_APP_DISPLAY;
-    public static final int DAEMON_BUILD_REVISION = 858;
+    public static final int DAEMON_BUILD_REVISION = 859;
 
     public static final int WAKE_MODE_FAILED = 0;
     public static final int WAKE_MODE_INDEPENDENT_GROUP = 1;

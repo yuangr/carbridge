@@ -2,6 +2,14 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.8 · 2026-12-31（修复挂断爆音、HFP 来电互斥防无声、长时 `stopUI` 副屏黑屏与反馈日志刷屏）
+- **封堵挂断爆音**：`CarDisplayDaemon.refreshMainAudioCaptureInPlace()` 卸载/重建 `REMOTE_SUBMIX` 全程加 `ADJUST_MUTE` / `finally` `ADJUST_UNMUTE`（含 50ms 稳流等待）；`prepareVolumeForSubmixTeardown(true)` 同步补 `ADJUST_MUTE` 且 `releaseForTelephonyHandoff()` 静默等待 60ms；`MODE_NORMAL` 延迟锁满音量避开 `PostCallRestore` 待恢复态；`DAEMON_BUILD_REVISION` 升至 **`859`**。
+- **HFP 外部通话互斥守卫**：`VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert()` 在原车蓝牙 HFP 设备可用（或关闭接管电话）时禁止普通来电抢开 `type=100 alert`、拆 `type=102/101` 或竞争 `0x4155`；微信/VoIP 不受影响。
+- **拒接来电静默自愈**：`DaemonRecoveryPolicy` 将 `MODE_RINGTONE` 纳入 30s 静默观察窗（不强制刷新，仅真静音自愈）。
+- **长时 `stopUI` 优雅 `TEARDOWN`**：连续暂停 `>= 180s` 自动发送 `TEARDOWN type=111`，短切仍保持秒切；`showUI` 恢复后 5s 补打一次 `VIDEO_ALT_SCREEN_PUMPING`。
+- **反馈日志去抖节流**：`InfoDescriptorParser.normalizeFeedbackSummaryForChangeCheck()` 剔除 `sr=...` 浮点抖动，`StreamSetupProbe.shouldLogFeedbackStats()` 稳态 30s 一条。
+- **测试与校验**：新增 `R265`（TDD 红→绿），全部 **4769 assertions** 通过。`carbridge-0.9.8.apk`（`versionCode 908`，SHA-256 `c840c83c4f71fd709b29cbb3adf7632384643c71baff492223df5c6c60c20ae1`）。详见 [releases/v0.9.8.md](releases/v0.9.8.md)。
+
 ## 0.9.7 · 2026-12-31（仪表盘滑动安全锚点 + 边缘对齐柔焦底图 + `nbt-aacp` 协议交叉审计）
 - **仪表盘滑动安全锚点（50%→75%）与双屏 `0.90` 封顶**：`ClusterMapLayout` 13 参 `computeClusterMapQuad(..., offsetSteps, zoomTier)` 允许车标右滑至 `75%`（`973px`），新增 `resolveClusterWingFillCapHalfH()`（广角 `0.90` / 标准 `0.96` / 放大 `1.08`）。常规分屏 `3904×1700` 在 `halfH=0.74` 填满 `1493px` 消除黑块；并排双屏 `3086×2056` 封顶 `0.90` 并推进至 `1338px`；全屏 `4096×1248` 保持居中 `820px` 零放大。
 - **边缘对齐 + 避让绿条 + 提亮柔焦底图**：新增 `computeClusterAmbientBackdropUv(quad)`；`AMBIENT_FRAGMENT_SHADER` 仅在仪表盘分支收窄采样 `0.06..0.92`、柔化边缘暗角至 `0.88`，`uAmbientDim` 提亮至白天 `0.78` / 夜间 `0.62`；主屏视频留边不变。
