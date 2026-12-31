@@ -2,6 +2,14 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.2 · 2026-12-31（修复待机接管后主音频借用态卡死导致媒体无声）
+- **修复 `mainAudioBorrowedByCar` 在待机 `take(1)` 后未于接管 `200 OK` 时清除的问题**：
+  - `RtspRunState` 新增 `mainAudioOwnershipEpoch`，`EventChannelListener` 在收到 `resource=mainAudio(2)` 的 `changeModes` 时递增代次，避免在途请求覆盖更新后的车机音频事件。
+  - `AudioStreamCoordinator` 新增纯 Java `isModesChangedAccepted()`、`commitMainAudioControllerClaim()` 与 `shouldClaimMainAudioForTurnByTurn()`；`StreamSetupProbe` 在声明 `MainAudio=Controller` 并收到有效 `200 OK` 后清除借用态并请求 RTCP 重同步（记录 `RTSP_MAIN_AUDIO_RECLAIMED`）。
+  - `sendModesChangedForTurnByTurn()` 与 `attemptAutoVideoAudioHotSwap()` 在车机真正持有主音频时保持退让，避免误抢车机原生音频。
+- **音频门禁日志增强**：`CarPlayAudioStreamer.startPumpLoop` 统计 `pausedFrames`，连续暂停达 50 帧时单次记录 `AUDIO_STREAM_PAUSED_BY_CAR`，并在 `AUDIO_STREAM_STOPPED` 中附加 `pausedFrames`（`> 0` 时输出）。
+- **测试与校验**：新增 `R258`，全部 **4700 assertions** 通过。`carbridge-0.9.2.apk`（`versionCode 902`，SHA-256 `4049737015881a5073efb41240cca94088d3da485181cf0d7b0fb045a2b196c3`）。详见 [releases/v0.9.2.md](releases/v0.9.2.md)。
+
 ## 0.9.1 · 2026-12-31（修复仪表盘副屏丢帧/IDR 循环与模块化继续解耦）
 - **修复仪表盘副屏 `altScreenMode` 丢帧/IDR 刷新循环**：
   - `DaemonRecoveryPolicy.shouldPeekSkipStaleFrame()` 在无损 TCP 副屏（`type=111`）禁用前瞻跳帧，避免连续出帧时误跳中间 P 帧触发孤立 P 帧门控与反复 IDR 刷新。

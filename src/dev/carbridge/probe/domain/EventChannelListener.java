@@ -288,10 +288,12 @@ public final class EventChannelListener {
             long audioTt = resourceTransferType(eventDict, 2L);
             if (audioTt >= 0L) {
                 if (audioTt == 1L || audioTt == 3L) {
+                    st.mainAudioOwnershipEpoch.incrementAndGet();
                     if (!st.mainAudioBorrowedByCar.getAndSet(true)) {
                         st.mainAudioBorrowedSinceMs = System.currentTimeMillis();
                     }
                 } else if (audioTt == 2L || audioTt == 4L) {
+                    st.mainAudioOwnershipEpoch.incrementAndGet();
                     if (st.mainAudioBorrowedByCar.getAndSet(false)) {
                         long borrowedForMs = st.mainAudioBorrowedSinceMs > 0L
                             ? Math.max(0L, System.currentTimeMillis() - st.mainAudioBorrowedSinceMs)

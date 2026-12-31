@@ -981,6 +981,7 @@ public final class CarPlayAudioStreamer {
             long rtpTimestamp = isMock ? 0L : 65536L;
             long nonceCounter = 0L;
             long framesSent = 0L;
+            long pausedFrames = 0L;
             final int ssrc = 0x43415250; // "CARP"
             final SecretKeySpec keySpec = new SecretKeySpec(keyCopy, "ChaCha20");
             final Cipher reusableCipher = createReusableCipherOrNull();
@@ -1043,6 +1044,12 @@ public final class CarPlayAudioStreamer {
                         lastUdpSendNs = System.nanoTime();
                     }
                     if (sender.isPaused()) {
+                        pausedFrames++;
+                        if (pausedFrames == 50L && log != null) {
+                            log.event("AUDIO_STREAM_PAUSED_BY_CAR",
+                                "type=" + streamType + " transport=" + transportName
+                                + " frames=" + framesSent + " pausedFrames=" + pausedFrames);
+                        }
                         if (!isMock) {
                             rtpTimestamp += spf;
                         }
@@ -1063,7 +1070,8 @@ public final class CarPlayAudioStreamer {
                 }
                 if (log != null) {
                     log.event("AUDIO_STREAM_STOPPED",
-                        "type=" + streamType + " transport=" + transportName + " frames=" + framesSent);
+                        "type=" + streamType + " transport=" + transportName + " frames=" + framesSent
+                        + (pausedFrames > 0L ? " pausedFrames=" + pausedFrames : ""));
                 }
             } catch (Exception ex) {
                 boolean stopping = (stopFlag != null && stopFlag.get())
@@ -1072,6 +1080,7 @@ public final class CarPlayAudioStreamer {
                     if (isExpectedTeardownSocketError(stopping, ex)) {
                         log.event("AUDIO_STREAM_STOPPED",
                             "type=" + streamType + " transport=" + transportName + " frames=" + framesSent
+                            + (pausedFrames > 0L ? " pausedFrames=" + pausedFrames : "")
                             + " teardownClose=true");
                     } else {
                         log.event("AUDIO_STREAM_WARN",

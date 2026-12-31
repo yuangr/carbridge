@@ -130,4 +130,60 @@ public final class AudioStreamCoordinator {
         }
         return BufferedAudioFallbackAction.TEARDOWN_103_THEN_102;
     }
+
+    /** Returns true when a {@code modesChanged} RTSP reply accepted the ownership change. */
+    public static boolean isModesChangedAccepted(int statusCode, byte[] body) {
+        if (statusCode != 200) return false;
+        if (body == null || body.length == 0) return true;
+        java.util.Map<String, Object> dict = BinaryPlistReader.parseRootDict(body);
+        if (dict == null) return true;
+        Object statusObj = dict.get("status");
+        if (statusObj instanceof Number) {
+            return ((Number) statusObj).longValue() == 0L;
+        }
+        return true;
+    }
+
+    /**
+     * Clears {@code mainAudioBorrowedByCar} when an outgoing {@code modesChanged} that claimed
+     * {@code MainAudio=Controller} is accepted by the head unit and no newer car-side
+     * {@code changeModes(mainAudio)} event arrived while the request was in flight.
+     */
+    public static boolean commitMainAudioControllerClaim(
+            RtspRunState st,
+            boolean claimedMainAudio,
+            long epochBeforeSend,
+            int statusCode,
+            byte[] body,
+            String reason,
+            ProbeSession.Log log) {
+        if (st == null || !claimedMainAudio || !isModesChangedAccepted(statusCode, body)) {
+            return false;
+        }
+        if (st.mainAudioOwnershipEpoch.get() != epochBeforeSend) {
+            return false;
+        }
+        boolean wasBorrowed = st.mainAudioBorrowedByCar.getAndSet(false);
+        st.mainAudioBorrowedSinceMs = 0L;
+        if (wasBorrowed) {
+            if (st.carPlayWifiAudioActive) {
+                st.mainAudioResyncRequested.set(true);
+            }
+            if (log != null) {
+                log.event("RTSP_MAIN_AUDIO_RECLAIMED",
+                    "reason=" + reason
+                        + " streamActive=" + st.carPlayWifiAudioActive
+                        + " epoch=" + epochBeforeSend);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Turn-by-turn status updates must not steal main audio currently held by the head unit. */
+    public static boolean shouldClaimMainAudioForTurnByTurn(
+            boolean carPlayWifiAudioActive,
+            boolean mainAudioBorrowedByCar) {
+        return carPlayWifiAudioActive && !mainAudioBorrowedByCar;
+    }
 }

@@ -200,7 +200,7 @@ public final class RtspRunState {
     public volatile long lowLatencyMainAudioOutputFormats = 0L;
     volatile int lowLatencyMainAudioLatencyMs = -1;
     volatile int activeMainAudioStreamType = CarPlayAudioStreamer.STREAM_TYPE_MAIN_HIGH_AUDIO;
-    volatile boolean carPlayWifiAudioActive = false;
+    public volatile boolean carPlayWifiAudioActive = false;
     volatile long activeMainAudioConnId = 0L;
     public volatile boolean audioHotSwapDisabledForSession = false;
     volatile long videoAppExitDetectedMs = 0L;
@@ -219,6 +219,8 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean mainAudioBorrowedByCar =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicLong mainAudioOwnershipEpoch =
+        new java.util.concurrent.atomic.AtomicLong(0L);
     public volatile long mainAudioBorrowedSinceMs = 0L;
     public final java.util.concurrent.atomic.AtomicBoolean mainAudioResyncRequested =
         new java.util.concurrent.atomic.AtomicBoolean(false);

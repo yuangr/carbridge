@@ -21825,6 +21825,77 @@ public final class ProbeTests {
                 try { sock.close(); } catch (Exception ignored) {}
             }
         }
+        runRound258Tests();
+    }
+
+    private static void runRound258Tests() {
+        RtspRunState st = new RtspRunState();
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + ":" + detail);
+
+        // 1. Standby changeModes(mainAudio=2, transferType=1) sets borrowed flag and bumps epoch
+        Map<String, Object> takeRes = new LinkedHashMap<>();
+        takeRes.put("resourceID", 2L);
+        takeRes.put("transferType", 1L);
+        Map<String, Object> takeEv = new LinkedHashMap<>();
+        takeEv.put("type", "changeModes");
+        takeEv.put("params", Collections.singletonMap("resources", Collections.singletonList(takeRes)));
+        long epoch0 = st.mainAudioOwnershipEpoch.get();
+        EventChannelListener.dispatchParsedEvent(takeEv, "127.0.0.1", st, log);
+        ok(st.mainAudioBorrowedByCar.get() && st.mainAudioOwnershipEpoch.get() == epoch0 + 1L,
+            "R258: standby mainAudio take(1) sets borrowed=true and advances ownership epoch");
+
+        // 2. Non-200 or bplist error status must keep borrowed=true
+        st.mainAudioBorrowedSinceMs = 12345L;
+        long epochBefore = st.mainAudioOwnershipEpoch.get();
+        byte[] errPlist = BinaryPlistWriter.write(Collections.singletonMap("status", -6705L));
+        ok(!AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, true, epochBefore, 422, new byte[0], "test_422", log)
+                && st.mainAudioBorrowedByCar.get(),
+            "R258: non-200 modesChanged reply keeps mainAudioBorrowedByCar=true");
+        ok(!AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, true, epochBefore, 200, errPlist, "test_bplist_err", log)
+                && st.mainAudioBorrowedByCar.get(),
+            "R258: 200 OK with non-zero bplist status keeps mainAudioBorrowedByCar=true");
+
+        // 3. In-flight race: car-side changeModes(mainAudio) arriving before commit prevents stale clear
+        Map<String, Object> borrowRes = new LinkedHashMap<>();
+        borrowRes.put("resourceID", 2L);
+        borrowRes.put("transferType", 3L);
+        Map<String, Object> borrowEv = new LinkedHashMap<>();
+        borrowEv.put("type", "changeModes");
+        borrowEv.put("params", Collections.singletonMap("resources", Collections.singletonList(borrowRes)));
+        EventChannelListener.dispatchParsedEvent(borrowEv, "127.0.0.1", st, log);
+        ok(!AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, true, epochBefore, 200, new byte[0], "test_stale_epoch", log)
+                && st.mainAudioBorrowedByCar.get(),
+            "R258: stale modesChanged reply does not clobber newer car-side mainAudio changeModes");
+
+        // 4. Matching epoch + accepted 200 OK (empty body or status=0) clears borrow flag and triggers resync
+        st.carPlayWifiAudioActive = true;
+        st.mainAudioResyncRequested.set(false);
+        long currentEpoch = st.mainAudioOwnershipEpoch.get();
+        ok(AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, true, currentEpoch, 200, new byte[0], "modes_changed_transition", log)
+                && !st.mainAudioBorrowedByCar.get()
+                && st.mainAudioBorrowedSinceMs == 0L
+                && st.mainAudioResyncRequested.get()
+                && logs.stream().anyMatch(l -> l.startsWith("RTSP_MAIN_AUDIO_RECLAIMED:")),
+            "R258: accepted modesChanged(MainAudio=Controller) clears borrowed flag, requests resync, and logs reclaim");
+
+        // status=0 bplist reply also accepted
+        EventChannelListener.dispatchParsedEvent(takeEv, "127.0.0.1", st, log);
+        byte[] okPlist = BinaryPlistWriter.write(Collections.singletonMap("status", 0L));
+        ok(AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, true, st.mainAudioOwnershipEpoch.get(), 200, okPlist, "test_ok_bplist", log)
+                && !st.mainAudioBorrowedByCar.get(),
+            "R258: 200 OK with bplist status=0 clears mainAudioBorrowedByCar=false");
+
+        // 5. Turn-by-turn modesChanged must not claim main audio while car owns it
+        ok(!AudioStreamCoordinator.shouldClaimMainAudioForTurnByTurn(true, true)
+                && AudioStreamCoordinator.shouldClaimMainAudioForTurnByTurn(true, false)
+                && !AudioStreamCoordinator.shouldClaimMainAudioForTurnByTurn(false, false),
+            "R258: TBT modesChanged preserves car mainAudio ownership when borrowed");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

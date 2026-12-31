@@ -1917,12 +1917,18 @@ public final class StreamSetupProbe {
             st.lastCSeq = cmdCSeq;
             byte[] takeScreenPlist = RtspMessage.buildModesChangedPlist(true, true, false, false);
             byte[] takeScreenCmd = RtspMessage.postCommand(cmdCSeq, sessionUuid, takeScreenPlist, st.userAgent);
+            long audioEpoch = st.mainAudioOwnershipEpoch.get();
             out.write(takeScreenCmd);
             out.flush();
             log.event("RTSP_STARTUP_AUTO_JUMP_SENT",
                 "cseq=" + cmdCSeq + " cmd=modesChanged_take_screen len=" + takeScreenCmd.length);
             RtspMessage.Response cmdRsp = RtspMessage.readResponse(in);
             modesChangedOk = (cmdRsp != null && cmdRsp.statusCode == 200);
+            AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, true, audioEpoch,
+                cmdRsp != null ? cmdRsp.statusCode : -1,
+                cmdRsp != null ? cmdRsp.body : null,
+                "startup_auto_jump", log);
             log.event("RTSP_STARTUP_AUTO_JUMP_RESPONSE",
                 "status=" + (cmdRsp != null ? cmdRsp.statusCode : -1)
                     + " cseq=" + (cmdRsp != null ? cmdRsp.getCSeq() : -1));
@@ -1985,11 +1991,17 @@ public final class StreamSetupProbe {
             byte[] takeScreenPlist = RtspMessage.buildModesChangedPlist(
                 true, takeAudio, st.telephonyActive.get(), wireTurnByTurn);
             byte[] takeScreenCmd = RtspMessage.postCommand(cmdCSeq, sessionUuid, takeScreenPlist, st.userAgent);
+            long audioEpoch = st.mainAudioOwnershipEpoch.get();
             out.write(takeScreenCmd);
             out.flush();
             log.event("RTSP_STARTUP_AUTO_JUMP_RETRY_SENT",
                 "cseq=" + cmdCSeq + " cmd=modesChanged_take_screen reason=post_iap2_no_hid len=" + takeScreenCmd.length);
             RtspMessage.Response cmdRsp = RtspMessage.readResponse(in);
+            AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, takeAudio, audioEpoch,
+                cmdRsp != null ? cmdRsp.statusCode : -1,
+                cmdRsp != null ? cmdRsp.body : null,
+                "startup_auto_jump_retry", log);
             log.event("RTSP_STARTUP_AUTO_JUMP_RETRY_RESPONSE",
                 "status=" + (cmdRsp != null ? cmdRsp.statusCode : -1)
                     + " cseq=" + (cmdRsp != null ? cmdRsp.getCSeq() : -1));
@@ -2040,6 +2052,7 @@ public final class StreamSetupProbe {
             byte[] modesPlist = RtspMessage.buildModesChangedPlist(
                 true, takeAudio, st.telephonyActive.get(), turnByTurnNow);
             byte[] modesCmd = RtspMessage.postCommand(cmdCSeq, sessionUuid, modesPlist, st.userAgent);
+            long audioEpoch = st.mainAudioOwnershipEpoch.get();
             out.write(modesCmd);
             out.flush();
             log.event("RTSP_MODES_CHANGED_SENT", "cseq=" + cmdCSeq
@@ -2052,6 +2065,11 @@ public final class StreamSetupProbe {
             if (modesChangedOk) {
                 st.lastSentTurnByTurnMode = turnByTurnNow;
             }
+            AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, takeAudio, audioEpoch,
+                cmdRsp != null ? cmdRsp.statusCode : -1,
+                cmdRsp != null ? cmdRsp.body : null,
+                "modes_changed_transition", log);
             log.event("RTSP_MODES_CHANGED_RESPONSE", "status=" + cmdRsp.statusCode + " " + cmdRsp.statusMessage + " cseq=" + cmdRsp.getCSeq());
         } catch (Exception cmdEx) {
             if (RtspMessage.isConnectionClosed(cmdEx)) {
@@ -3053,7 +3071,8 @@ public final class StreamSetupProbe {
             ProbeSession.Log log,
             int cseq) {
         if (st == null || st.controlClosed.get() || !st.videoPortConfirmed.get()
-                || !carPlayWifiAudioEnabled || !st.carPlayWifiAudioActive || st.telephonyActive.get()
+                || !carPlayWifiAudioEnabled || !st.carPlayWifiAudioActive || st.mainAudioBorrowedByCar.get()
+                || st.telephonyActive.get()
                 || !RtspRunState.autoVideoLowLatencyAudioEnabled || RtspRunState.lowLatencyMainAudioEnabled
                 || st.audioHotSwapDisabledForSession || !st.supportsMainHighAudioAac48k) {
             return cseq;
@@ -3195,7 +3214,8 @@ public final class StreamSetupProbe {
             int cmdCSeq = cseq++;
             st.lastCSeq = cmdCSeq;
             boolean takeScreen = st.videoPortConfirmed.get() && !st.screenBorrowed.get();
-            boolean takeAudio = st.carPlayWifiAudioActive;
+            boolean takeAudio = AudioStreamCoordinator.shouldClaimMainAudioForTurnByTurn(
+                st.carPlayWifiAudioActive, st.mainAudioBorrowedByCar.get());
             // Always send FULL modesChanged including resources so BMW MGU libNmeCarPlay.so does
             // not zero omitted screen/audio ownership fields.
             byte[] body = RtspMessage.buildModesChangedPlist(takeScreen, takeAudio, false, turnByTurnActive);
@@ -3242,12 +3262,18 @@ public final class StreamSetupProbe {
                 st.turnByTurnActive.get(), rgSub);
             byte[] body = RtspMessage.buildModesChangedPlist(true, true, phoneCallActive, turnByTurnNow);
             byte[] req = RtspMessage.postCommand(cmdCSeq, sessionUuid, body, st.userAgent);
+            long audioEpoch = st.mainAudioOwnershipEpoch.get();
             out.write(req);
             out.flush();
             RtspMessage.Response rsp = RtspMessage.readResponse(in);
             if (rsp != null && rsp.statusCode == 200) {
                 st.lastSentTurnByTurnMode = turnByTurnNow;
             }
+            AudioStreamCoordinator.commitMainAudioControllerClaim(
+                st, true, audioEpoch,
+                rsp != null ? rsp.statusCode : -1,
+                rsp != null ? rsp.body : null,
+                phoneCallActive ? "telephony_active" : "telephony_idle", log);
             log.event("RTSP_TELEPHONY_MODES_CHANGED",
                 "phoneCall=" + (phoneCallActive ? "controller" : "idle")
                     + " cseq=" + cmdCSeq
