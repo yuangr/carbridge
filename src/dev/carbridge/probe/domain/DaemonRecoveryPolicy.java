@@ -964,6 +964,25 @@ public final class DaemonRecoveryPolicy {
         return skippedNonIdrThisPoll > 0 && !retainedIsKeyFrame;
     }
 
+    /**
+     * Returns true when a live non-blocking encoder drain should peek ahead to skip stale queued
+     * P-frames. Disabled on {@code altScreenMode} ({@code type=111} cluster over lossless TCP),
+     * where {@code burst=3} draining sends micro-bursts in order without triggering orphaned
+     * P-frame cascades or IDR/GL-readback loops.
+     */
+    public static boolean shouldPeekSkipStaleFrame(
+            boolean liveSurface,
+            boolean accessUnitIsKeyFrame,
+            long firstPollTimeoutUs,
+            int staleSkippedThisPoll,
+            boolean altScreenMode) {
+        return !altScreenMode
+            && liveSurface
+            && !accessUnitIsKeyFrame
+            && firstPollTimeoutUs <= 0L
+            && staleSkippedThisPoll < VIDEO_STALE_DRAIN_MAX_SKIP;
+    }
+
     /** Returns true when a Classic Bluetooth ACL_CONNECTED event should trigger auto-connect. */
     public static boolean shouldTriggerAutoConnectOnAcl(
             boolean autoConnectEnabled,

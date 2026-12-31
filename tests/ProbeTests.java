@@ -33,6 +33,7 @@ import dev.carbridge.probe.domain.AudioPcmProcessor;
 import dev.carbridge.probe.domain.H264Bitstream;
 import dev.carbridge.probe.domain.H264VideoStreamer;
 import dev.carbridge.probe.domain.HevcBitstream;
+import dev.carbridge.probe.domain.MainVideoPump;
 import dev.carbridge.probe.domain.VideoBitrateAdapter;
 import dev.carbridge.probe.domain.VideoFrameSource;
 import dev.carbridge.probe.domain.VideoSendStats;
@@ -21790,6 +21791,40 @@ public final class ProbeTests {
                 && qRight.anchorU > qZero.anchorU
                 && qLeft.anchorU < qZero.anchorU,
             "R255: cluster horizontal crop offset clamps ±25 steps (±12.5%) and shifts anchor cleanly with zero default drift");
+        runRound256Tests();
+    }
+
+    private static void runRound256Tests() {
+        ok(!DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(true, false, 0L, 0, true)
+                && !DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(true, false, 0L, 2, true),
+            "R256: disable peek-skip stale-frame dropping on cluster altScreenMode (prevents orphaned P-frame IDR loop)");
+        ok(DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(true, false, 0L, 0, false)
+                && DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(true, false, 0L, 2, false)
+                && !DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(true, false, 0L, 3, false)
+                && !DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(true, true, 0L, 0, false)
+                && !DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(true, false, 20_000L, 0, false)
+                && !DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(false, false, 0L, 0, false),
+            "R256: main stream retains bounded stale-frame peek-skip for non-blocking live non-IDR drains");
+        runRound257Tests();
+    }
+
+    private static void runRound257Tests() {
+        java.util.concurrent.atomic.AtomicReference<java.net.DatagramSocket> udpRef =
+            new java.util.concurrent.atomic.AtomicReference<>(null);
+        java.net.DatagramSocket sock = null;
+        try {
+            sock = MainVideoPump.selectFallbackUdpIfNoTcp(udpRef, null, "127.0.0.1", null);
+            ok(sock != null && !sock.isClosed() && sock.getLocalPort() > 0 && udpRef.get() == sock,
+                "R257: MainVideoPump binds fallback UDP socket when TCP socket is absent");
+            ok(StreamSetupProbe.selectFallbackUdpIfNoTcp(udpRef, null, "127.0.0.1", null) == sock,
+                "R257: StreamSetupProbe delegates fallback UDP helper cleanly to MainVideoPump");
+            ok(MainVideoPump.adaptMainVideoBitrate(null, new RtspRunState(), null, null) == null,
+                "R257: MainVideoPump.adaptMainVideoBitrate is a safe no-op when source bitrate is unconfigured");
+        } finally {
+            if (sock != null) {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
+        }
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

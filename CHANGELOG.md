@@ -2,6 +2,15 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.1 · 2026-12-31（修复仪表盘副屏丢帧/IDR 循环与模块化继续解耦）
+- **修复仪表盘副屏 `altScreenMode` 丢帧/IDR 刷新循环**：
+  - `DaemonRecoveryPolicy.shouldPeekSkipStaleFrame()` 在无损 TCP 副屏（`type=111`）禁用前瞻跳帧，避免连续出帧时误跳中间 P 帧触发孤立 P 帧门控与反复 IDR 刷新。
+  - `MediaCodecVideoSource` 丢帧恢复改走静默 `requestKeyFrameQuiet()`，不再触发 5 秒高帧率 boost 或共享 GL 线程 `glReadPixels()` 同步等待。
+- **架构解耦瘦身**：
+  - 抽离 `DockMediaCanvasRenderer.java`（760 行纯静态 Dock / 媒体卡片 / 多行歌词绘制），`CarDisplayGlCompositor.java` 进一步精简至 `3068` 行（-727 行）。
+  - 抽离纯 Java `MainVideoPump.java`（411 行主屏推流泵线程、动态码率适配及 UDP 回退），`StreamSetupProbe.java` 精简至 `5483` 行（-360 行）。
+- **测试与校验**：新增 `R256`、`R257`，全部 **4693 assertions** 通过。`carbridge-0.9.1.apk`（`versionCode 901`，SHA-256 `cb9998a464189da0be07c66e0195dab96cdcaa6b1ad920443c47974e2acc7073`）。详见 [releases/v0.9.1.md](releases/v0.9.1.md)。
+
 ## 0.9.0 · 2026-12-30（社区版架构解耦、极简双虚拟屏与宽屏分屏、仪表盘居中防黑屏、视频低延迟热切与低功耗 VFR）
 - **极简双虚拟屏与宽屏显示**：
   - 引入独立地图专屏（`daemonProto=33`）与宽屏并排分屏（`Map + App` 双显），支持三档地图缩放（大/平衡/紧凑）、零裁剪主屏与高 DPI 大屏上限保护。

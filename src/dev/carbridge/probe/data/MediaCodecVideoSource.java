@@ -760,8 +760,8 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                     if (accessUnit != null) {
                         // Never skip an IDR, synthetic pattern frame, or blocking keyframe request;
                         // for live non-blocking drains, peek ahead to drop stale queued P-frames.
-                        if (!liveSurface || accessUnitIsKeyFrame || firstPollTimeoutUs > 0L
-                                || staleSkippedThisPoll >= DaemonRecoveryPolicy.VIDEO_STALE_DRAIN_MAX_SKIP) {
+                        if (!DaemonRecoveryPolicy.shouldPeekSkipStaleFrame(
+                                liveSurface, accessUnitIsKeyFrame, firstPollTimeoutUs, staleSkippedThisPoll, altScreenMode)) {
                             break;
                         }
                     }
@@ -782,7 +782,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                     awaitingSyncFrameAfterDrop = true;
                     consecutiveStaleNonIdrDrops = 0;
                     lastSyncRecoveryRequestMs = android.os.SystemClock.elapsedRealtime();
-                    requestKeyFrame();
+                    requestKeyFrameQuiet();
                     requestImmediateLiveRepaint();
                     accessUnit = null;
                 }
@@ -790,7 +790,7 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                 long nowElapsedMs = android.os.SystemClock.elapsedRealtime();
                 if (nowElapsedMs - lastSyncRecoveryRequestMs >= 400L) {
                     lastSyncRecoveryRequestMs = nowElapsedMs;
-                    requestKeyFrame();
+                    requestKeyFrameQuiet();
                     requestImmediateLiveRepaint();
                 }
             }
