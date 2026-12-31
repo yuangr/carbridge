@@ -32,6 +32,43 @@ public final class ClusterMapLayout {
     public static final float CLUSTER_ZOOM_WIDE_HALF_H = 0.72f;
     public static final float CLUSTER_ZOOM_STANDARD_HALF_H = 0.84f;
     public static final float CLUSTER_ZOOM_LARGE_HALF_H = 1.00f;
+    public static final float CLUSTER_SLIDING_ANCHOR_MAX_SAFE_FRAC = 0.75f;
+    public static final float CLUSTER_ZOOM_WIDE_WING_CAP_HALF_H = 0.90f;
+    public static final float CLUSTER_ZOOM_STANDARD_WING_CAP_HALF_H = 0.96f;
+    public static final float CLUSTER_ZOOM_LARGE_WING_CAP_HALF_H = 1.08f;
+
+    public static float resolveClusterWingFillCapHalfH(int tier) {
+        switch (clampClusterZoomTier(tier)) {
+            case CLUSTER_ZOOM_STANDARD:
+                return CLUSTER_ZOOM_STANDARD_WING_CAP_HALF_H;
+            case CLUSTER_ZOOM_LARGE:
+                return CLUSTER_ZOOM_LARGE_WING_CAP_HALF_H;
+            case CLUSTER_ZOOM_WIDE:
+            default:
+                return CLUSTER_ZOOM_WIDE_WING_CAP_HALF_H;
+        }
+    }
+
+    /**
+     * Maps the full cluster canvas ({@code [-1, +1]}) into the foreground map quad's UV space
+     * so the ambient soft-blur backdrop continues seamlessly from the map's edges.
+     */
+    public static float[] computeClusterAmbientBackdropUv(ClusterMapQuad quad) {
+        if (quad == null) {
+            return new float[] { 0f, 1f, 0f, 1f };
+        }
+        float spanX = quad.ndcRight - quad.ndcLeft;
+        float spanY = quad.ndcTop - quad.ndcBottom;
+        if (spanX < 1e-4f || spanY < 1e-4f) {
+            return new float[] { 0f, 1f, 0f, 1f };
+        }
+        return new float[] {
+            (-1f - quad.ndcLeft) / spanX,
+            (1f - quad.ndcLeft) / spanX,
+            (-1f - quad.ndcBottom) / spanY,
+            (1f - quad.ndcBottom) / spanY
+        };
+    }
 
     public static int clampClusterZoomTier(int tier) {
         return Math.max(CLUSTER_ZOOM_WIDE, Math.min(CLUSTER_ZOOM_LARGE, tier));
@@ -388,18 +425,36 @@ public final class ClusterMapLayout {
         }
 
         float targetHalfH = resolveClusterZoomTargetHalfH(zoomTier);
+        float maxWingBoostHalfH = resolveClusterWingFillCapHalfH(zoomTier);
+        float maxCarPx = safeX + safeW * CLUSTER_SLIDING_ANCHOR_MAX_SAFE_FRAC;
+        float wingRightPx = Math.min(ow, safeX + safeW + Math.round(safeW * CLUSTER_SAFE_RIGHT_WING_RATIO));
         float minHalfHBySafeY = safeH / (float) oh;
         float halfSafeW = safeW * 0.5f;
         float minQuadWBySafeX = Math.max(
             halfSafeW / Math.max(0.05f, anchorU),
             halfSafeW / Math.max(0.05f, 1.0f - anchorU));
         float minHalfHBySafeX = (minQuadWBySafeX / srcAspect) / (float) oh;
-        float halfH = Math.max(targetHalfH, Math.max(minHalfHBySafeY, minHalfHBySafeX));
+        float baseMinHalfH = Math.max(targetHalfH, Math.max(minHalfHBySafeY, minHalfHBySafeX));
+        float needQuadWForWing = Math.max(0f, wingRightPx - maxCarPx) / Math.max(0.05f, 1.0f - anchorU);
+        float needHalfHForWing = (needQuadWForWing / srcAspect) / (float) oh;
+        float halfH = Math.max(baseMinHalfH, Math.min(needHalfHForWing, maxWingBoostHalfH));
         float halfW = halfH * (srcAspect / dstAspect);
         float scale = halfW / baseHalfW;
 
-        float ndcLeft = targetNdcX - anchorU * 2.0f * halfW;
-        float ndcRight = ndcLeft + 2.0f * halfW;
+        float quadW = halfW * ow;
+        float carPx = safeCenterPx;
+        float leftPx = carPx - anchorU * quadW;
+        float rightPx = leftPx + quadW;
+        if (rightPx < wingRightPx) {
+            float needShift = wingRightPx - rightPx;
+            float maxShiftByCar = Math.max(0f, maxCarPx - carPx);
+            float maxShiftByLeft = Math.max(0f, safeX - leftPx);
+            float shift = Math.min(needShift, Math.min(maxShiftByCar, maxShiftByLeft));
+            leftPx += shift;
+            rightPx += shift;
+        }
+        float ndcLeft = (leftPx / (float) ow) * 2.0f - 1.0f;
+        float ndcRight = (rightPx / (float) ow) * 2.0f - 1.0f;
         if (ndcLeft > safeLeftNdc) {
             ndcLeft = safeLeftNdc;
             ndcRight = ndcLeft + 2.0f * halfW;

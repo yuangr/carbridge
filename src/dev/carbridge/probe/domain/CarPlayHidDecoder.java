@@ -137,6 +137,11 @@ public final class CarPlayHidDecoder {
                     "uuid=%s kind=hardkey select=%s back=%s mask=0x%02X tilt=%d,%d wheel=%d len=%d",
                     safeUuid, selectDown, backDown, buttonsMask & 0xFF, tiltX, tiltY, wheelDelta, reportLength);
             }
+            if ("telephony".equals(kind)) {
+                return String.format(Locale.ROOT,
+                    "uuid=%s kind=telephony mask=0x%02X len=%d",
+                    safeUuid, buttonsMask & 0xFF, reportLength);
+            }
             return String.format(Locale.ROOT,
                 "uuid=%s kind=raw len=%d", safeUuid, reportLength);
         }
@@ -172,6 +177,7 @@ public final class CarPlayHidDecoder {
         int descLen = descriptor != null ? descriptor.length : 0;
         boolean digitizerTouch = false;
         boolean hardKeyController = false;
+        boolean telephonyController = false;
         int usagePage = 0;
         int logicalMax = 0;
         int maxX = 0;
@@ -214,6 +220,8 @@ public final class CarPlayHidDecoder {
                             digitizerTouch = true;
                         } else if (usagePage == 0x01 && val == 0x08) {
                             hardKeyController = true;
+                        } else if (usagePage == Iap2MediaHidHelper.USAGE_PAGE_TELEPHONY) {
+                            telephonyController = true;
                         }
                     }
                 } else if (itemType == 0) { // Main
@@ -240,6 +248,8 @@ public final class CarPlayHidDecoder {
             kind = "touch";
         } else if (hardKeyController) {
             kind = "hardkey";
+        } else if (telephonyController) {
+            kind = "telephony";
         } else if (lowerName.contains("touch")) {
             kind = "touch";
         } else if (lowerName.contains("key") || lowerName.contains("knob") || lowerName.contains("dial")) {
@@ -322,6 +332,12 @@ public final class CarPlayHidDecoder {
             int wheelDelta = report[3];
             return new DecodedReport(safeUuid, "hardkey", len, false, 0, 0, 0, 0, 0f, 0f,
                 selectDown, backDown, buttonsMask, tiltX, tiltY, wheelDelta);
+        }
+
+        if ("telephony".equals(devKind) && len >= 1) {
+            int buttonsMask = report[0] & 0xFF;
+            return new DecodedReport(safeUuid, "telephony", len, false, 0, 0, 0, 0, 0f, 0f,
+                false, false, buttonsMask, 0, 0, 0);
         }
 
         return new DecodedReport(safeUuid, "raw", len, false, 0, 0, 0, 0, 0f, 0f,

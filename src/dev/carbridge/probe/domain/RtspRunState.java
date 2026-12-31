@@ -211,7 +211,8 @@ public final class RtspRunState {
 
     boolean callOwnsAudio() {
         return telephonyActive.get() || telephonySetupRequested.get() || telephonyTeardownPending.get()
-            || alertRingtoneActive.get() || alertRingtoneRequested.get() || alertRingtoneTeardownPending.get();
+            || alertRingtoneActive.get() || alertRingtoneRequested.get() || alertRingtoneTeardownPending.get()
+            || postCallRestore.hasActiveCalls();
     }
     final java.util.concurrent.atomic.AtomicBoolean audioSetupAttempted =
         new java.util.concurrent.atomic.AtomicBoolean(false);

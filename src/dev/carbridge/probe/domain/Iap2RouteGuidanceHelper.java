@@ -317,11 +317,20 @@ public final class Iap2RouteGuidanceHelper {
 
     /** Immutable lane item for iAP2 {@code 0x5204 RouteGuidanceLaneGuidanceUpdate}. */
     public static final class LaneInfo {
+        public static final int NO_HIGHLIGHTED_ANGLE = Integer.MIN_VALUE;
+
         public final int position;
         public final int[] angles;
         public final int status;
+        public final int highlightedAngle;
 
         public LaneInfo(int position, int[] angles, int status) {
+            this(position, angles, status,
+                (status != LANE_STATUS_NOT_GOOD && angles != null && angles.length == 1)
+                    ? angles[0] : NO_HIGHLIGHTED_ANGLE);
+        }
+
+        public LaneInfo(int position, int[] angles, int status, int highlightedAngle) {
             this.position = Math.max(0, position);
             if (angles != null && angles.length > 0) {
                 int len = Math.min(angles.length, 4);
@@ -333,11 +342,14 @@ public final class Iap2RouteGuidanceHelper {
             this.status = (status == LANE_STATUS_PREFERRED || status == LANE_STATUS_GOOD)
                 ? status
                 : LANE_STATUS_NOT_GOOD;
+            this.highlightedAngle = (this.status != LANE_STATUS_NOT_GOOD)
+                ? highlightedAngle
+                : NO_HIGHLIGHTED_ANGLE;
         }
 
         public String fingerprint() {
             StringBuilder sb = new StringBuilder();
-            sb.append(position).append(':').append(status).append(':');
+            sb.append(position).append(':').append(status).append(':').append(highlightedAngle).append(':');
             for (int i = 0; i < angles.length; i++) {
                 if (i > 0) sb.append('/');
                 sb.append(angles[i]);
@@ -1087,8 +1099,8 @@ public final class Iap2RouteGuidanceHelper {
                 for (int angle : lane.angles) {
                     writeS16Tlv(laneGroup, LANE_INFO_TLV_ANGLES, angle);
                 }
-                if (lane.status != LANE_STATUS_NOT_GOOD && lane.angles.length == 1) {
-                    writeS16Tlv(laneGroup, LANE_INFO_TLV_HIGHLIGHTED_ANGLE, lane.angles[0]);
+                if (lane.status != LANE_STATUS_NOT_GOOD && lane.highlightedAngle != LaneInfo.NO_HIGHLIGHTED_ANGLE) {
+                    writeS16Tlv(laneGroup, LANE_INFO_TLV_HIGHLIGHTED_ANGLE, lane.highlightedAngle);
                 }
                 writeTlv(params, LANE_TLV_LANE_INFO, laneGroup.toByteArray());
             }
@@ -1499,7 +1511,28 @@ public final class Iap2RouteGuidanceHelper {
             int[] angles = mapAmapLaneCodeToAngles(backCode);
             boolean preferred = (frontCode >= 0 && frontCode < 255);
             int status = preferred ? LANE_STATUS_PREFERRED : LANE_STATUS_NOT_GOOD;
-            out.add(new LaneInfo(out.size(), angles, status));
+            int highlightedAngle = LaneInfo.NO_HIGHLIGHTED_ANGLE;
+            if (preferred) {
+                int[] frontAngles = mapAmapLaneCodeToAngles(frontCode);
+                if (frontAngles.length == 1) {
+                    int candidate = frontAngles[0];
+                    boolean foundInBack = false;
+                    for (int a : angles) {
+                        if (a == candidate) {
+                            foundInBack = true;
+                            break;
+                        }
+                    }
+                    if (foundInBack) {
+                        highlightedAngle = candidate;
+                    } else if (angles.length == 1) {
+                        highlightedAngle = angles[0];
+                    }
+                } else if (angles.length == 1) {
+                    highlightedAngle = angles[0];
+                }
+            }
+            out.add(new LaneInfo(out.size(), angles, status, highlightedAngle));
         }
         return out;
     }

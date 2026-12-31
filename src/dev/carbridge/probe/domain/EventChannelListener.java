@@ -213,6 +213,11 @@ public final class EventChannelListener {
         return eventDict != null && "hidSendReport".equals(eventDict.get("type"));
     }
 
+    /** Returns true when a {@code requestUI} URL represents a non-destructive short BACK press. */
+    public static boolean shouldIgnoreRequestedUiUrl(String url) {
+        return url != null && "oem:back".equalsIgnoreCase(url.trim());
+    }
+
     /** Handles parsed inbound RTSP/HTTP bplist events (forceKeyFrame, requestUI, changeModes, changeUIContext, modesChanged, hidSendReport). */
     public static void dispatchParsedEvent(Map<String, Object> eventDict, String targetHost, RtspRunState st, ProbeSession.Log log) {
         dispatchParsedEvent(null, eventDict, targetHost, st, log);
@@ -274,7 +279,14 @@ public final class EventChannelListener {
             if (paramsObj instanceof Map) {
                 Object u = ((Map<?, ?>) paramsObj).get("url");
                 if (u instanceof String && !((String) u).trim().isEmpty()) {
-                    st.requestedUiUrl.set(((String) u).trim());
+                    String trimmed = ((String) u).trim();
+                    if (shouldIgnoreRequestedUiUrl(trimmed)) {
+                        st.requestedUiUrl.set(null);
+                        log.event("RTSP_REQUEST_UI_OEM_BACK_IGNORED",
+                            "收到非破坏性 requestUI(oem:back)，保持 CarPlay 激活且不下发 changeUIContext");
+                    } else {
+                        st.requestedUiUrl.set(trimmed);
+                    }
                 } else {
                     st.requestedUiUrl.set(null);
                 }

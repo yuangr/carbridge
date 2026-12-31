@@ -176,24 +176,29 @@ public final class CarDisplayGlCompositor {
         + "uniform float uAmbientDim;\n"
         + "varying vec2 vTexCoord;\n"
         + "varying vec2 vLocalUv;\n"
-        + "vec3 sampleClamped(vec2 uv) {\n"
-        + "  return texture2D(uTexture, clamp(uv, vec2(0.01), vec2(0.99))).rgb;\n"
+        + "vec3 sampleClamped(vec2 uv, vec2 uvMin, vec2 uvMax) {\n"
+        + "  return texture2D(uTexture, clamp(uv, uvMin, uvMax)).rgb;\n"
         + "}\n"
         + "void main() {\n"
-        + "  vec2 r = vec2(0.036, 0.060);\n"
-        + "  vec3 sum = sampleClamped(vTexCoord) * 0.20\n"
-        + "    + sampleClamped(vTexCoord + vec2(r.x, 0.0)) * 0.12\n"
-        + "    + sampleClamped(vTexCoord - vec2(r.x, 0.0)) * 0.12\n"
-        + "    + sampleClamped(vTexCoord + vec2(0.0, r.y)) * 0.12\n"
-        + "    + sampleClamped(vTexCoord - vec2(0.0, r.y)) * 0.12\n"
-        + "    + sampleClamped(vTexCoord + vec2(r.x, r.y)) * 0.08\n"
-        + "    + sampleClamped(vTexCoord + vec2(-r.x, r.y)) * 0.08\n"
-        + "    + sampleClamped(vTexCoord + vec2(r.x, -r.y)) * 0.08\n"
-        + "    + sampleClamped(vTexCoord + vec2(-r.x, -r.y)) * 0.08;\n"
+        + "  bool isCluster = uCornerRadius <= 0.5;\n"
+        + "  vec2 uvMin = isCluster ? vec2(0.06, 0.04) : vec2(0.01, 0.01);\n"
+        + "  vec2 uvMax = isCluster ? vec2(0.92, 0.96) : vec2(0.99, 0.99);\n"
+        + "  vec2 r = isCluster ? vec2(0.045, 0.070) : vec2(0.036, 0.060);\n"
+        + "  vec3 sum = sampleClamped(vTexCoord, uvMin, uvMax) * 0.20\n"
+        + "    + sampleClamped(vTexCoord + vec2(r.x, 0.0), uvMin, uvMax) * 0.12\n"
+        + "    + sampleClamped(vTexCoord - vec2(r.x, 0.0), uvMin, uvMax) * 0.12\n"
+        + "    + sampleClamped(vTexCoord + vec2(0.0, r.y), uvMin, uvMax) * 0.12\n"
+        + "    + sampleClamped(vTexCoord - vec2(0.0, r.y), uvMin, uvMax) * 0.12\n"
+        + "    + sampleClamped(vTexCoord + vec2(r.x, r.y), uvMin, uvMax) * 0.08\n"
+        + "    + sampleClamped(vTexCoord + vec2(-r.x, r.y), uvMin, uvMax) * 0.08\n"
+        + "    + sampleClamped(vTexCoord + vec2(r.x, -r.y), uvMin, uvMax) * 0.08\n"
+        + "    + sampleClamped(vTexCoord + vec2(-r.x, -r.y), uvMin, uvMax) * 0.08;\n"
         + "  float edgeDist = abs(vLocalUv.x - 0.5) * 2.0;\n"
-        + "  float vignette = mix(1.0, 0.72, smoothstep(0.45, 1.0, edgeDist));\n"
+        + "  float vignette = isCluster\n"
+        + "    ? mix(1.0, 0.88, smoothstep(0.55, 1.0, edgeDist))\n"
+        + "    : mix(1.0, 0.72, smoothstep(0.45, 1.0, edgeDist));\n"
         + "  vec3 texColor = sum * uAmbientDim * vignette;\n"
-        + "  if (uCornerRadius <= 0.5) {\n"
+        + "  if (isCluster) {\n"
         + "    gl_FragColor = vec4(texColor, 1.0);\n"
         + "    return;\n"
         + "  }\n"
@@ -1911,7 +1916,7 @@ public final class CarDisplayGlCompositor {
                     || quad.ndcBottom > -0.999f || quad.ndcTop < 0.999f;
                 if (hasInsetEdge && ambientProgramId != 0) {
                     drawClusterAmbientBackdropLocked(
-                        oesTexPrimary, stMatrixPrimary, clusterOutW, clusterOutH);
+                        oesTexPrimary, stMatrixPrimary, clusterOutW, clusterOutH, quad);
                 }
                 boolean useFeatherBlend = leftFadeFrac > 0.0001f || rightFadeFrac > 0.0001f
                     || bottomFadeFrac > 0.0001f || topFadeFrac > 0.0001f;
@@ -2091,12 +2096,18 @@ public final class CarDisplayGlCompositor {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
     }
 
-    private void drawClusterAmbientBackdropLocked(int texId, float[] matrix, int outW, int outH) {
+    private void drawClusterAmbientBackdropLocked(
+            int texId, float[] matrix, int outW, int outH, ClusterMapLayout.ClusterMapQuad quad) {
         if (ambientProgramId == 0 || ambientAPositionLoc < 0 || ambientATexCoordLoc < 0) return;
-        quadScratch[0] = -1f; quadScratch[1]  = -1f; quadScratch[2]  = 0f; quadScratch[3]  = 0f;
-        quadScratch[4] =  1f; quadScratch[5]  = -1f; quadScratch[6]  = 1f; quadScratch[7]  = 0f;
-        quadScratch[8] = -1f; quadScratch[9]  =  1f; quadScratch[10] = 0f; quadScratch[11] = 1f;
-        quadScratch[12] =  1f; quadScratch[13] =  1f; quadScratch[14] = 1f; quadScratch[15] = 1f;
+        float[] uv = ClusterMapLayout.computeClusterAmbientBackdropUv(quad);
+        float uLeft = uv[0];
+        float uRight = uv[1];
+        float vBot = uv[2];
+        float vTop = uv[3];
+        quadScratch[0] = -1f; quadScratch[1]  = -1f; quadScratch[2]  = uLeft;  quadScratch[3]  = vBot;
+        quadScratch[4] =  1f; quadScratch[5]  = -1f; quadScratch[6]  = uRight; quadScratch[7]  = vBot;
+        quadScratch[8] = -1f; quadScratch[9]  =  1f; quadScratch[10] = uLeft;  quadScratch[11] = vTop;
+        quadScratch[12] =  1f; quadScratch[13] =  1f; quadScratch[14] = uRight; quadScratch[15] = vTop;
         vertexBuffer.clear();
         vertexBuffer.put(quadScratch);
         vertexBuffer.position(0);
@@ -2115,7 +2126,7 @@ public final class CarDisplayGlCompositor {
         if (ambientUOuterBgLoc >= 0) GLES20.glUniform3f(ambientUOuterBgLoc, 0f, 0f, 0f);
         if (ambientUBorderColorLoc >= 0) GLES20.glUniform4f(ambientUBorderColorLoc, 0f, 0f, 0f, 0f);
         if (ambientUAmbientDimLoc >= 0) {
-            GLES20.glUniform1f(ambientUAmbientDimLoc, nightMode ? 0.34f : 0.42f);
+            GLES20.glUniform1f(ambientUAmbientDimLoc, nightMode ? 0.62f : 0.78f);
         }
 
         vertexBuffer.position(0);

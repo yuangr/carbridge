@@ -559,7 +559,7 @@ public final class StreamSetupProbe {
             return false;
         }
         String trimmed = targetUrl.trim();
-        if (trimmed.isEmpty()) {
+        if (trimmed.isEmpty() || "oem:back".equalsIgnoreCase(trimmed)) {
             return false;
         }
         if (lastSentUiContextUrl != null
@@ -1823,6 +1823,7 @@ public final class StreamSetupProbe {
             st.alertRingtoneRequested.set(false);
             st.alertRingtoneActive.set(false);
             st.alertRingtoneTeardownPending.set(false);
+            st.postCallRestore.clearActiveCalls();
             st.alertRingtoneStop.set(true);
             st.alertRingtoneStartedElapsedMs = 0L;
             RtspRunState.navSpeechLocalDuckActive = false;
@@ -3593,6 +3594,7 @@ public final class StreamSetupProbe {
                 st.activeTelephonyConnId = effConnId;
                 st.telephonyTeardownPending.set(false);
                 st.telephonyActive.set(true);
+                st.postCallRestore.onCallStateChanged("telephony", true);
                 sockHandedOff = handler.startBridge(
                     udpSock,
                     controlUdpSock,
@@ -3606,13 +3608,17 @@ public final class StreamSetupProbe {
                     () -> st.controlClosed.get() || (canceled != null && canceled.getAsBoolean()),
                     () -> {
                         st.telephonyActive.set(false);
+                        st.postCallRestore.onCallStateChanged("telephony", false);
                         st.telephonyTeardownPending.set(true);
                     },
                     log);
                 if (sockHandedOff) {
                     controlSockHandedOff = (controlUdpSock != null);
+                    cseq = pushCallStateIfSubscribed(in, out, st, sessionUuid, effConnId,
+                        Iap2CallStateHelper.STATUS_ACTIVE, Iap2CallStateHelper.DIRECTION_UNKNOWN, log, cseq);
                 } else {
                     st.telephonyActive.set(false);
+                    st.postCallRestore.onCallStateChanged("telephony", false);
                     st.telephonyTeardownPending.set(true);
                     log.event("RTSP_TELEPHONY_SETUP_FALLBACK", "reason=handler_rejected fallback=hfp");
                 }
@@ -3663,6 +3669,11 @@ public final class StreamSetupProbe {
         long connId = st.activeTelephonyConnId;
         st.activeTelephonyConnId = 0L;
         st.telephonyActive.set(false);
+        st.postCallRestore.onCallStateChanged("telephony", false);
+        if (!st.telephonyActive.get() && !st.alertRingtoneActive.get()) {
+            cseq = pushCallStateIfSubscribed(in, out, st, sessionUuid, connId > 0L ? connId : 0L,
+                Iap2CallStateHelper.STATUS_DISCONNECTED, Iap2CallStateHelper.DIRECTION_UNKNOWN, log, cseq);
+        }
         if (connId <= 0L && !st.resumeMainAudioAfterTelephony && !st.resumeNavAudioAfterTelephony) {
             return cseq;
         }
@@ -3809,6 +3820,9 @@ public final class StreamSetupProbe {
                         st.alertRingtoneStartedElapsedMs = System.currentTimeMillis();
                         st.alertRingtoneStop.set(false);
                         st.alertRingtoneActive.set(true);
+                        st.postCallRestore.onCallStateChanged("ringtone", true);
+                        cseq = pushCallStateIfSubscribed(in, out, st, sessionUuid, effConnId,
+                            Iap2CallStateHelper.STATUS_RINGING, Iap2CallStateHelper.DIRECTION_INCOMING, log, cseq);
                         int leadSamples = CarPlayAudioStreamer.computeMainHighLeadSamples(48_000, latMs);
                         CarPlayAudioStreamer.startAudioUdpPumpThread(
                             alertUdp, dstAddr, dp.intValue(), effKey, alertSrc,
@@ -3868,6 +3882,11 @@ public final class StreamSetupProbe {
         long connId = st.activeAlertConnId;
         st.activeAlertConnId = 0L;
         st.alertRingtoneActive.set(false);
+        st.postCallRestore.onCallStateChanged("ringtone", false);
+        if (!st.telephonyActive.get() && !st.alertRingtoneActive.get()) {
+            cseq = pushCallStateIfSubscribed(in, out, st, sessionUuid, connId > 0L ? connId : 0L,
+                Iap2CallStateHelper.STATUS_DISCONNECTED, Iap2CallStateHelper.DIRECTION_UNKNOWN, log, cseq);
+        }
         st.alertRingtoneStop.set(true);
         st.alertRingtoneStartedElapsedMs = 0L;
         java.net.DatagramSocket oldUdp = st.activeAlertUdp.getAndSet(null);
@@ -3908,6 +3927,35 @@ public final class StreamSetupProbe {
             if (!st.controlClosed.get()) {
                 deferAudioRestore(st, log);
             }
+        }
+        return cseq;
+    }
+
+    private static int pushCallStateIfSubscribed(
+            InputStream in,
+            OutputStream out,
+            RtspRunState st,
+            String sessionUuid,
+            long connId,
+            int status,
+            int direction,
+            ProbeSession.Log log,
+            int cseq) {
+        if (st == null || st.controlClosed.get()) {
+            return cseq;
+        }
+        Iap2OverAirPlayBridge bridge = st.getExistingIap2Bridge();
+        if (bridge == null || !bridge.isCallStateSubscribed()) {
+            return cseq;
+        }
+        Iap2CallStateHelper.CallStateSnapshot snap = new Iap2CallStateHelper.CallStateSnapshot(
+            "cb-call-" + Math.max(0L, connId),
+            Iap2CallStateHelper.DEFAULT_REMOTE_ID,
+            Iap2CallStateHelper.DEFAULT_DISPLAY_NAME,
+            status,
+            direction);
+        if (bridge.pushCallStateUpdate(snap, log)) {
+            return drainPendingIap2Messages(in, out, st, sessionUuid, log, cseq);
         }
         return cseq;
     }

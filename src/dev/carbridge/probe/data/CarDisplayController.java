@@ -18,6 +18,7 @@ import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -3413,12 +3414,59 @@ public final class CarDisplayController {
                     case VOICE_ASSIST:
                         dispatchVoiceAssist(2);
                         break;
+                    case PHONE_HOOK_SWITCH:
+                        dispatchMediaKey(KeyEvent.KEYCODE_HEADSETHOOK);
+                        break;
+                    case PHONE_DROP:
+                        handleTelephonyDropKey(ctx);
+                        break;
+                    case PHONE_MUTE:
+                        handleTelephonyMuteKey(ctx);
+                        break;
                     default:
                         break;
                 }
                 logSessionEvent("IAP2_CONSUMER_KEY_DISPATCHED", "action=" + action.name());
             } catch (Throwable ignored) {}
         });
+    }
+
+    private static void handleTelephonyDropKey(Context ctx) {
+        if (ctx == null) return;
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            int mode = am != null ? am.getMode() : AudioManager.MODE_NORMAL;
+            boolean inCallOrRing = StreamSetupProbe.isTelephonyActive()
+                || mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION
+                || mode == AudioManager.MODE_RINGTONE;
+            if (!inCallOrRing) return;
+            if (Build.VERSION.SDK_INT >= 28) {
+                try {
+                    android.telecom.TelecomManager tm =
+                        (android.telecom.TelecomManager) ctx.getSystemService(Context.TELECOM_SERVICE);
+                    if (tm != null && tm.endCall()) {
+                        return;
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+            dispatchMediaKey(KeyEvent.KEYCODE_HEADSETHOOK);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void handleTelephonyMuteKey(Context ctx) {
+        if (ctx == null) return;
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int mode = am.getMode();
+            boolean inCall = StreamSetupProbe.isTelephonyActive()
+                || mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION;
+            if (!inCall) return;
+            am.setMicrophoneMute(!am.isMicrophoneMute());
+        } catch (Throwable ignored) {}
     }
 
     private static boolean isLaunchableInstalled(Context ctx, String pkg) {

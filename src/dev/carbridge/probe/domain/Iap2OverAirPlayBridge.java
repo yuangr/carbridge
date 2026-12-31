@@ -75,6 +75,8 @@ public final class Iap2OverAirPlayBridge {
     private boolean locationFirstFixLogged = false;
     private boolean locationFirstWheelLogged = false;
     private boolean routeGuidanceSubscribed = false;
+    private boolean callStateSubscribed = false;
+    private String lastCallStateFingerprint = null;
     private boolean routeGuidanceInitialPending = false;
     private long routeGuidanceSubscribedAtMs = 0L;
     private boolean routeGuidancePublishedActive = false;
@@ -398,6 +400,38 @@ public final class Iap2OverAirPlayBridge {
         return pushRouteGuidanceUpdate(rawSnap, log, System.currentTimeMillis());
     }
 
+    /** Returns true once the head unit has subscribed via {@code 0x4154 StartCallStateUpdates}. */
+    public synchronized boolean isCallStateSubscribed() {
+        return callStateSubscribed;
+    }
+
+    /**
+     * Enqueues a privacy-safe iAP2 {@code 0x4155 CallStateUpdate} when the head unit has
+     * subscribed via {@code 0x4154} and the snapshot has changed.
+     */
+    public synchronized boolean pushCallStateUpdate(
+            Iap2CallStateHelper.CallStateSnapshot snap,
+            ProbeSession.Log log) {
+        if (!callStateSubscribed || snap == null) {
+            return false;
+        }
+        String fp = snap.fingerprint();
+        if (fp.equals(lastCallStateFingerprint)) {
+            return false;
+        }
+        ProbeSession.Log effLog = log != null ? log : (stage, detail) -> {};
+        byte[] ctrlPayload = Iap2CallStateHelper.buildCallStateUpdateControlPayload(snap);
+        int seq = nextOutSeq();
+        byte[] linkFrame = IdentityProbe.wrapControlPayload(seq, lastPeerSeq, remoteCtrlSession, ctrlPayload);
+        if (!enqueueControlFrame(linkFrame, lastControlStripMode, effLog)) {
+            return false;
+        }
+        lastCallStateFingerprint = fp;
+        logBounded(effLog, "AIRPLAY_IAP2_CALL_STATE_SENT",
+            "seq=" + seq + " status=" + snap.status + " dir=" + snap.direction);
+        return true;
+    }
+
     /**
      * Enqueues iAP2 RouteGuidance messages using fixed maneuver slots ({@code 0}=primary,
      * {@code 1}=secondary) and fixed lane slot ({@code 0}), suppressing fabricated initial
@@ -710,6 +744,8 @@ public final class Iap2OverAirPlayBridge {
                     lastNowPlayingProgressSec = -1L;
                     fileTransferSession.cancelActive();
                     routeGuidanceSubscribed = false;
+                    callStateSubscribed = false;
+                    lastCallStateFingerprint = null;
                     routeGuidanceInitialPending = false;
                     routeGuidanceSubscribedAtMs = 0L;
                     routeGuidancePublishedActive = false;
@@ -1048,6 +1084,16 @@ public final class Iap2OverAirPlayBridge {
             secondaryManeuverIndex = -1;
             currentLaneGuidanceIndex = -1;
             logBounded(effLog, "AIRPLAY_IAP2_ROUTE_GUIDANCE_STOP", "size=" + size);
+        } else if (msgId == Iap2CallStateHelper.MSG_START_CALL_STATE_UPDATES) {
+            callStateSubscribed = true;
+            lastCallStateFingerprint = null;
+            lastControlStripMode = stripToControl;
+            logBounded(effLog, "AIRPLAY_IAP2_CALL_STATE_START",
+                "size=" + size + " framing=" + (stripToControl ? "control" : "link"));
+        } else if (msgId == Iap2CallStateHelper.MSG_STOP_CALL_STATE_UPDATES) {
+            callStateSubscribed = false;
+            lastCallStateFingerprint = null;
+            logBounded(effLog, "AIRPLAY_IAP2_CALL_STATE_STOP", "size=" + size);
         }
 
         if (msgId == 0xAA06) {

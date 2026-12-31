@@ -2,6 +2,12 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.7 · 2026-12-31（仪表盘滑动安全锚点 + 边缘对齐柔焦底图 + `nbt-aacp` 协议交叉审计）
+- **仪表盘滑动安全锚点（50%→75%）与双屏 `0.90` 封顶**：`ClusterMapLayout` 13 参 `computeClusterMapQuad(..., offsetSteps, zoomTier)` 允许车标右滑至 `75%`（`973px`），新增 `resolveClusterWingFillCapHalfH()`（广角 `0.90` / 标准 `0.96` / 放大 `1.08`）。常规分屏 `3904×1700` 在 `halfH=0.74` 填满 `1493px` 消除黑块；并排双屏 `3086×2056` 封顶 `0.90` 并推进至 `1338px`；全屏 `4096×1248` 保持居中 `820px` 零放大。
+- **边缘对齐 + 避让绿条 + 提亮柔焦底图**：新增 `computeClusterAmbientBackdropUv(quad)`；`AMBIENT_FRAGMENT_SHADER` 仅在仪表盘分支收窄采样 `0.06..0.92`、柔化边缘暗角至 `0.88`，`uAmbientDim` 提亮至白天 `0.78` / 夜间 `0.62`；主屏视频留边不变。
+- **`nbt-aacp` 协议交叉审计（净室重写）**：修正 `0x5204` 多箭头车道高亮角度（保留宝马 `0x5202` 省略 `0x08/0x09`）；新增 `Iap2CallStateHelper`（`0x4154/0x4155/0x4156`，隐私通用名称）；支持 HID `0x0B` 方向盘电话键（位域与数组）；`PostCallRestore` 增加多通话计数与卡死超时保护；非破坏忽略 `requestUI(oem:back)`。
+- **测试与校验**：新增 `R263` / `R264`、更新 `R262b/c`，全部 **4762 assertions** 通过。`carbridge-0.9.7.apk`（`versionCode 907`，SHA-256 `28e8f4dcb82bd7259ee9747d26002b3d4cec8085348b4ac6bb10cd1162d3e25f`）。详见 [releases/v0.9.7.md](releases/v0.9.7.md)。
+
 ## 0.9.6 · 2026-12-31（仪表盘独立 3 档视野缩放（默认广角紧凑）+ 同源暗化柔焦背景消除纯黑切边）
 - **彻底解决并排双屏下仪表盘地图暴涨近 2 倍的问题**：
   - `ClusterMapLayout` 解绑右侧斜框翼缘覆盖与主体倍率，新增 3 档独立缩放：`广角紧凑（0，默认推荐，halfH=0.72）`、`标准（1，halfH=0.84，与中控 1:1）`、`近景放大（2，halfH=1.00，封顶防失控）`，并新增 13 参 `computeClusterMapQuad(..., offsetSteps, zoomTier)` 与 `resolveClusterLeftFadeFrac()`。

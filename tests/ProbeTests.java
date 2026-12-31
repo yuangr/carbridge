@@ -1,5 +1,6 @@
 import dev.carbridge.probe.domain.AppCatalog;
 import dev.carbridge.probe.domain.AudioStreamCoordinator;
+import dev.carbridge.probe.domain.Iap2CallStateHelper;
 import dev.carbridge.probe.domain.Iap2Inspector;
 import dev.carbridge.probe.domain.ProbeSession;
 import dev.carbridge.probe.domain.PostCallRestore;
@@ -22129,23 +22130,25 @@ public final class ProbeTests {
         float safeTopNdc = 1f - (192f / 900f) * 2f;
         float safeBotNdc = 1f - ((192f + 526f) / 900f) * 2f;
 
-        // R262b: BMW Paired Split (3086x2056) under WIDE eliminates 1.95x blowup
+        // R262b: BMW Paired Split (3086x2056) under WIDE caps wing-fill lift at 0.90 and slides car within [50%, 75%]
         ClusterMapLayout.ClusterMapQuad pairWide = ClusterMapLayout.computeClusterMapQuad(
             3086, 2056, 1920, 900, 514, 192, 612, 526,
             AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
         float pairWideHalfH = (pairWide.ndcTop - pairWide.ndcBottom) * 0.5f;
         float pairWideCarX = (1f + pairWide.ndcLeft + pairWide.anchorU * (pairWide.ndcRight - pairWide.ndcLeft)) * 960f;
         float pairWideCarY = (1f - (pairWide.ndcTop - ClusterMapLayout.AMAP_NAV_CLUSTER_ANCHOR_V * (pairWide.ndcTop - pairWide.ndcBottom))) * 450f;
-        ok(pairWideHalfH <= 0.78f
-                && Math.abs(pairWideCarX - 820f) < 2f
+        float pairWideRightPx = (pairWide.ndcRight + 1f) * 960f;
+        ok(pairWideHalfH <= 0.905f
+                && pairWideCarX >= 820f - 1f && pairWideCarX <= 975f
                 && Math.abs(pairWideCarY - 586.5f) < 2f
                 && pairWide.ndcLeft <= safeLeftNdc + 1e-4f
                 && pairWide.ndcRight >= safeRightNdc - 1e-4f
+                && pairWideRightPx >= 1330f
                 && pairWide.ndcTop >= safeTopNdc - 1e-4f
                 && pairWide.ndcBottom <= safeBotNdc + 1e-4f
                 && ClusterMapLayout.resolveClusterLeftFadeFrac(pairWide, 1920, 514, 612) > 0.02f
                 && ClusterMapLayout.resolveClusterRightFadeFrac(pairWide, 1920, 514, 612) > 0.02f,
-            "R262b: paired split WIDE caps halfH<=0.78, centers car at (820,586.5), covers safeArea, feathers both edges");
+            "R262b: paired split WIDE caps halfH<=0.905, slides car within [820,975], reaches >=1330px, feathers both edges");
 
         // R262c: Normal Split (3904x1700) scales cleanly across WIDE < STANDARD < LARGE
         ClusterMapLayout.ClusterMapQuad normWide = ClusterMapLayout.computeClusterMapQuad(
@@ -22167,10 +22170,15 @@ public final class ProbeTests {
         float nwCarX = (1f + normWide.ndcLeft + normWide.anchorU * (normWide.ndcRight - normWide.ndcLeft)) * 960f;
         float nsCarX = (1f + normStd.ndcLeft + normStd.anchorU * (normStd.ndcRight - normStd.ndcLeft)) * 960f;
         float nlCarX = (1f + normLarge.ndcLeft + normLarge.anchorU * (normLarge.ndcRight - normLarge.ndcLeft)) * 960f;
-        ok(Math.abs(nwH - 0.72f) < 1e-3f && Math.abs(nsH - 0.84f) < 1e-3f && Math.abs(nlH - 1.00f) < 1e-3f
-                && Math.abs(psH - nsH) < 0.02f
-                && Math.abs(nwCarX - 820f) < 2f && Math.abs(nsCarX - 820f) < 2f && Math.abs(nlCarX - 820f) < 2f,
-            "R262c: WIDE/STANDARD/LARGE tiers match targets, stay car-centered, and eliminate split-toggle scale jump");
+        ok(nwH >= 0.72f - 1e-3f && nwH <= 0.76f
+                && Math.abs(nsH - 0.84f) < 1e-3f
+                && Math.abs(nlH - 1.00f) < 1e-3f
+                && nwH < nsH && nsH < nlH
+                && psH <= 0.965f
+                && nwCarX >= 818f && nwCarX <= 975f
+                && nsCarX >= 818f && nsCarX <= 975f
+                && nlCarX >= 818f && nlCarX <= 975f,
+            "R262c: WIDE/STANDARD/LARGE tiers stay ordered, bounded, and slide car within [818,975]");
 
         // R262d: non-inset full-canvas cluster remains full [-1, +1] with zero horizontal fade
         ClusterMapLayout.ClusterMapQuad fullCanvas = ClusterMapLayout.computeClusterMapQuad(
@@ -22180,6 +22188,365 @@ public final class ProbeTests {
                 && ClusterMapLayout.resolveClusterLeftFadeFrac(fullCanvas, 1920, 0, 1920) == 0f
                 && ClusterMapLayout.resolveClusterRightFadeFrac(fullCanvas, 1920, 0, 1920) == 0f,
             "R262d: non-inset full-canvas cluster keeps full coverage with zero fade");
+        runRound263Tests();
+    }
+
+    private static void runRound263Tests() {
+        // R263a (Item 1): 0x5204 multi-arrow lane highlighted angle from Amap frontLane
+        List<Iap2RouteGuidanceHelper.LaneInfo> r263Lanes = Iap2RouteGuidanceHelper.parseAmapLinkLaneArrays(
+            new int[] { 4, 0, 2 },
+            new int[] { 3, 255, 0 });
+        ok(r263Lanes.size() == 3
+                && r263Lanes.get(0).status == Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED
+                && Arrays.equals(r263Lanes.get(0).angles, new int[] { 0, 90 })
+                && r263Lanes.get(0).highlightedAngle == 90
+                && r263Lanes.get(1).status == Iap2RouteGuidanceHelper.LANE_STATUS_NOT_GOOD
+                && Arrays.equals(r263Lanes.get(1).angles, new int[] { 0 })
+                && r263Lanes.get(1).highlightedAngle == Iap2RouteGuidanceHelper.LaneInfo.NO_HIGHLIGHTED_ANGLE
+                && r263Lanes.get(2).status == Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED
+                && Arrays.equals(r263Lanes.get(2).angles, new int[] { 0, -90 })
+                && r263Lanes.get(2).highlightedAngle == 0,
+            "R263a: parseAmapLinkLaneArrays extracts exact frontCode highlightedAngle on multi-arrow lanes");
+
+        List<Iap2RouteGuidanceHelper.LaneInfo> ambigLanes = Iap2RouteGuidanceHelper.parseAmapLinkLaneArrays(
+            new int[] { 4 },
+            new int[] { 4 });
+        ok(ambigLanes.size() == 1
+                && ambigLanes.get(0).status == Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED
+                && ambigLanes.get(0).highlightedAngle == Iap2RouteGuidanceHelper.LaneInfo.NO_HIGHLIGHTED_ANGLE,
+            "R263a: ambiguous multi-arrow frontCode does not guess a highlightedAngle");
+
+        List<Iap2RouteGuidanceHelper.LaneInfo> mismatchSingle = Iap2RouteGuidanceHelper.parseAmapLinkLaneArrays(
+            new int[] { 0 },
+            new int[] { 3 });
+        ok(mismatchSingle.size() == 1
+                && mismatchSingle.get(0).highlightedAngle == 0,
+            "R263a: single-arrow preferred lane falls back to its sole angle when frontCode disagrees");
+
+        List<Iap2RouteGuidanceHelper.LaneInfo> compatSingle = Collections.singletonList(
+            new Iap2RouteGuidanceHelper.LaneInfo(0, new int[] { 90 }, Iap2RouteGuidanceHelper.LANE_STATUS_PREFERRED));
+        byte[] compatLanePayload = Iap2RouteGuidanceHelper.buildLaneGuidanceUpdateControlPayload(1, 0, compatSingle, "");
+        List<byte[]> compatGroups = new ArrayList<>();
+        for (int pos = 6; pos <= compatLanePayload.length - 4; ) {
+            int len = ((compatLanePayload[pos] & 0xFF) << 8) | (compatLanePayload[pos + 1] & 0xFF);
+            int id = ((compatLanePayload[pos + 2] & 0xFF) << 8) | (compatLanePayload[pos + 3] & 0xFF);
+            if (len < 4 || pos + len > compatLanePayload.length) break;
+            if (id == 0x0002) compatGroups.add(Arrays.copyOfRange(compatLanePayload, pos + 4, pos + len));
+            pos += len;
+        }
+        Integer compatHl = null;
+        if (compatGroups.size() == 1) {
+            byte[] g = compatGroups.get(0);
+            for (int pos = 0; pos <= g.length - 4; ) {
+                int len = ((g[pos] & 0xFF) << 8) | (g[pos + 1] & 0xFF);
+                int id = ((g[pos + 2] & 0xFF) << 8) | (g[pos + 3] & 0xFF);
+                if (len < 4 || pos + len > g.length) break;
+                if (id == 0x0003 && len == 6) {
+                    compatHl = (int) (short) (((g[pos + 4] & 0xFF) << 8) | (g[pos + 5] & 0xFF));
+                }
+                pos += len;
+            }
+        }
+        ok(compatHl != null && compatHl == 90,
+            "R263a: 3-arg LaneInfo constructor preserves highlightedAngle TLV 0x0003 emission");
+
+        byte[] lanePayload = Iap2RouteGuidanceHelper.buildLaneGuidanceUpdateControlPayload(1, 0, r263Lanes, "前方右转");
+        List<byte[]> laneGroups = new ArrayList<>();
+        for (int pos = 6; pos <= lanePayload.length - 4; ) {
+            int len = ((lanePayload[pos] & 0xFF) << 8) | (lanePayload[pos + 1] & 0xFF);
+            int id = ((lanePayload[pos + 2] & 0xFF) << 8) | (lanePayload[pos + 3] & 0xFF);
+            if (len < 4 || pos + len > lanePayload.length) break;
+            if (id == 0x0002) laneGroups.add(Arrays.copyOfRange(lanePayload, pos + 4, pos + len));
+            pos += len;
+        }
+        ok(laneGroups.size() == 3, "R263a: 0x5204 contains 3 lane info groups");
+        int[] expectedHl = { 90, Integer.MIN_VALUE, 0 };
+        for (int li = 0; li < 3; li++) {
+            byte[] g = laneGroups.get(li);
+            List<Integer> anglesFound = new ArrayList<>();
+            Integer hlFound = null;
+            for (int pos = 0; pos <= g.length - 4; ) {
+                int len = ((g[pos] & 0xFF) << 8) | (g[pos + 1] & 0xFF);
+                int id = ((g[pos + 2] & 0xFF) << 8) | (g[pos + 3] & 0xFF);
+                if (len < 4 || pos + len > g.length) break;
+                if (id == 0x0002 && len == 6) {
+                    anglesFound.add((int) (short) (((g[pos + 4] & 0xFF) << 8) | (g[pos + 5] & 0xFF)));
+                } else if (id == 0x0003 && len == 6) {
+                    hlFound = (int) (short) (((g[pos + 4] & 0xFF) << 8) | (g[pos + 5] & 0xFF));
+                }
+                pos += len;
+            }
+            if (li == 0) {
+                ok(anglesFound.equals(Arrays.asList(0, 90)) && hlFound != null && hlFound == expectedHl[0],
+                    "R263a: lane 0 encodes angles [0,90] and highlightedAngle TLV 0x0003=90");
+            } else if (li == 1) {
+                ok(anglesFound.equals(Collections.singletonList(0)) && hlFound == null,
+                    "R263a: non-preferred lane 1 omits highlightedAngle TLV 0x0003");
+            } else {
+                ok(anglesFound.equals(Arrays.asList(0, -90)) && hlFound != null && hlFound == expectedHl[2],
+                    "R263a: lane 2 encodes angles [0,-90] and highlightedAngle TLV 0x0003=0");
+            }
+        }
+
+        // R263b (Item 2): Iap2CallStateHelper + Iap2OverAirPlayBridge 0x4154/0x4155/0x4156
+        Iap2CallStateHelper.CallStateSnapshot ringSnap = new Iap2CallStateHelper.CallStateSnapshot(
+            "cb-call-42", "", "", Iap2CallStateHelper.STATUS_RINGING, Iap2CallStateHelper.DIRECTION_INCOMING);
+        byte[] callCtrl = Iap2CallStateHelper.buildCallStateUpdateControlPayload(ringSnap);
+        int callHdrMsgId = ((callCtrl[4] & 0xFF) << 8) | (callCtrl[5] & 0xFF);
+        int statusTlvLen = -1;
+        int statusVal = -1;
+        int dirVal = -1;
+        String displayNameVal = null;
+        String remoteIdVal = null;
+        String uuidVal = null;
+        for (int pos = 6; pos <= callCtrl.length - 4; ) {
+            int len = ((callCtrl[pos] & 0xFF) << 8) | (callCtrl[pos + 1] & 0xFF);
+            int id = ((callCtrl[pos + 2] & 0xFF) << 8) | (callCtrl[pos + 3] & 0xFF);
+            if (len < 4 || pos + len > callCtrl.length) break;
+            if (id == Iap2CallStateHelper.TLV_STATUS) {
+                statusTlvLen = len;
+                if (len == 5) statusVal = callCtrl[pos + 4] & 0xFF;
+            } else if (id == Iap2CallStateHelper.TLV_DIRECTION && len == 5) {
+                dirVal = callCtrl[pos + 4] & 0xFF;
+            } else if (id == Iap2CallStateHelper.TLV_DISPLAY_NAME && len > 4) {
+                displayNameVal = new String(callCtrl, pos + 4, len - 5, StandardCharsets.UTF_8);
+            } else if (id == Iap2CallStateHelper.TLV_REMOTE_ID && len > 4) {
+                remoteIdVal = new String(callCtrl, pos + 4, len - 5, StandardCharsets.UTF_8);
+            } else if (id == Iap2CallStateHelper.TLV_CALL_UUID && len > 4) {
+                uuidVal = new String(callCtrl, pos + 4, len - 5, StandardCharsets.UTF_8);
+            }
+            pos += len;
+        }
+        ok((callCtrl[0] & 0xFF) == 0x40 && (callCtrl[1] & 0xFF) == 0x40
+                && callHdrMsgId == Iap2CallStateHelper.MSG_CALL_STATE_UPDATE
+                && statusTlvLen == 5 && statusVal == Iap2CallStateHelper.STATUS_RINGING
+                && dirVal == Iap2CallStateHelper.DIRECTION_INCOMING
+                && Iap2CallStateHelper.DEFAULT_DISPLAY_NAME.equals(displayNameVal)
+                && Iap2CallStateHelper.DEFAULT_REMOTE_ID.equals(remoteIdVal)
+                && "cb-call-42".equals(uuidVal),
+            "R263b: 0x4155 CallStateUpdate encodes valid header, 1B Status TLV, Direction, CallUUID, and privacy-safe defaults");
+
+        Iap2OverAirPlayBridge csBridge = new Iap2OverAirPlayBridge(PairingProbe.DEFAULT_PERSISTENT_PAIRING_ID);
+        ProbeSession.Log csLog = (s, d) -> {};
+        csBridge.onInboundPayload(hex("4040000e1d010008000012345678"), csLog);
+        while (csBridge.pollOutbound() != null) {}
+        csBridge.onInboundPayload(hex("40400006aa01"), csLog);
+        while (csBridge.pollOutbound() != null) {}
+        csBridge.onInboundPayload(hex("40400006aa03"), csLog);
+        while (csBridge.pollOutbound() != null) {}
+        ok(!csBridge.isCallStateSubscribed() && !csBridge.pushCallStateUpdate(ringSnap, csLog)
+                && csBridge.pendingOutboundCount() == 0,
+            "R263b: CallStateUpdate suppressed before 0x4154 subscription");
+        csBridge.onInboundPayload(hex("404000064154"), csLog);
+        ok(csBridge.isCallStateSubscribed(), "R263b: 0x4154 StartCallStateUpdates enables subscription");
+        Iap2CallStateHelper.CallStateSnapshot activeSnap = new Iap2CallStateHelper.CallStateSnapshot(
+            "cb-call-42", "CarBridge", "CarBridge 通话",
+            Iap2CallStateHelper.STATUS_ACTIVE, Iap2CallStateHelper.DIRECTION_UNKNOWN);
+        Iap2CallStateHelper.CallStateSnapshot discSnap = new Iap2CallStateHelper.CallStateSnapshot(
+            "cb-call-42", "CarBridge", "CarBridge 通话",
+            Iap2CallStateHelper.STATUS_DISCONNECTED, Iap2CallStateHelper.DIRECTION_UNKNOWN);
+        ok(csBridge.pushCallStateUpdate(ringSnap, csLog)
+                && !csBridge.pushCallStateUpdate(ringSnap, csLog)
+                && csBridge.pushCallStateUpdate(activeSnap, csLog)
+                && csBridge.pushCallStateUpdate(discSnap, csLog)
+                && csBridge.pendingOutboundCount() == 3,
+            "R263b: CallStateUpdate emits RINGING/ACTIVE/DISCONNECTED and deduplicates repeated RINGING");
+        int[] expectedStatuses = {
+            Iap2CallStateHelper.STATUS_RINGING,
+            Iap2CallStateHelper.STATUS_ACTIVE,
+            Iap2CallStateHelper.STATUS_DISCONNECTED
+        };
+        for (int si = 0; si < 3; si++) {
+            byte[] outMsg = csBridge.pollOutbound();
+            int mid = outMsg != null && outMsg.length >= 6 ? (((outMsg[4] & 0xFF) << 8) | (outMsg[5] & 0xFF)) : -1;
+            int stLen = -1;
+            int stByte = -1;
+            for (int pos = 6; outMsg != null && pos <= outMsg.length - 4; ) {
+                int len = ((outMsg[pos] & 0xFF) << 8) | (outMsg[pos + 1] & 0xFF);
+                int id = ((outMsg[pos + 2] & 0xFF) << 8) | (outMsg[pos + 3] & 0xFF);
+                if (len < 4 || pos + len > outMsg.length) break;
+                if (id == Iap2CallStateHelper.TLV_STATUS) {
+                    stLen = len;
+                    if (len == 5) stByte = outMsg[pos + 4] & 0xFF;
+                }
+                pos += len;
+            }
+            ok(mid == Iap2CallStateHelper.MSG_CALL_STATE_UPDATE && stLen == 5 && stByte == expectedStatuses[si],
+                "R263b: queued 0x4155 #" + si + " carries non-empty 1B status=" + expectedStatuses[si]);
+        }
+        csBridge.onInboundPayload(hex("404000064156"), csLog);
+        ok(!csBridge.isCallStateSubscribed() && !csBridge.pushCallStateUpdate(activeSnap, csLog),
+            "R263b: 0x4156 StopCallStateUpdates unsubscribes cleanly");
+
+        // R263c (Item 2): Telephony HID Usage Page 0x0B (bitfield + array + CarPlayHidDecoder)
+        byte[] telBitDesc = hex(
+            "050b" + // Usage Page (Telephony Device)
+            "0901" + // Usage (Phone)
+            "a101" + // Collection (Application)
+            "0920" + // Usage (Hook Switch)
+            "0926" + // Usage (Drop)
+            "092f" + // Usage (Phone Mute)
+            "1500" + // Logical Min (0)
+            "2501" + // Logical Max (1)
+            "7501" + // Report Size (1)
+            "9503" + // Report Count (3)
+            "8102" + // Input (Data, Var, Abs)
+            "7505" + // Report Size (5)
+            "9501" + // Report Count (1)
+            "8103" + // Input (Const, Var, Abs)
+            "c0"     // End Collection
+        );
+        Iap2MediaHidHelper.ConsumerReportMap telBitMap = Iap2MediaHidHelper.parseConsumerDescriptor(telBitDesc);
+        String telDescStr = telBitMap.describeBindings();
+        ok(telBitMap.hasBindings()
+                && telDescStr.contains("PHONE_HOOK_SWITCH@b0")
+                && telDescStr.contains("PHONE_DROP@b1")
+                && telDescStr.contains("PHONE_MUTE@b2"),
+            "R263c: parseConsumerDescriptor binds Telephony 0x0B bitfield usages");
+
+        Iap2MediaHidHelper.SessionState hidState = new Iap2MediaHidHelper.SessionState();
+        java.io.ByteArrayOutputStream startHid = new java.io.ByteArrayOutputStream();
+        // TLV 0 (compId=7), TLV 4 (descriptor)
+        startHid.writeBytes(new byte[] { 0x40, 0x40, 0x00, 0x00, 0x68, 0x00 });
+        startHid.writeBytes(new byte[] { 0x00, 0x06, 0x00, 0x00, 0x00, 0x07 });
+        int descTlvLen = 4 + telBitDesc.length;
+        startHid.writeBytes(new byte[] { (byte) (descTlvLen >> 8), (byte) descTlvLen, 0x00, 0x04 });
+        startHid.write(telBitDesc, 0, telBitDesc.length);
+        byte[] shBytes = startHid.toByteArray();
+        shBytes[2] = (byte) (shBytes.length >> 8);
+        shBytes[3] = (byte) shBytes.length;
+        hidState.onStartHid(shBytes, 0, shBytes.length);
+
+        java.io.ByteArrayOutputStream repHid = new java.io.ByteArrayOutputStream();
+        repHid.writeBytes(new byte[] { 0x40, 0x40, 0x00, 0x0F, 0x68, 0x02 });
+        repHid.writeBytes(new byte[] { 0x00, 0x06, 0x00, 0x00, 0x00, 0x07 });
+        repHid.writeBytes(new byte[] { 0x00, 0x05, 0x00, 0x01, 0x01 });
+        byte[] rHook = repHid.toByteArray();
+        Iap2MediaHidHelper.HidReportResult res1 = hidState.onAccessoryHidReport(rHook, 0, rHook.length);
+        Iap2MediaHidHelper.HidReportResult resRepeat = hidState.onAccessoryHidReport(rHook, 0, rHook.length);
+        rHook[rHook.length - 1] = 0x02;
+        Iap2MediaHidHelper.HidReportResult resDrop = hidState.onAccessoryHidReport(rHook, 0, rHook.length);
+        rHook[rHook.length - 1] = 0x04;
+        Iap2MediaHidHelper.HidReportResult resMute = hidState.onAccessoryHidReport(rHook, 0, rHook.length);
+        ok(res1.risingActions.equals(Collections.singletonList(Iap2MediaHidHelper.ConsumerAction.PHONE_HOOK_SWITCH))
+                && resRepeat.risingActions.isEmpty()
+                && resDrop.risingActions.equals(Collections.singletonList(Iap2MediaHidHelper.ConsumerAction.PHONE_DROP))
+                && resMute.risingActions.equals(Collections.singletonList(Iap2MediaHidHelper.ConsumerAction.PHONE_MUTE)),
+            "R263c: Telephony HID rising-edge detection fires once per press and suppresses held repeats");
+
+        byte[] telArrDesc = hex(
+            "050b0901a101190029ff150026ff00750895018100c0"
+        );
+        Iap2MediaHidHelper.ConsumerReportMap telArrMap = Iap2MediaHidHelper.parseConsumerDescriptor(telArrDesc);
+        ok(telArrMap.decodeReport(new byte[] { 0x20 }).contains(Iap2MediaHidHelper.ConsumerAction.PHONE_HOOK_SWITCH)
+                && telArrMap.decodeReport(new byte[] { 0x26 }).contains(Iap2MediaHidHelper.ConsumerAction.PHONE_DROP)
+                && telArrMap.decodeReport(new byte[] { 0x2F }).contains(Iap2MediaHidHelper.ConsumerAction.PHONE_MUTE),
+            "R263c: Telephony 0x0B array descriptor decodes Hook Switch, Drop, and Phone Mute");
+
+        CarPlayHidDecoder.HidDeviceInfo telInfo = CarPlayHidDecoder.parseDevice(
+            "tel-uuid-1", "Telephony", "", 0, 0x0001, telBitDesc);
+        CarPlayHidDecoder hidDecoder = new CarPlayHidDecoder();
+        hidDecoder.registerDevices(Collections.singletonList(telInfo));
+        CarPlayHidDecoder.DecodedReport telDecoded = hidDecoder.decode("tel-uuid-1", new byte[] { 0x01 });
+        ok("telephony".equals(telInfo.kind) && "telephony".equals(telDecoded.kind) && telDecoded.buttonsMask == 0x01,
+            "R263c: CarPlayHidDecoder classifies Usage Page 0x0B descriptor as telephony and decodes 1B reports");
+
+        // R263d (Item 2): Multi-call PostCallRestore tracking + stuck-call watchdog
+        PostCallRestore pcr = new PostCallRestore();
+        pcr.onCallStateChanged("call-1", true, 1000L);
+        ok(pcr.hasActiveCalls() && pcr.activeCallCount() == 1,
+            "R263d: first active call increments count to 1");
+        pcr.onCallStateChanged("call-2", true, 2000L);
+        ok(pcr.activeCallCount() == 2,
+            "R263d: second concurrent call increments count to 2");
+        pcr.onCallStateChanged("call-2", false, 3000L);
+        ok(pcr.hasActiveCalls() && pcr.activeCallCount() == 1,
+            "R263d: ending second call keeps call-1 active without premature restore");
+        pcr.onCallStateChanged("call-1", false, 4000L);
+        ok(!pcr.hasActiveCalls() && pcr.activeCallCount() == 0,
+            "R263d: ending final call clears hasActiveCalls");
+        pcr.onCallStateChanged("call-3", true, 1000L);
+        ok(!pcr.isStuckCall(5000L, 10_000L) && pcr.isStuckCall(12_000L, 10_000L),
+            "R263d: stuck-call watchdog triggers strictly after timeout");
+        pcr.clearActiveCalls();
+        ok(!pcr.hasActiveCalls() && pcr.activeCallCount() == 0,
+            "R263d: clearActiveCalls resets multi-call state");
+
+        // R263e (Item 3): AirPlay interop oem:back non-destructive guard
+        ok(!StreamSetupProbe.shouldSendRequestedUiContext("oem:back", null, 0L, 1L)
+                && !StreamSetupProbe.shouldSendRequestedUiContext("OEM:BACK", null, 0L, 1L)
+                && StreamSetupProbe.shouldSendRequestedUiContext("maps:", null, 0L, 1L)
+                && StreamSetupProbe.shouldSendRequestedUiContext("music:", null, 0L, 1L),
+            "R263e: shouldSendRequestedUiContext ignores oem:back while allowing maps: and music:");
+        ok(EventChannelListener.shouldIgnoreRequestedUiUrl("oem:back")
+                && EventChannelListener.shouldIgnoreRequestedUiUrl("  OEM:BACK  ")
+                && !EventChannelListener.shouldIgnoreRequestedUiUrl("maps:")
+                && !EventChannelListener.shouldIgnoreRequestedUiUrl(null),
+            "R263e: EventChannelListener recognizes oem:back as non-destructive short BACK");
+        runRound264Tests();
+    }
+
+    private static void runRound264Tests() {
+        // R264a: wing-fill cap helpers & fullscreen 4096x1248 stays dead-center at halfH=0.72
+        ok(Math.abs(ClusterMapLayout.resolveClusterWingFillCapHalfH(ClusterMapLayout.CLUSTER_ZOOM_WIDE) - 0.90f) < 1e-4f
+                && Math.abs(ClusterMapLayout.resolveClusterWingFillCapHalfH(ClusterMapLayout.CLUSTER_ZOOM_STANDARD) - 0.96f) < 1e-4f
+                && Math.abs(ClusterMapLayout.resolveClusterWingFillCapHalfH(ClusterMapLayout.CLUSTER_ZOOM_LARGE) - 1.08f) < 1e-4f,
+            "R264a: wing-fill cap helpers match 0.90 / 0.96 / 1.08");
+        ClusterMapLayout.ClusterMapQuad fsWide = ClusterMapLayout.computeClusterMapQuad(
+            4096, 1248, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, false, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        float fsHalfH = (fsWide.ndcTop - fsWide.ndcBottom) * 0.5f;
+        float fsCarX = (1f + fsWide.ndcLeft + fsWide.anchorU * (fsWide.ndcRight - fsWide.ndcLeft)) * 960f;
+        float fsRightPx = (fsWide.ndcRight + 1f) * 960f;
+        ok(Math.abs(fsHalfH - 0.72f) < 1e-3f && Math.abs(fsCarX - 820f) < 2f && fsRightPx >= 1493f,
+            "R264a: fullscreen 4096x1248 WIDE stays dead-center at 820px and covers >=1493px");
+
+        // R264b: normal split 3904x1700 WIDE/STANDARD fill to 1493px via bounded sliding; LARGE stays centered
+        ClusterMapLayout.ClusterMapQuad nsWide = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        float nswH = (nsWide.ndcTop - nsWide.ndcBottom) * 0.5f;
+        float nswCarX = (1f + nsWide.ndcLeft + nsWide.anchorU * (nsWide.ndcRight - nsWide.ndcLeft)) * 960f;
+        float nswLeftPx = (nsWide.ndcLeft + 1f) * 960f;
+        float nswRightPx = (nsWide.ndcRight + 1f) * 960f;
+        ok(nswH <= 0.75f && nswRightPx >= 1492f && nswLeftPx <= 0f
+                && nswCarX >= 820f && nswCarX <= 975f,
+            "R264b: norm split 3904x1700 WIDE fills to 1493px with left<=0 at halfH<=0.75");
+        ClusterMapLayout.ClusterMapQuad nsStd = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_STANDARD);
+        float nssRightPx = (nsStd.ndcRight + 1f) * 960f;
+        float nssCarX = (1f + nsStd.ndcLeft + nsStd.anchorU * (nsStd.ndcRight - nsStd.ndcLeft)) * 960f;
+        ClusterMapLayout.ClusterMapQuad nsLarge = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_LARGE);
+        float nslCarX = (1f + nsLarge.ndcLeft + nsLarge.anchorU * (nsLarge.ndcRight - nsLarge.ndcLeft)) * 960f;
+        ok(nssRightPx >= 1492f && Math.abs(nssCarX - 903f) < 5f && Math.abs(nslCarX - 820f) < 2f,
+            "R264b: norm split STANDARD slides car to ~903px to fill 1493px; LARGE stays centered at 820px");
+
+        // R264c: dual-app 3086x2056 WIDE caps at ~0.90, slides car to 75% (973px), reaches >=1335px
+        ClusterMapLayout.ClusterMapQuad daWide = ClusterMapLayout.computeClusterMapQuad(
+            3086, 2056, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        float dawH = (daWide.ndcTop - daWide.ndcBottom) * 0.5f;
+        float dawCarX = (1f + daWide.ndcLeft + daWide.anchorU * (daWide.ndcRight - daWide.ndcLeft)) * 960f;
+        float dawLeftPx = (daWide.ndcLeft + 1f) * 960f;
+        float dawRightPx = (daWide.ndcRight + 1f) * 960f;
+        ok(Math.abs(dawH - 0.90f) < 0.005f && Math.abs(dawCarX - 973f) < 2f
+                && dawRightPx >= 1335f && dawLeftPx <= 514f,
+            "R264c: dual-app 3086x2056 WIDE caps halfH at 0.90, slides car to 973px, reaches >=1335px");
+
+        // R264d: edge-aligned ambient backdrop UV matches foreground quad edges exactly
+        float[] bgUv = ClusterMapLayout.computeClusterAmbientBackdropUv(daWide);
+        float spanX = daWide.ndcRight - daWide.ndcLeft;
+        float tLeft = (daWide.ndcLeft + 1f) / 2f;
+        float tRight = (daWide.ndcRight + 1f) / 2f;
+        float uAtQuadLeft = bgUv[0] + tLeft * (bgUv[1] - bgUv[0]);
+        float uAtQuadRight = bgUv[0] + tRight * (bgUv[1] - bgUv[0]);
+        float[] fallbackUv = ClusterMapLayout.computeClusterAmbientBackdropUv(null);
+        ok(spanX > 0.1f && Math.abs(uAtQuadLeft) < 1e-4f && Math.abs(uAtQuadRight - 1f) < 1e-4f
+                && Arrays.equals(fallbackUv, new float[] { 0f, 1f, 0f, 1f }),
+            "R264d: ambient backdrop UV aligns u=0 and u=1 exactly with foreground quad edges");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

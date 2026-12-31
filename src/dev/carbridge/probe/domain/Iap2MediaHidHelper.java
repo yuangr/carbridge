@@ -37,6 +37,7 @@ public final class Iap2MediaHidHelper {
     public static final int MSG_STOP_HID = 0x6803;
 
     private static final int USAGE_PAGE_CONSUMER = 0x0C;
+    public static final int USAGE_PAGE_TELEPHONY = 0x0B;
     private static final int MAX_UTF8_FIELD_BYTES = 128;
 
     private Iap2MediaHidHelper() {}
@@ -50,7 +51,10 @@ public final class Iap2MediaHidHelper {
         MUTE,
         VOLUME_UP,
         VOLUME_DOWN,
-        VOICE_ASSIST
+        VOICE_ASSIST,
+        PHONE_HOOK_SWITCH,
+        PHONE_DROP,
+        PHONE_MUTE
     }
 
     public static final class NowPlayingInfo {
@@ -164,13 +168,19 @@ public final class Iap2MediaHidHelper {
         public final int reportSizeBits;
         public final int usageMin;
         public final int usageMax;
+        public final int usagePage;
 
         ArrayField(int reportId, int bitOffset, int reportSizeBits, int usageMin, int usageMax) {
+            this(reportId, bitOffset, reportSizeBits, usageMin, usageMax, USAGE_PAGE_CONSUMER);
+        }
+
+        ArrayField(int reportId, int bitOffset, int reportSizeBits, int usageMin, int usageMax, int usagePage) {
             this.reportId = reportId;
             this.bitOffset = bitOffset;
             this.reportSizeBits = reportSizeBits;
             this.usageMin = usageMin;
             this.usageMax = usageMax;
+            this.usagePage = usagePage;
         }
     }
 
@@ -228,7 +238,7 @@ public final class Iap2MediaHidHelper {
                 if (rawVal <= 0) {
                     continue;
                 }
-                ConsumerAction act = mapConsumerUsage(rawVal);
+                ConsumerAction act = mapUsageForPage(af.usagePage, rawVal);
                 if (act != null && (af.usageMax < 0 || (rawVal >= af.usageMin && rawVal <= af.usageMax))) {
                     out.add(act);
                 }
@@ -451,7 +461,9 @@ public final class Iap2MediaHidHelper {
                     int curBitOffset = bitOffsetsByReportId.getOrDefault(reportId, 0);
                     boolean isConstant = (val & 0x01) != 0;
                     boolean isVariable = (val & 0x02) != 0;
-                    if (!isConstant && usagePage == USAGE_PAGE_CONSUMER && reportSize > 0 && reportCount > 0) {
+                    if (!isConstant
+                            && (usagePage == USAGE_PAGE_CONSUMER || usagePage == USAGE_PAGE_TELEPHONY)
+                            && reportSize > 0 && reportCount > 0) {
                         if (isVariable) {
                             for (int idx = 0; idx < reportCount; idx++) {
                                 int usage = -1;
@@ -460,7 +472,7 @@ public final class Iap2MediaHidHelper {
                                 } else if (usageMin >= 0 && usageMax >= usageMin) {
                                     usage = Math.min(usageMin + idx, usageMax);
                                 }
-                                ConsumerAction act = mapConsumerUsage(usage);
+                                ConsumerAction act = mapUsageForPage(usagePage, usage);
                                 if (act != null && reportSize == 1) {
                                     bitBindings.add(new BitBinding(reportId, curBitOffset + idx, act));
                                 }
@@ -468,7 +480,8 @@ public final class Iap2MediaHidHelper {
                         } else if (reportSize == 8 || reportSize == 16) {
                             for (int idx = 0; idx < reportCount; idx++) {
                                 arrayFields.add(new ArrayField(
-                                    reportId, curBitOffset + (idx * reportSize), reportSize, usageMin, usageMax));
+                                    reportId, curBitOffset + (idx * reportSize), reportSize,
+                                    usageMin, usageMax, usagePage));
                             }
                         }
                     }
@@ -481,6 +494,25 @@ public final class Iap2MediaHidHelper {
             }
         }
         return new ConsumerReportMap(usesReportId, bitBindings, arrayFields);
+    }
+
+    public static ConsumerAction mapUsageForPage(int usagePage, int usage) {
+        if (usagePage == USAGE_PAGE_TELEPHONY) {
+            return mapTelephonyUsage(usage);
+        }
+        if (usagePage == USAGE_PAGE_CONSUMER) {
+            return mapConsumerUsage(usage);
+        }
+        return null;
+    }
+
+    public static ConsumerAction mapTelephonyUsage(int usage) {
+        switch (usage) {
+            case 0x20: return ConsumerAction.PHONE_HOOK_SWITCH;
+            case 0x26: return ConsumerAction.PHONE_DROP;
+            case 0x2F: return ConsumerAction.PHONE_MUTE;
+            default: return null;
+        }
     }
 
     public static ConsumerAction mapConsumerUsage(int usage) {
