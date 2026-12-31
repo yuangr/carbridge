@@ -233,6 +233,7 @@ public final class InfoDescriptorParser {
         public final int lowLatencyMainAudioLatencyMs;
         public final long alertAudioOutputFormats;
         public final int alertAudioLatencyMs;
+        public final boolean initialMainScreenHeldByAccessory;
 
         public DisplayDescriptor(
                 String uuid,
@@ -504,6 +505,42 @@ public final class InfoDescriptorParser {
                 int lowLatencyMainAudioLatencyMs,
                 long alertAudioOutputFormats,
                 int alertAudioLatencyMs) {
+            this(uuid, widthPixels, heightPixels, maxFps, safeAreaWidth, safeAreaHeight,
+                safeAreaOriginX, safeAreaOriginY, bluetoothId, hidDevices, supportsMainHighAudioAac48k,
+                nightMode, altDisplay, supportsNavAudioType101, navAudioOutputFormats,
+                headunitModel, headunitManufacturer, sourceVersion, micStreamSpec, telephonyStreamSpec,
+                keepAliveSendStatsAsBody, mainHighAudioLatencyMs, lowLatencyMainAudioOutputFormats,
+                lowLatencyMainAudioLatencyMs, alertAudioOutputFormats, alertAudioLatencyMs, false);
+        }
+
+        public DisplayDescriptor(
+                String uuid,
+                int widthPixels,
+                int heightPixels,
+                int maxFps,
+                int safeAreaWidth,
+                int safeAreaHeight,
+                int safeAreaOriginX,
+                int safeAreaOriginY,
+                String bluetoothId,
+                java.util.List<CarPlayHidDecoder.HidDeviceInfo> hidDevices,
+                boolean supportsMainHighAudioAac48k,
+                boolean nightMode,
+                AltDisplayDescriptor altDisplay,
+                boolean supportsNavAudioType101,
+                long navAudioOutputFormats,
+                String headunitModel,
+                String headunitManufacturer,
+                String sourceVersion,
+                CarPlayMicProtocol.MicStreamSpec micStreamSpec,
+                CarPlayTelephonyProtocol.TelephonyStreamSpec telephonyStreamSpec,
+                boolean keepAliveSendStatsAsBody,
+                int mainHighAudioLatencyMs,
+                long lowLatencyMainAudioOutputFormats,
+                int lowLatencyMainAudioLatencyMs,
+                long alertAudioOutputFormats,
+                int alertAudioLatencyMs,
+                boolean initialMainScreenHeldByAccessory) {
             this.uuid = uuid;
             this.widthPixels = widthPixels;
             this.heightPixels = heightPixels;
@@ -532,7 +569,52 @@ public final class InfoDescriptorParser {
             this.lowLatencyMainAudioLatencyMs = lowLatencyMainAudioLatencyMs;
             this.alertAudioOutputFormats = alertAudioOutputFormats;
             this.alertAudioLatencyMs = alertAudioLatencyMs;
+            this.initialMainScreenHeldByAccessory = initialMainScreenHeldByAccessory;
         }
+    }
+
+    public static boolean isInitialMainScreenHeldByAccessory(Map<String, Object> dict) {
+        if (dict == null) return false;
+        Object modesObj = dict.get("modes");
+        if (modesObj instanceof Map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> modes = (Map<String, Object>) modesObj;
+            if (isMainScreenHeldByResourceList(modes.get("resources"))) {
+                return true;
+            }
+            Object screenObj = modes.get("screen");
+            if (screenObj instanceof Map) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> screen = (Map<String, Object>) screenObj;
+                if (isAccessoryHoldEntry(screen)) {
+                    return true;
+                }
+            }
+        }
+        return isMainScreenHeldByResourceList(dict.get("resources"));
+    }
+
+    private static boolean isMainScreenHeldByResourceList(Object resObj) {
+        if (!(resObj instanceof List)) return false;
+        for (Object item : (List<?>) resObj) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) item;
+            Long resId = BinaryPlistReader.getLong(m, "resourceID");
+            if (resId != null && resId.intValue() == 1 && isAccessoryHoldEntry(m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAccessoryHoldEntry(Map<String, Object> m) {
+        Long entity = BinaryPlistReader.getLong(m, "entity");
+        if (entity != null && entity.intValue() == 2) {
+            return true;
+        }
+        Long tt = BinaryPlistReader.getLong(m, "transferType");
+        return tt != null && (tt.intValue() == 3 || tt.intValue() == 1);
     }
 
     public static String parseInfoBody(byte[] body, ProbeSession.Log log) {
@@ -780,7 +862,7 @@ public final class InfoDescriptorParser {
                     parsedNightMode, parsedAltDisplay, supportsNavAudioType101, navAudioOutputFormats,
                     parsedModel, parsedManufacturer, parsedSourceVersion, parsedMicSpec, parsedTelephonySpec,
                     keepAliveStats, mainHighLatencyMs, lowLatencyMainOutFmt, lowLatencyMainLatMs,
-                    alertOutFmt, alertLatMs);
+                    alertOutFmt, alertLatMs, isInitialMainScreenHeldByAccessory(dict));
             } else {
                 log.event("AIRPLAY_PLIST_PARSED", "format=bplist length=" + body.length + "；检测到苹果二进制 Plist 但结构异常");
             }
@@ -1259,7 +1341,28 @@ public final class InfoDescriptorParser {
                     java.util.Collections.sort(sk);
                     sb.append(" modes.").append(k).append("_keys=").append(sk);
                 } else if (v instanceof List) {
-                    sb.append(" modes.").append(k).append("_count=").append(((List<?>) v).size());
+                    List<?> list = (List<?>) v;
+                    sb.append(" modes.").append(k).append("_count=").append(list.size());
+                    if ("resources".equals(k) && !list.isEmpty()) {
+                        sb.append(" modes.res=[");
+                        int appended = 0;
+                        for (Object item : list) {
+                            if (!(item instanceof Map)) continue;
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> rm = (Map<String, Object>) item;
+                            if (appended > 0) sb.append(',');
+                            Long id = BinaryPlistReader.getLong(rm, "resourceID");
+                            Long tt = BinaryPlistReader.getLong(rm, "transferType");
+                            Long ent = BinaryPlistReader.getLong(rm, "entity");
+                            Long unb = BinaryPlistReader.getLong(rm, "unborrowConstraint");
+                            sb.append(id != null ? id : "?");
+                            if (tt != null) sb.append(":tt=").append(tt);
+                            if (ent != null) sb.append(":ent=").append(ent);
+                            if (unb != null) sb.append(":unb=").append(unb);
+                            appended++;
+                        }
+                        sb.append(']');
+                    }
                 }
             }
         } else if (modesObj instanceof List) {

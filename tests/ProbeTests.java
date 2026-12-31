@@ -21896,6 +21896,137 @@ public final class ProbeTests {
                 && AudioStreamCoordinator.shouldClaimMainAudioForTurnByTurn(true, false)
                 && !AudioStreamCoordinator.shouldClaimMainAudioForTurnByTurn(false, false),
             "R258: TBT modesChanged preserves car mainAudio ownership when borrowed");
+        runRound259Tests();
+    }
+
+    private static void runRound259Tests() {
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + ":" + detail);
+
+        // R259a: /info modes.resources initial screen-hold detection
+        Map<String, Object> borrowScreen = new LinkedHashMap<>();
+        borrowScreen.put("resourceID", 1L);
+        borrowScreen.put("transferType", 3L);
+        borrowScreen.put("unborrowConstraint", 1000L);
+        Map<String, Object> borrowModes = new LinkedHashMap<>();
+        borrowModes.put("resources", Collections.singletonList(borrowScreen));
+        Map<String, Object> infoBorrow = new LinkedHashMap<>();
+        infoBorrow.put("modes", borrowModes);
+        infoBorrow.put("displays", Collections.singletonList(new LinkedHashMap<String, Object>() {{
+            put("uuid", "MAIN-UUID-1");
+            put("widthPixels", 2736L);
+            put("heightPixels", 800L);
+            put("maxFPS", 60L);
+        }}));
+        ok(InfoDescriptorParser.isInitialMainScreenHeldByAccessory(infoBorrow),
+            "R259a: detects modes.resources mainScreen transferType=3 borrow");
+
+        Map<String, Object> entityAcc = new LinkedHashMap<>();
+        entityAcc.put("resourceID", 1L);
+        entityAcc.put("entity", 2L);
+        ok(InfoDescriptorParser.isInitialMainScreenHeldByAccessory(
+                Collections.singletonMap("modes", Collections.singletonMap("resources", Collections.singletonList(entityAcc)))),
+            "R259a: detects modes.resources mainScreen entity=2 (accessory)");
+
+        Map<String, Object> entityCtrl = new LinkedHashMap<>();
+        entityCtrl.put("resourceID", 1L);
+        entityCtrl.put("entity", 1L);
+        Map<String, Object> audioOnlyBorrow = new LinkedHashMap<>();
+        audioOnlyBorrow.put("resourceID", 2L);
+        audioOnlyBorrow.put("transferType", 3L);
+        ok(!InfoDescriptorParser.isInitialMainScreenHeldByAccessory(Collections.emptyMap())
+                && !InfoDescriptorParser.isInitialMainScreenHeldByAccessory(
+                    Collections.singletonMap("modes", Collections.singletonMap("resources", Collections.singletonList(entityCtrl))))
+                && !InfoDescriptorParser.isInitialMainScreenHeldByAccessory(
+                    Collections.singletonMap("modes", Collections.singletonMap("resources", Collections.singletonList(audioOnlyBorrow)))),
+            "R259a: ignores empty, controller-owned, and audio-only resources");
+
+        byte[] infoBytes = BinaryPlistWriter.write(infoBorrow);
+        InfoDescriptorParser.DisplayDescriptor parsedInfo = InfoDescriptorParser.parseDisplayInfo(infoBytes, log);
+        ok(parsedInfo.initialMainScreenHeldByAccessory
+                && logs.stream().anyMatch(l -> l.startsWith("AIRPLAY_INFO_EXTRA:") && l.contains("modes.res=")),
+            "R259a: parseDisplayInfo populates initialMainScreenHeldByAccessory and logs modes.res=");
+
+        // R259b: iAP2 auto-jump readiness requires AUTH_SUCCEEDED, not 0x1D01 IdentificationAccepted
+        RtspRunState iapSt = new RtspRunState();
+        Iap2OverAirPlayBridge bridge = iapSt.getOrCreateIap2Bridge();
+        bridge.onInboundPayload(hex("4040000e1d010008000012345678"), log);
+        ok(bridge.isPeerIdentified() && !bridge.isAuthCompleted()
+                && !StreamSetupProbe.isIap2ReadyForAutoJump(iapSt),
+            "R259b: 0x1D01 alone is not auth-completed and must not trigger startup auto-jump");
+        bridge.onInboundPayload(hex("40400006aa01"), log);
+        bridge.onInboundPayload(hex("40400006aa03"), log);
+        ok(bridge.isAuthCompleted() && StreamSetupProbe.isIap2ReadyForAutoJump(iapSt),
+            "R259b: AUTH_SUCCEEDED (0xAA03) marks bridge ready for auto-jump");
+
+        // R259c: startup auto-jump gating & repeated-requestUI single-shot rebuild
+        boolean prevAutoJump = RtspRunState.autoJumpToCarPlayEnabled;
+        try {
+            RtspRunState.autoJumpToCarPlayEnabled = true;
+            ok(!StreamSetupProbe.shouldRequestStartupHeadUnitUi(true, true, false, false, "MGU-48", "BMW", true),
+                "R259c: blocks premature startup auto-jump when /info reports initial screen held by accessory");
+            ok(StreamSetupProbe.shouldRequestStartupHeadUnitUi(true, true, false, false, "MGU-48", "BMW", false),
+                "R259c: allows startup auto-jump when /info does not hold initial screen");
+        } finally {
+            RtspRunState.autoJumpToCarPlayEnabled = prevAutoJump;
+        }
+        ok(StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi(true, false, false, true, true, 1000L, 4000L),
+            "R259c: rebuilds startup auto-jump stream once on repeated requestUI after 2.5s with 0 HID");
+        ok(!StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi(true, true, false, true, true, 1000L, 4000L)
+                && !StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi(true, false, true, true, true, 1000L, 4000L)
+                && !StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi(false, false, false, true, true, 1000L, 4000L)
+                && !StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi(true, false, false, true, true, 1000L, 3000L)
+                && !StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi(true, false, false, false, true, 1000L, 4000L)
+                && !StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi(true, false, false, true, false, 1000L, 4000L),
+            "R259c: suppresses repeated-requestUI rebuild when HID received, already rebuilt, not auto-jump, too early, or port unconfirmed");
+
+        // R259d: P2 active_map_sync deferral after explicit non-map requestUI
+        ok(StreamSetupProbe.shouldDeferActiveMapSyncForExplicitNonMapUi(10_000L, 18_000L)
+                && !StreamSetupProbe.shouldDeferActiveMapSyncForExplicitNonMapUi(18_000L, 18_000L)
+                && !StreamSetupProbe.shouldDeferActiveMapSyncForExplicitNonMapUi(10_000L, 0L),
+            "R259d: defers active_map_sync only while explicit non-map UI context window is active");
+
+        // R259e: fullscreen wide-screen app display surface geometry (constant 1080p/900p & DPI)
+        CarDisplayLayout.SplitGeometry bmw = CarDisplayLayout.computeSplit(2736, 800, true, 0, true);
+        CarDisplayLayout.CardRect fullCard = bmw.withSplitMode(false).withAppDisplaySplit(false).activePrimaryCard();
+        DaemonRecoveryPolicy.VirtualSurfaceSpec splitSpec =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, null, AppCatalog.PKG_APPLE_MUSIC, false, false);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec splitCompact =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, null, AppCatalog.PKG_APPLE_MUSIC, false, true);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec audioFull =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, splitSpec, AppCatalog.PKG_APPLE_MUSIC, true, false);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec qqFull =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, splitSpec, AppCatalog.PKG_QQ_MUSIC, true, false);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec audioCompact =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, splitCompact, AppCatalog.PKG_APPLE_MUSIC, true, true);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec biliFull =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, splitSpec, "tv.danmaku.bili", true, false);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec youkuFull =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, splitSpec, "com.youku.phone", true, false);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec videoCompact =
+            DaemonRecoveryPolicy.sessionAppSpecForPresentation(bmw, splitCompact, "tv.danmaku.bili", true, true);
+        ok(splitSpec != null && splitSpec.width == 1920 && splitSpec.height == 1080 && splitSpec.dpi == 284
+                && splitCompact != null && splitCompact.width == 1600 && splitCompact.height == 900,
+            "R259e: paired split keeps 1920x1080@284dpi (1600x900 compact)");
+        int expectedAudioW = (Math.round(1080f * (fullCard.width / (float) fullCard.height)) & ~1);
+        CarDisplayLayout.CardRect audioVp = audioFull != null
+            ? CarDisplayLayout.computeAppViewportInCard(fullCard, audioFull.width, audioFull.height) : null;
+        ok(audioFull != null && audioFull.width == expectedAudioW && audioFull.height == 1080 && audioFull.dpi == splitSpec.dpi
+                && qqFull != null && qqFull.width == expectedAudioW && qqFull.dpi == splitSpec.dpi
+                && audioCompact != null && audioCompact.height == 900 && audioCompact.width == (Math.round(900f * (fullCard.width / (float) fullCard.height)) & ~1)
+                && audioVp != null && audioVp.x == fullCard.x && audioVp.width == fullCard.width,
+            "R259e: fullscreen audio fills ultrawide edge-to-edge at constant height & DPI (0 pillarbox)");
+        CarDisplayLayout.CardRect videoVp = biliFull != null
+            ? CarDisplayLayout.computeAppViewportInCard(fullCard, biliFull.width, biliFull.height) : null;
+        ok(biliFull != null && biliFull.width == 2520 && biliFull.height == 1080 && biliFull.dpi == splitSpec.dpi
+                && youkuFull != null && youkuFull.width == 2520 && youkuFull.dpi == splitSpec.dpi
+                && videoCompact != null && videoCompact.width == 2100 && videoCompact.height == 900
+                && videoVp != null && videoVp.height == fullCard.height && videoVp.width == 1792
+                && videoVp.x > fullCard.x && videoVp.x + videoVp.width < fullCard.x + fullCard.width,
+            "R259e: fullscreen video widens to 2520x1080 (21:9) centered 1792x768 at constant height & DPI");
+        CarDisplayLayout.SplitGeometry narrow = CarDisplayLayout.computeSplit(1920, 720, true, 0, true);
+        ok(DaemonRecoveryPolicy.sessionAppSpecForPresentation(narrow, splitSpec, AppCatalog.PKG_APPLE_MUSIC, true, false) == splitSpec,
+            "R259e: non-appSplit head units leave spec unchanged");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

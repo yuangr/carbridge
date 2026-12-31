@@ -114,6 +114,11 @@ public final class Iap2OverAirPlayBridge {
         return acceptedSent || routeGuidanceSubscribed || handshakeCompleted;
     }
 
+    /** True once iAP2 authentication has genuinely succeeded (not merely 0x1D01 IdentificationAccepted). */
+    public synchronized boolean isAuthCompleted() {
+        return handshakeCompleted || routeGuidanceSubscribed;
+    }
+
     public void setConsumerKeyListener(Consumer<Iap2MediaHidHelper.ConsumerAction> listener) {
         this.consumerKeyListener = listener;
     }

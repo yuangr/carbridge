@@ -229,6 +229,45 @@ public final class DaemonRecoveryPolicy {
         return mainScreenBorrowed;
     }
 
+    /** Max aspect ratio (21:9) for video/generic apps in single-app fullscreen to widen view (+31%) without clipping bottom controls/subtitles. */
+    public static final float FULLSCREEN_VIDEO_APP_MAX_ASPECT = 2.3333f;
+    /** Max aspect ratio for audio apps in single-app fullscreen (fills BMW 3.28:1 ultrawide edge-to-edge). */
+    public static final float FULLSCREEN_AUDIO_APP_MAX_ASPECT = 3.60f;
+
+    public static VirtualSurfaceSpec sessionAppSpecForPresentation(
+            CarDisplayLayout.SplitGeometry geometry,
+            VirtualSurfaceSpec current,
+            String appPackage,
+            boolean appFullscreen,
+            boolean compact) {
+        if (geometry == null || !geometry.supportsAppSplit()) {
+            return current;
+        }
+        int height = compact ? 900 : 1080;
+        int dpi = (current != null && current.dpi >= MIN_VIRTUAL_DENSITY_DPI && current.dpi <= MAX_VIRTUAL_DENSITY_DPI)
+            ? current.dpi
+            : CarDisplayLayout.computeLargeScreenDpi(height, height * 160 / CarDisplayLayout.TARGET_LARGE_SCREEN_SW_DP);
+        int width;
+        CarDisplayLayout.CardRect targetCard;
+        if (!appFullscreen) {
+            targetCard = geometry.withSplitMode(true).withAppDisplaySplit(true).splitSecondaryCard;
+            width = compact ? 1600 : 1920;
+        } else {
+            targetCard = geometry.withSplitMode(false).withAppDisplaySplit(false).activePrimaryCard();
+            float cardAspect = targetCard.width / (float) Math.max(1, targetCard.height);
+            boolean isAudioApp = AppCatalog.isEligibleMediaCardPackage(appPackage);
+            float maxAspect = isAudioApp ? FULLSCREEN_AUDIO_APP_MAX_ASPECT : FULLSCREEN_VIDEO_APP_MAX_ASPECT;
+            float targetAspect = Math.max(16f / 9f, Math.min(cardAspect, maxAspect));
+            width = Math.min(MAX_VIRTUAL_SURFACE_DIM, Math.max(compact ? 1600 : 1920, Math.round(height * targetAspect))) & ~1;
+        }
+        if (current != null && current.width == width && current.height == height && current.dpi == dpi) {
+            return current;
+        }
+        return new VirtualSurfaceSpec(width, height, dpi,
+            width / (float) Math.max(1, targetCard.width),
+            height / (float) Math.max(1, targetCard.height));
+    }
+
     public static VirtualSurfaceSpec sessionAppSpec(CarDisplayLayout.SplitGeometry geometry,
             int hostDpi, boolean compact) {
         if (geometry.supportsAppSplit()) {

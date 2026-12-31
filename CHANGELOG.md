@@ -2,6 +2,20 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.3 · 2026-12-31（修复冷启动自动跳转卡原车界面、非地图 UI 上下文被覆盖，并支持全屏宽屏应用与环境模糊黑边）
+- **P0 修复冷启动自动跳转卡在原车界面且连续点击 `requestUI` 无响应**：
+  - `InfoDescriptorParser` 新增 `isInitialMainScreenHeldByAccessory()` 并在 `DisplayDescriptor` 暴露 `initialMainScreenHeldByAccessory`，同时在 `AIRPLAY_INFO_EXTRA` 输出 `modes.res=[...]`（支持 `resourceID=1` 的 `entity=2`、`transferType=3/1`）。
+  - `Iap2OverAirPlayBridge` 新增 `isAuthCompleted()`（严格要求 `AUTH_SUCCEEDED` 完成后才视为就绪，避免仅凭 `0x1D01 IdentificationAccepted` 抢跑 `modesChanged`）。
+  - `StreamSetupProbe.shouldRequestStartupHeadUnitUi()` 新增 `infoInitialScreenHeldByAccessory` 门控（若 `/info` 声明主屏初始由车机持有则记录 `reason=info_initial_screen_held_by_accessory` 并静默等待车机授权）。
+  - `StreamSetupProbe.shouldRebuildStartupStreamOnRepeatedRequestUi()` 在启动自动跳转建流后未收到任何 HID 交互且 `>= 2.5s` 再次收到 `requestUI` 时，执行单次流级 `TEARDOWN` 并以递增 `streamConnectionID` 重建 `SETUP /1`（记录 `RTSP_STARTUP_STREAM_REBUILD_ON_REQUEST_UI`）；`EventChannelListener` 在收到任意 HID 输入时清除 `videoStreamOpenedByStartupAutoJump`。
+- **P2 修复 `active_map_sync` 覆盖显式非地图 `requestUI`**：
+  - 车机 `requestUI` 显式请求非 `maps` 路径（如 `nowplaying`）并收到 `200 OK` 后，设置 8 秒保护窗口 `explicitNonMapUiContextUntilMs`，期间 `active_map_sync` 暂停回写 `maps`。
+- **全屏单应用宽屏升级（音频铺满 + 视频 21:9 + GL 环境模糊留边）**：
+  - `DaemonRecoveryPolicy.sessionAppSpecForPresentation()` 保持高度与 DPI 恒定（`1080p@284dpi` / 紧凑 `900p`，避免 `smallestWidth` 变化重启 Activity 或中断音频）：配对分屏保持 `1920×1080@284dpi`（`1600×900` 紧凑）；全屏音频 App 动态铺满超宽屏（BMW `2520×768` 下为 `3544×1080@284dpi` / `2952×900` 紧凑）；全屏视频/通用 App 放宽至 `21:9`（`2520×1080@284dpi` / `2100×900` 紧凑，居中 `1792×768` 视口，宽度 +31% 且避免底部字幕/全屏键被裁切）。
+  - `CarDisplayController.applyDisplayMode()` 集成 `resizeAppSurfaceIfNeeded()`（记录 `VDISPLAY_APP_RESIZED`），触控映射保持 1:1 精确逆映射。
+  - `CarDisplayGlCompositor` 新增单 Pass 9-tap `AMBIENT_FRAGMENT_SHADER`，为视频/通用 App 全屏两侧留白区渲染暗化柔焦同源画面（0 额外 FBO）。
+- **测试与校验**：新增 `R259`，全部 **4715 assertions** 通过。`carbridge-0.9.3.apk`（`versionCode 903`，SHA-256 `4c2cc8dd4a2e1e681b7596c855a8c607159c4279ffcfb05df7f24454571d075a`）。详见 [releases/v0.9.3.md](releases/v0.9.3.md)。
+
 ## 0.9.2 · 2026-12-31（修复待机接管后主音频借用态卡死导致媒体无声）
 - **修复 `mainAudioBorrowedByCar` 在待机 `take(1)` 后未于接管 `200 OK` 时清除的问题**：
   - `RtspRunState` 新增 `mainAudioOwnershipEpoch`，`EventChannelListener` 在收到 `resource=mainAudio(2)` 的 `changeModes` 时递增代次，避免在途请求覆盖更新后的车机音频事件。

@@ -1890,6 +1890,7 @@ public final class CarDisplayController {
                 DaemonRecoveryPolicy.pairedMapSpec(geometry, current, mapDisplayScaleTier);
             if (fitted != current) resizeMapSurface(daemonBinder, fitted, log);
         }
+        resizeAppSurfaceIfNeeded(daemonBinder, geometry, showApp, log);
         showingAppDisplay = showApp && appDisplayId > 0;
         activeSplitGeometry = geometry;
         if (sessionMounted) mountedSplitGeometry = geometry;
@@ -1930,6 +1931,46 @@ public final class CarDisplayController {
         if (compositor != null) compositor.setPrimarySurfaceBufferSize(target.width, target.height);
         activePrimarySurfaceSpec = target;
         return true;
+    }
+
+    private static void resizeAppSurfaceIfNeeded(
+            IBinder binder, CarDisplayLayout.SplitGeometry geometry, boolean showApp, ProbeSession.Log log) {
+        int curAppId = appDisplayId;
+        if (!showApp || curAppId <= 0 || binder == null || !binder.pingBinder()
+                || geometry == null || !geometry.supportsAppSplit()) {
+            return;
+        }
+        boolean appFullscreen = !geometry.appDisplaySplit && !geometry.splitMode;
+        boolean compact = AppPreferences.compactAppDisplay(appContext);
+        DaemonRecoveryPolicy.VirtualSurfaceSpec prev = activeAppSurfaceSpec;
+        DaemonRecoveryPolicy.VirtualSurfaceSpec target = DaemonRecoveryPolicy.sessionAppSpecForPresentation(
+            geometry, prev, lastAppDisplayPackage, appFullscreen, compact);
+        if (target == null || target == prev) {
+            return;
+        }
+        if (!resizeAppDisplayOnDaemon(binder, target.width, target.height, target.dpi)
+                || binder != daemonBinder || curAppId != appDisplayId) {
+            if (log != null) {
+                log.event("VDISPLAY_APP_RESIZE_FAILED", "displayId=" + curAppId
+                    + " pkg=" + (lastAppDisplayPackage != null ? lastAppDisplayPackage : "")
+                    + " fullscreen=" + appFullscreen
+                    + " target=" + target.width + "x" + target.height + "@" + target.dpi);
+            }
+            return;
+        }
+        activeAppSurfaceSpec = target;
+        CarDisplayGlCompositor compositor = activeCompositor;
+        if (compositor != null) {
+            compositor.setAppSurfaceBufferSize(target.width, target.height);
+        }
+        if (log != null) {
+            String prevDesc = prev != null ? (prev.width + "x" + prev.height + "@" + prev.dpi) : "none";
+            log.event("VDISPLAY_APP_RESIZED", "displayId=" + curAppId
+                + " pkg=" + (lastAppDisplayPackage != null ? lastAppDisplayPackage : "")
+                + " fullscreen=" + appFullscreen
+                + " surface=" + target.width + "x" + target.height + "@" + target.dpi
+                + " prev=" + prevDesc);
+        }
     }
 
     private static int displayForSlot(CarDisplayLayout.SplitGeometry geometry, int slot) {

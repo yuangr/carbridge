@@ -522,7 +522,14 @@ public final class RtspRunState {
     public volatile Runnable onSessionSetupSuccess;
     private Iap2OverAirPlayBridge iap2AirPlayBridge;
 
-    synchronized Iap2OverAirPlayBridge getOrCreateIap2Bridge() {
+    public volatile boolean infoInitialScreenHeldByAccessory = false;
+    public final java.util.concurrent.atomic.AtomicBoolean videoStreamOpenedByStartupAutoJump =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean startupAutoJumpRebuildDone =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public volatile long explicitNonMapUiContextUntilMs = 0L;
+
+    public synchronized Iap2OverAirPlayBridge getOrCreateIap2Bridge() {
         if (iap2AirPlayBridge == null) {
             iap2AirPlayBridge = new Iap2OverAirPlayBridge(clientPairingId);
             iap2AirPlayBridge.setConsumerKeyListener(StreamSetupProbe::notifyConsumerKey);

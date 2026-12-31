@@ -599,6 +599,7 @@ public final class EventChannelListener {
         }
         if (report != null && report.length > 0 && st != null) {
             st.anyHidInputReceived = true;
+            st.videoStreamOpenedByStartupAutoJump.set(false);
             st.videoSyncDelayBuffer.notifyUserTouch();
         }
         st.hidDecoder.onReport(pathTag, uuid, report, System.currentTimeMillis(), log, st.hidEventListener);

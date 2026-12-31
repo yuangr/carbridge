@@ -582,18 +582,54 @@ public final class StreamSetupProbe {
             boolean grantStreamSetupDone,
             String headunitModel,
             String headunitManufacturer) {
+        return shouldRequestStartupHeadUnitUi(
+            deferStreamSetupUntilEvent, hapControlActive, screenGrantRequested,
+            grantStreamSetupDone, headunitModel, headunitManufacturer, false);
+    }
+
+    public static boolean shouldRequestStartupHeadUnitUi(
+            boolean deferStreamSetupUntilEvent,
+            boolean hapControlActive,
+            boolean screenGrantRequested,
+            boolean grantStreamSetupDone,
+            String headunitModel,
+            String headunitManufacturer,
+            boolean infoInitialScreenHeldByAccessory) {
         return RtspRunState.autoJumpToCarPlayEnabled
             && deferStreamSetupUntilEvent
             && hapControlActive
             && !screenGrantRequested
-            && !grantStreamSetupDone;
+            && !grantStreamSetupDone
+            && !infoInitialScreenHeldByAccessory;
+    }
+
+    public static boolean shouldRebuildStartupStreamOnRepeatedRequestUi(
+            boolean videoStreamOpenedByStartupAutoJump,
+            boolean anyHidInputReceived,
+            boolean startupAutoJumpRebuildDone,
+            boolean grantStreamSetupDone,
+            boolean videoPortConfirmed,
+            long startupAutoJumpCompletedMs,
+            long nowMs) {
+        return videoStreamOpenedByStartupAutoJump
+            && !anyHidInputReceived
+            && !startupAutoJumpRebuildDone
+            && grantStreamSetupDone
+            && videoPortConfirmed
+            && startupAutoJumpCompletedMs > 0L
+            && (nowMs - startupAutoJumpCompletedMs) >= 2_500L;
+    }
+
+    public static boolean shouldDeferActiveMapSyncForExplicitNonMapUi(
+            long nowMs, long explicitNonMapUiContextUntilMs) {
+        return explicitNonMapUiContextUntilMs > 0L && nowMs < explicitNonMapUiContextUntilMs;
     }
 
     public static boolean isIap2ReadyForAutoJump(RtspRunState st) {
         if (st == null) return false;
         if (st.iap2TunnelHandshakeDone.get()) return true;
         Iap2OverAirPlayBridge bridge = st.getExistingIap2Bridge();
-        return bridge != null && bridge.isPeerIdentified();
+        return bridge != null && bridge.isAuthCompleted();
     }
 
     public static boolean shouldDrainIap2InHoldLoop(boolean awaitingInitialScreen, boolean startupAutoJumpDeferred) {
@@ -889,6 +925,7 @@ public final class StreamSetupProbe {
                 + " cseq=" + infoRsp.getCSeq() + " len=" + infoRsp.getContentLength());
             if (infoRsp.statusCode == 200 && infoRsp.body.length > 0) {
                 InfoDescriptorParser.DisplayDescriptor dispInfo = InfoDescriptorParser.parseDisplayInfo(infoRsp.body, log);
+                st.infoInitialScreenHeldByAccessory = dispInfo.initialMainScreenHeldByAccessory;
                 st.supportsMainHighAudioAac48k = dispInfo.supportsMainHighAudioAac48k;
                 st.mainHighAudioLatencyMs = dispInfo.mainHighAudioLatencyMs;
                 st.lowLatencyMainAudioOutputFormats = dispInfo.lowLatencyMainAudioOutputFormats;
@@ -1142,7 +1179,8 @@ public final class StreamSetupProbe {
                     st.screenGrantRequested.get(),
                     st.grantStreamSetupDone.get(),
                     st.headunitModel,
-                    st.headunitManufacturer)) {
+                    st.headunitManufacturer,
+                    st.infoInitialScreenHeldByAccessory)) {
                 if (isIap2ReadyForAutoJump(st)) {
                     cseq = attemptStartupHeadUnitUi(
                         ctrlIn, out, st, targetHost, sessionUuid, log, cseq);
@@ -1154,7 +1192,9 @@ public final class StreamSetupProbe {
                 }
             } else {
                 log.event("RTSP_STREAM_SETUP_DEFERRED_FOR_EVENT",
-                    "按原厂 CarPlay 时序在 RECORD 200 OK 后保持 7000 控制通道静默，等待 eventPort 事件触发后再执行 Track 1 Stream SETUP");
+                    st.infoInitialScreenHeldByAccessory
+                        ? "reason=info_initial_screen_held_by_accessory；/info 声明主屏初始由车机持有，跳过抢跑 modesChanged，等待车机授权事件后再建立 Track 1 Stream SETUP"
+                        : "按原厂 CarPlay 时序在 RECORD 200 OK 后保持 7000 控制通道静默，等待 eventPort 事件触发后再执行 Track 1 Stream SETUP");
             }
         } else {
             cseq = executeTrack1StreamSetup(
@@ -1457,6 +1497,8 @@ public final class StreamSetupProbe {
                     } else if (st.uiContextFeatureNegotiated
                             && st.videoPortConfirmed.get()
                             && !st.screenBorrowed.get()
+                            && !shouldDeferActiveMapSyncForExplicitNonMapUi(
+                                System.currentTimeMillis(), st.explicitNonMapUiContextUntilMs)
                             && (st.primaryIsMapApp.get() || st.turnByTurnActive.get())
                             && shouldRestoreMapsUiContext(
                                 st.uiContextFeatureNegotiated,
@@ -1957,6 +1999,9 @@ public final class StreamSetupProbe {
                 log, cseq, "RTSP_STARTUP_AUTO_JUMP_STREAM_SETUP",
                 "(opt-in modesChanged 200 OK 后主动发起 Track 1 Stream SETUP 推流以触发车机切屏)", null, true, true);
             if (st.videoPortConfirmed.get() || st.controlClosed.get()) {
+                if (st.videoPortConfirmed.get()) {
+                    st.videoStreamOpenedByStartupAutoJump.set(true);
+                }
                 st.startupAutoJumpCompletedMs = System.currentTimeMillis();
                 return cseq;
             }
@@ -2080,6 +2125,26 @@ public final class StreamSetupProbe {
             log.event("RTSP_MODES_CHANGED_WARN", "exception=" + cmdEx.getClass().getSimpleName());
         }
 
+        // 若此前由启动自动跳转建立的视频流未收到任何 HID 交互且车机再次下发 requestUI，
+        // 执行单次流级 TEARDOWN 并以递增 streamConnectionID 重建 Track 1 SETUP，避免卡在原生界面。
+        if (shouldRebuildStartupStreamOnRepeatedRequestUi(
+                st.videoStreamOpenedByStartupAutoJump.get(),
+                st.anyHidInputReceived,
+                st.startupAutoJumpRebuildDone.get(),
+                st.grantStreamSetupDone.get(),
+                st.videoPortConfirmed.get(),
+                st.startupAutoJumpCompletedMs,
+                System.currentTimeMillis())
+                && st.startupAutoJumpRebuildDone.compareAndSet(false, true)) {
+            st.videoStreamOpenedByStartupAutoJump.set(false);
+            log.event("RTSP_STARTUP_STREAM_REBUILD_ON_REQUEST_UI",
+                "启动自动跳转建立的视频流未收到任何 HID 交互且车机再次下发 requestUI，执行单次流级 TEARDOWN 并以递增 streamConnectionID 重建 Track 1 SETUP");
+            cseq = handleStreamTeardown(in, out, st, targetHost, sessionUuid, log, cseq);
+            if (st.controlClosed.get()) {
+                return cseq;
+            }
+        }
+
         // 实证对账（宝马原厂商业盒子抓包 085004 L1384-L1391 / 090459 L1657-L1659）：
         // 先补充 PureScreen-Track1-Id1；若在真实 requestUI/borrow 授权窗口仍返回 42B 空字典，
         // 则在 HAP AEAD 已鉴权会话上顺次探测含 "streams" (type=110) 的候选矩阵以定位真实 dataPort 分配与 32B Timing 唤醒。
@@ -2149,6 +2214,11 @@ public final class StreamSetupProbe {
                     if (uiRsp != null && uiRsp.statusCode == 200) {
                         st.lastSentUiContextUrl = trimmedUrl;
                         st.lastSentUiContextMainConnId = curMainConnId;
+                        if (!trimmedUrl.toLowerCase(java.util.Locale.ROOT).startsWith("maps")) {
+                            st.explicitNonMapUiContextUntilMs = System.currentTimeMillis() + 8_000L;
+                        } else {
+                            st.explicitNonMapUiContextUntilMs = 0L;
+                        }
                     }
                     if (uiRsp != null) {
                         log.event("RTSP_CHANGE_UI_CONTEXT_RESPONSE", "status=" + uiRsp.statusCode + " " + uiRsp.statusMessage + " cseq=" + uiRsp.getCSeq());

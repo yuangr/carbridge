@@ -161,6 +161,49 @@ public final class CarDisplayGlCompositor {
         + "  gl_FragColor = vec4(finalRgb, 1.0);\n"
         + "}\n";
 
+    private static final String AMBIENT_FRAGMENT_SHADER =
+        "#extension GL_OES_EGL_image_external : require\n"
+        + "precision mediump float;\n"
+        + "uniform samplerExternalOES uTexture;\n"
+        + "uniform vec2 uCardSize;\n"
+        + "uniform float uCornerRadius;\n"
+        + "uniform vec3 uOuterBg;\n"
+        + "uniform vec4 uBorderColor;\n"
+        + "uniform float uAmbientDim;\n"
+        + "varying vec2 vTexCoord;\n"
+        + "varying vec2 vLocalUv;\n"
+        + "vec3 sampleClamped(vec2 uv) {\n"
+        + "  return texture2D(uTexture, clamp(uv, vec2(0.01), vec2(0.99))).rgb;\n"
+        + "}\n"
+        + "void main() {\n"
+        + "  vec2 r = vec2(0.036, 0.060);\n"
+        + "  vec3 sum = sampleClamped(vTexCoord) * 0.20\n"
+        + "    + sampleClamped(vTexCoord + vec2(r.x, 0.0)) * 0.12\n"
+        + "    + sampleClamped(vTexCoord - vec2(r.x, 0.0)) * 0.12\n"
+        + "    + sampleClamped(vTexCoord + vec2(0.0, r.y)) * 0.12\n"
+        + "    + sampleClamped(vTexCoord - vec2(0.0, r.y)) * 0.12\n"
+        + "    + sampleClamped(vTexCoord + vec2(r.x, r.y)) * 0.08\n"
+        + "    + sampleClamped(vTexCoord + vec2(-r.x, r.y)) * 0.08\n"
+        + "    + sampleClamped(vTexCoord + vec2(r.x, -r.y)) * 0.08\n"
+        + "    + sampleClamped(vTexCoord + vec2(-r.x, -r.y)) * 0.08;\n"
+        + "  float edgeDist = abs(vLocalUv.x - 0.5) * 2.0;\n"
+        + "  float vignette = mix(1.0, 0.72, smoothstep(0.45, 1.0, edgeDist));\n"
+        + "  vec3 texColor = sum * uAmbientDim * vignette;\n"
+        + "  if (uCornerRadius <= 0.5) {\n"
+        + "    gl_FragColor = vec4(texColor, 1.0);\n"
+        + "    return;\n"
+        + "  }\n"
+        + "  vec2 pos = vLocalUv * uCardSize;\n"
+        + "  vec2 halfSize = uCardSize * 0.5;\n"
+        + "  vec2 p = abs(pos - halfSize) - (halfSize - vec2(uCornerRadius));\n"
+        + "  float dist = length(max(p, vec2(0.0))) + min(max(p.x, p.y), 0.0) - uCornerRadius;\n"
+        + "  float edgeMask = 1.0 - smoothstep(-0.75, 0.75, dist);\n"
+        + "  float innerStroke = smoothstep(-2.2, -1.0, dist);\n"
+        + "  vec3 bordered = mix(texColor, uBorderColor.rgb, innerStroke * uBorderColor.a);\n"
+        + "  vec3 finalRgb = mix(uOuterBg, bordered, edgeMask);\n"
+        + "  gl_FragColor = vec4(finalRgb, 1.0);\n"
+        + "}\n";
+
     private static final String FOCUS_VERTEX_SHADER =
         "attribute vec2 aPosition;\n"
         + "attribute vec2 aTexCoord;\n"
@@ -274,6 +317,19 @@ public final class CarDisplayGlCompositor {
     private int uBorderColorLoc = -1;
     private int uRightFadeFracLoc = -1;
     private int uVerticalFadeFracLoc = -1;
+
+    private int ambientProgramId;
+    private int ambientAPositionLoc = -1;
+    private int ambientATexCoordLoc = -1;
+    private int ambientUTexMatrixLoc = -1;
+    private int ambientUZoomLoc = -1;
+    private int ambientUZoomCenterULoc = -1;
+    private int ambientUTextureLoc = -1;
+    private int ambientUCardSizeLoc = -1;
+    private int ambientUCornerRadiusLoc = -1;
+    private int ambientUOuterBgLoc = -1;
+    private int ambientUBorderColorLoc = -1;
+    private int ambientUAmbientDimLoc = -1;
 
     private int focusProgramId;
     private int focusPosLoc = -1;
@@ -1309,6 +1365,21 @@ public final class CarDisplayGlCompositor {
         uRightFadeFracLoc = GLES20.glGetUniformLocation(programId, "uRightFadeFrac");
         uVerticalFadeFracLoc = GLES20.glGetUniformLocation(programId, "uVerticalFadeFrac");
 
+        ambientProgramId = buildProgram(VERTEX_SHADER, AMBIENT_FRAGMENT_SHADER);
+        if (ambientProgramId != 0) {
+            ambientAPositionLoc = GLES20.glGetAttribLocation(ambientProgramId, "aPosition");
+            ambientATexCoordLoc = GLES20.glGetAttribLocation(ambientProgramId, "aTexCoord");
+            ambientUTexMatrixLoc = GLES20.glGetUniformLocation(ambientProgramId, "uTexMatrix");
+            ambientUZoomLoc = GLES20.glGetUniformLocation(ambientProgramId, "uZoom");
+            ambientUZoomCenterULoc = GLES20.glGetUniformLocation(ambientProgramId, "uZoomCenterU");
+            ambientUTextureLoc = GLES20.glGetUniformLocation(ambientProgramId, "uTexture");
+            ambientUCardSizeLoc = GLES20.glGetUniformLocation(ambientProgramId, "uCardSize");
+            ambientUCornerRadiusLoc = GLES20.glGetUniformLocation(ambientProgramId, "uCornerRadius");
+            ambientUOuterBgLoc = GLES20.glGetUniformLocation(ambientProgramId, "uOuterBg");
+            ambientUBorderColorLoc = GLES20.glGetUniformLocation(ambientProgramId, "uBorderColor");
+            ambientUAmbientDimLoc = GLES20.glGetUniformLocation(ambientProgramId, "uAmbientDim");
+        }
+
         focusProgramId = buildProgram(FOCUS_VERTEX_SHADER, FOCUS_FRAGMENT_SHADER);
         if (focusProgramId != 0) {
             focusPosLoc = GLES20.glGetAttribLocation(focusProgramId, "aPosition");
@@ -1571,13 +1642,19 @@ public final class CarDisplayGlCompositor {
             } else if (showingAppDisplay && hasAppFirstFrame && !sg.appDisplaySplit) {
                 CarDisplayLayout.CardRect appViewport = CarDisplayLayout.computeAppViewportInCard(
                     primaryCard, appSurfaceWidth, appSurfaceHeight);
+                boolean drawAmbient = ambientProgramId != 0
+                    && appViewport.width < primaryCard.width - 8;
+                if (drawAmbient) {
+                    drawAmbientBackdropOesLocked(
+                        oesTexApp, stMatrixApp, primaryCard, sg, CarUiTokens.CARD_CORNER_RADIUS_PX);
+                }
                 float effectiveAppZoom = appViewport != primaryCard ? 1.0f : primaryZoom;
                 drawCardOesLocked(
                     oesTexApp, stMatrixApp,
                     appViewport.leftNdc(sg.outW), appViewport.bottomNdc(sg.outH),
                     appViewport.rightNdc(sg.outW), appViewport.topNdc(sg.outH),
                     appViewport.width, appViewport.height, effectiveAppZoom, 0.5f,
-                    CarUiTokens.CARD_CORNER_RADIUS_PX);
+                    drawAmbient ? 0f : CarUiTokens.CARD_CORNER_RADIUS_PX);
             } else if (hasFirstFrame) {
                 if (sg.appDisplaySplit) {
                     primaryCard = CarDisplayLayout.computeAppViewportInCard(
@@ -1918,6 +1995,63 @@ public final class CarDisplayGlCompositor {
     }
 
 
+
+    private void drawAmbientBackdropOesLocked(
+            int texId, float[] matrix,
+            CarDisplayLayout.CardRect card, CarDisplayLayout.SplitGeometry sg, float cornerRadiusPx) {
+        if (ambientProgramId == 0 || ambientAPositionLoc < 0 || ambientATexCoordLoc < 0) return;
+        quadScratch[0] = card.leftNdc(sg.outW);  quadScratch[1]  = card.bottomNdc(sg.outH); quadScratch[2]  = 0f; quadScratch[3]  = 0f;
+        quadScratch[4] = card.rightNdc(sg.outW); quadScratch[5]  = card.bottomNdc(sg.outH); quadScratch[6]  = 1f; quadScratch[7]  = 0f;
+        quadScratch[8] = card.leftNdc(sg.outW);  quadScratch[9]  = card.topNdc(sg.outH);    quadScratch[10] = 0f; quadScratch[11] = 1f;
+        quadScratch[12] = card.rightNdc(sg.outW); quadScratch[13] = card.topNdc(sg.outH);   quadScratch[14] = 1f; quadScratch[15] = 1f;
+        vertexBuffer.clear();
+        vertexBuffer.put(quadScratch);
+        vertexBuffer.position(0);
+
+        GLES20.glUseProgram(ambientProgramId);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId);
+        GLES20.glUniform1i(ambientUTextureLoc, 0);
+        GLES20.glUniformMatrix4fv(ambientUTexMatrixLoc, 1, false, matrix, 0);
+        if (ambientUZoomLoc >= 0) GLES20.glUniform1f(ambientUZoomLoc, 1.0f);
+        if (ambientUZoomCenterULoc >= 0) GLES20.glUniform1f(ambientUZoomCenterULoc, 0.5f);
+        if (ambientUCardSizeLoc >= 0) {
+            GLES20.glUniform2f(ambientUCardSizeLoc, Math.max(1f, (float) card.width), Math.max(1f, (float) card.height));
+        }
+        if (ambientUCornerRadiusLoc >= 0) {
+            GLES20.glUniform1f(ambientUCornerRadiusLoc, Math.max(0f, cornerRadiusPx));
+        }
+        if (ambientUOuterBgLoc >= 0) {
+            if (nightMode) {
+                GLES20.glUniform3f(ambientUOuterBgLoc, CarUiTokens.NIGHT_BG_R, CarUiTokens.NIGHT_BG_G, CarUiTokens.NIGHT_BG_B);
+            } else {
+                GLES20.glUniform3f(ambientUOuterBgLoc, CarUiTokens.DAY_BG_R, CarUiTokens.DAY_BG_G, CarUiTokens.DAY_BG_B);
+            }
+        }
+        if (ambientUBorderColorLoc >= 0) {
+            if (nightMode) {
+                GLES20.glUniform4f(ambientUBorderColorLoc, 1f, 1f, 1f, 0.11f);
+            } else {
+                GLES20.glUniform4f(ambientUBorderColorLoc, 0.059f, 0.090f, 0.165f, 0.10f);
+            }
+        }
+        if (ambientUAmbientDimLoc >= 0) {
+            GLES20.glUniform1f(ambientUAmbientDimLoc, nightMode ? 0.34f : 0.48f);
+        }
+
+        vertexBuffer.position(0);
+        GLES20.glEnableVertexAttribArray(ambientAPositionLoc);
+        GLES20.glVertexAttribPointer(ambientAPositionLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer);
+        vertexBuffer.position(2);
+        GLES20.glEnableVertexAttribArray(ambientATexCoordLoc);
+        GLES20.glVertexAttribPointer(ambientATexCoordLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer);
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+        GLES20.glDisableVertexAttribArray(ambientAPositionLoc);
+        GLES20.glDisableVertexAttribArray(ambientATexCoordLoc);
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
+    }
 
     private void drawCardOesLocked(
             int texId, float[] matrix,
@@ -3010,6 +3144,10 @@ public final class CarDisplayGlCompositor {
             if (programId != 0) {
                 GLES20.glDeleteProgram(programId);
                 programId = 0;
+            }
+            if (ambientProgramId != 0) {
+                GLES20.glDeleteProgram(ambientProgramId);
+                ambientProgramId = 0;
             }
             if (dockProgramId != 0) {
                 GLES20.glDeleteProgram(dockProgramId);
