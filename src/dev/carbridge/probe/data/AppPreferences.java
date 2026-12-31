@@ -62,6 +62,7 @@ public final class AppPreferences {
     private static final String PREF_CLUSTER_MAP_ALT_SCREEN = "cluster_map_alt_screen_v1";
     private static final String PREF_CLUSTER_NAV_CARD_ONLY = "cluster_nav_card_only_v2";
     private static final String PREF_CLUSTER_CROP_OFFSET_STEPS = "cluster_crop_offset_steps_v1";
+    private static final String PREF_CLUSTER_ZOOM_TIER = "cluster_zoom_tier_v1";
     private static final String PREF_ALT_SCREEN_STRIP_SPS_PPS = "cluster_alt_strip_sps_pps_v3";
     private static final String PREF_INDEPENDENT_NAV_AUDIO = "independent_nav_audio_v1";
     private static final String PREF_STRICT_AUDIO_ISOLATION = "strict_audio_isolation_v1";
@@ -813,6 +814,26 @@ public final class AppPreferences {
         } catch (Exception ignored) {}
     }
 
+    public static int loadClusterZoomTier(Context ctx) {
+        if (ctx == null) return dev.carbridge.probe.domain.ClusterMapLayout.CLUSTER_ZOOM_DEFAULT;
+        try {
+            return dev.carbridge.probe.domain.ClusterMapLayout.clampClusterZoomTier(
+                prefs(ctx).getInt(PREF_CLUSTER_ZOOM_TIER,
+                    dev.carbridge.probe.domain.ClusterMapLayout.CLUSTER_ZOOM_DEFAULT));
+        } catch (Exception ignored) {
+            return dev.carbridge.probe.domain.ClusterMapLayout.CLUSTER_ZOOM_DEFAULT;
+        }
+    }
+
+    public static void saveClusterZoomTier(Context ctx, int tier) {
+        if (ctx == null) return;
+        try {
+            int clamped = dev.carbridge.probe.domain.ClusterMapLayout.clampClusterZoomTier(tier);
+            prefs(ctx).edit().putInt(PREF_CLUSTER_ZOOM_TIER, clamped).apply();
+            syncRuntimeOptions(ctx);
+        } catch (Exception ignored) {}
+    }
+
     public static boolean loadIndependentNavAudio(Context ctx) {
         if (ctx == null) return false;
         try {
@@ -1282,6 +1303,7 @@ public final class AppPreferences {
         RtspRunState.clusterNavCardOnly = cardOnly;
         CarDisplayController.setClusterCardOnlyMode(cardOnly);
         CarDisplayController.setClusterCropOffsetSteps(loadClusterCropOffsetSteps(ctx));
+        CarDisplayController.setClusterZoomTier(loadClusterZoomTier(ctx));
         RtspRunState.independentNavAudioEnabled = loadIndependentNavAudio(ctx);
         RtspRunState.strictAudioIsolationEnabled = loadStrictAudioIsolation(ctx);
         RtspRunState.voiceAssistEngineMode = loadVoiceAssistEngine(ctx);

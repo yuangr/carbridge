@@ -160,6 +160,16 @@ public final class SettingsTabView extends ScrollView {
     private final UiTheme.SwitchRow clusterNavCardOnlyRow;
     private final View clusterCropOffsetDivider;
     private final UiTheme.NavRow clusterCropOffsetRow;
+    private final View clusterZoomTierDivider;
+    private final UiTheme.NavRow clusterZoomTierRow;
+    private static final String[] CLUSTER_ZOOM_TIER_LABELS = new String[] {
+        "广角紧凑（推荐 · 视野更远）",
+        "标准（与中控 1:1）",
+        "近景放大（细节更近）"
+    };
+    private static final String[] CLUSTER_ZOOM_TIER_BADGES = new String[] {
+        "广角紧凑", "标准", "近景放大"
+    };
     private static final int[] CLUSTER_CROP_OFFSET_STEPS = new int[] { -12, -8, -4, 0, 4, 8, 12 };
     private static final String[] CLUSTER_CROP_OFFSET_LABELS = new String[] {
         "向左 -6%", "向左 -4%", "向左 -2%", "居中默认（0%）", "向右 +2%", "向右 +4%", "向右 +6%"
@@ -566,6 +576,24 @@ public final class SettingsTabView extends ScrollView {
                     refresh();
                 }));
 
+        clusterZoomTierDivider = theme.divider(host);
+        clusterZoomTierRow = theme.createNavRow(
+            host,
+            "仪表盘地图视野",
+            "控制仪表盘地图缩放比例，连接期间可实时切换（默认广角紧凑）",
+            CLUSTER_ZOOM_TIER_BADGES[AppPreferences.loadClusterZoomTier(host)],
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            () -> BottomSheetDialogHelper.showSingleChoice(
+                host, theme, "仪表盘地图视野",
+                "广角紧凑视野最远、车标最小；标准与中控 1:1 一致；近景放大车标更大且仍保持比例稳定",
+                CLUSTER_ZOOM_TIER_LABELS,
+                AppPreferences.loadClusterZoomTier(host),
+                which -> {
+                    AppPreferences.saveClusterZoomTier(host, which);
+                    refresh();
+                }));
+
         vehicleGnssInjectRow = theme.createSwitchRow(
             host,
             "借助原车定位（隧道更准）",
@@ -586,6 +614,8 @@ public final class SettingsTabView extends ScrollView {
         perfCard.addView(clusterNavCardOnlyRow.root);
         perfCard.addView(clusterCropOffsetDivider);
         perfCard.addView(clusterCropOffsetRow.root);
+        perfCard.addView(clusterZoomTierDivider);
+        perfCard.addView(clusterZoomTierRow.root);
         perfCard.addView(theme.divider(host));
         perfCard.addView(vehicleGnssInjectRow.root);
         pageDisplayView.addView(perfCard);
@@ -1333,6 +1363,11 @@ public final class SettingsTabView extends ScrollView {
         clusterCropOffsetRow.root.setEnabled(idle);
         clusterCropOffsetRow.valueBadge.setText(
             formatClusterCropOffsetBadge(AppPreferences.loadClusterCropOffsetSteps(host)));
+        clusterZoomTierDivider.setVisibility(showCropOffset ? View.VISIBLE : View.GONE);
+        clusterZoomTierRow.root.setVisibility(showCropOffset ? View.VISIBLE : View.GONE);
+        clusterZoomTierRow.root.setEnabled(true);
+        clusterZoomTierRow.valueBadge.setText(
+            CLUSTER_ZOOM_TIER_BADGES[AppPreferences.loadClusterZoomTier(host)]);
         if (voipAppsRow != null && voipAppsDivider != null) {
             boolean showVoipApps = voipOsSupported && AppPreferences.loadVoipCallBridge(host);
             voipAppsDivider.setVisibility(showVoipApps ? View.VISIBLE : View.GONE);

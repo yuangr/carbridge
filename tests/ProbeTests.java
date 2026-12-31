@@ -22108,6 +22108,78 @@ public final class ProbeTests {
                 && !CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 2, 0f, 11, 2, 1)
                 && !CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 2, 3.6f, 10, 1, 0),
             "R261c: adaptive Apple Music, YouTube Music, and wide-capable apps skip compat overrides");
+        runRound262Tests();
+    }
+
+    private static void runRound262Tests() {
+        // R262a: zoom tier constants & clamping (default is WIDE=0)
+        ok(ClusterMapLayout.CLUSTER_ZOOM_DEFAULT == ClusterMapLayout.CLUSTER_ZOOM_WIDE
+                && ClusterMapLayout.clampClusterZoomTier(-3) == ClusterMapLayout.CLUSTER_ZOOM_WIDE
+                && ClusterMapLayout.clampClusterZoomTier(0) == ClusterMapLayout.CLUSTER_ZOOM_WIDE
+                && ClusterMapLayout.clampClusterZoomTier(1) == ClusterMapLayout.CLUSTER_ZOOM_STANDARD
+                && ClusterMapLayout.clampClusterZoomTier(2) == ClusterMapLayout.CLUSTER_ZOOM_LARGE
+                && ClusterMapLayout.clampClusterZoomTier(9) == ClusterMapLayout.CLUSTER_ZOOM_LARGE
+                && Math.abs(ClusterMapLayout.resolveClusterZoomTargetHalfH(0) - 0.72f) < 1e-4f
+                && Math.abs(ClusterMapLayout.resolveClusterZoomTargetHalfH(1) - 0.84f) < 1e-4f
+                && Math.abs(ClusterMapLayout.resolveClusterZoomTargetHalfH(2) - 1.00f) < 1e-4f,
+            "R262a: cluster zoom tiers clamp properly and default to WIDE (0.72)");
+
+        float safeLeftNdc = (514f / 1920f) * 2f - 1f;
+        float safeRightNdc = ((514f + 612f) / 1920f) * 2f - 1f;
+        float safeTopNdc = 1f - (192f / 900f) * 2f;
+        float safeBotNdc = 1f - ((192f + 526f) / 900f) * 2f;
+
+        // R262b: BMW Paired Split (3086x2056) under WIDE eliminates 1.95x blowup
+        ClusterMapLayout.ClusterMapQuad pairWide = ClusterMapLayout.computeClusterMapQuad(
+            3086, 2056, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        float pairWideHalfH = (pairWide.ndcTop - pairWide.ndcBottom) * 0.5f;
+        float pairWideCarX = (1f + pairWide.ndcLeft + pairWide.anchorU * (pairWide.ndcRight - pairWide.ndcLeft)) * 960f;
+        float pairWideCarY = (1f - (pairWide.ndcTop - ClusterMapLayout.AMAP_NAV_CLUSTER_ANCHOR_V * (pairWide.ndcTop - pairWide.ndcBottom))) * 450f;
+        ok(pairWideHalfH <= 0.78f
+                && Math.abs(pairWideCarX - 820f) < 2f
+                && Math.abs(pairWideCarY - 586.5f) < 2f
+                && pairWide.ndcLeft <= safeLeftNdc + 1e-4f
+                && pairWide.ndcRight >= safeRightNdc - 1e-4f
+                && pairWide.ndcTop >= safeTopNdc - 1e-4f
+                && pairWide.ndcBottom <= safeBotNdc + 1e-4f
+                && ClusterMapLayout.resolveClusterLeftFadeFrac(pairWide, 1920, 514, 612) > 0.02f
+                && ClusterMapLayout.resolveClusterRightFadeFrac(pairWide, 1920, 514, 612) > 0.02f,
+            "R262b: paired split WIDE caps halfH<=0.78, centers car at (820,586.5), covers safeArea, feathers both edges");
+
+        // R262c: Normal Split (3904x1700) scales cleanly across WIDE < STANDARD < LARGE
+        ClusterMapLayout.ClusterMapQuad normWide = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        ClusterMapLayout.ClusterMapQuad normStd = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_STANDARD);
+        ClusterMapLayout.ClusterMapQuad normLarge = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_LARGE);
+        ClusterMapLayout.ClusterMapQuad pairStd = ClusterMapLayout.computeClusterMapQuad(
+            3086, 2056, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_STANDARD);
+        float nwH = (normWide.ndcTop - normWide.ndcBottom) * 0.5f;
+        float nsH = (normStd.ndcTop - normStd.ndcBottom) * 0.5f;
+        float nlH = (normLarge.ndcTop - normLarge.ndcBottom) * 0.5f;
+        float psH = (pairStd.ndcTop - pairStd.ndcBottom) * 0.5f;
+        float nwCarX = (1f + normWide.ndcLeft + normWide.anchorU * (normWide.ndcRight - normWide.ndcLeft)) * 960f;
+        float nsCarX = (1f + normStd.ndcLeft + normStd.anchorU * (normStd.ndcRight - normStd.ndcLeft)) * 960f;
+        float nlCarX = (1f + normLarge.ndcLeft + normLarge.anchorU * (normLarge.ndcRight - normLarge.ndcLeft)) * 960f;
+        ok(Math.abs(nwH - 0.72f) < 1e-3f && Math.abs(nsH - 0.84f) < 1e-3f && Math.abs(nlH - 1.00f) < 1e-3f
+                && Math.abs(psH - nsH) < 0.02f
+                && Math.abs(nwCarX - 820f) < 2f && Math.abs(nsCarX - 820f) < 2f && Math.abs(nlCarX - 820f) < 2f,
+            "R262c: WIDE/STANDARD/LARGE tiers match targets, stay car-centered, and eliminate split-toggle scale jump");
+
+        // R262d: non-inset full-canvas cluster remains full [-1, +1] with zero horizontal fade
+        ClusterMapLayout.ClusterMapQuad fullCanvas = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 0, 0, 1920, 900,
+            AppCatalog.PKG_AMAP_PHONE, false, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        ok(fullCanvas.ndcLeft <= -1f && fullCanvas.ndcRight >= 1f
+                && ClusterMapLayout.resolveClusterLeftFadeFrac(fullCanvas, 1920, 0, 1920) == 0f
+                && ClusterMapLayout.resolveClusterRightFadeFrac(fullCanvas, 1920, 0, 1920) == 0f,
+            "R262d: non-inset full-canvas cluster keeps full coverage with zero fade");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

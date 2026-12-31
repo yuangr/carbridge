@@ -2,6 +2,14 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.6 · 2026-12-31（仪表盘独立 3 档视野缩放（默认广角紧凑）+ 同源暗化柔焦背景消除纯黑切边）
+- **彻底解决并排双屏下仪表盘地图暴涨近 2 倍的问题**：
+  - `ClusterMapLayout` 解绑右侧斜框翼缘覆盖与主体倍率，新增 3 档独立缩放：`广角紧凑（0，默认推荐，halfH=0.72）`、`标准（1，halfH=0.84，与中控 1:1）`、`近景放大（2，halfH=1.00，封顶防失控）`，并新增 13 参 `computeClusterMapQuad(..., offsetSteps, zoomTier)` 与 `resolveClusterLeftFadeFrac()`。
+  - 在宝马 `1920×900`（`safe=612×526+514+192`）下，默认**广角紧凑**将并排双屏 `halfH` 由 `1.66`（`1495px`、`1.95×` 主屏）降至 **`0.76`（`680px`、`0.88×` 主屏，缩小约 55%）**，常规分屏降至 **`0.72`（`648px`、`0.84×` 主屏）**。
+- **四边 alpha 羽化 + 同源暗化柔焦背景垫底**：`CarDisplayGlCompositor` 将清晰地图升级为四边 alpha 羽化（`uHorizontalFadeFrac` + `uVerticalFadeFrac`），存在内缩边缘时先行绘制全屏 `AMBIENT_FRAGMENT_SHADER`（单 Pass 9-tap 暗化柔焦同源地图），杜绝纯黑硬边。
+- **新增实时设置项「仪表盘地图视野」**：位于「设置 → 仪表盘车标水平微调」旁，支持连接期间实时切换。
+- **测试与校验**：新增 `R262`，全部 **4728 assertions** 通过。`carbridge-0.9.6.apk`（`versionCode 906`，SHA-256 `5276bcc395aae52118341eb4c85b8babba3c92e45445a99da6cf66ca8120a7f2`）。详见 [releases/v0.9.6.md](releases/v0.9.6.md)。
+
 ## 0.9.5 · 2026-12-31（横屏/动态缩放兼容覆盖改为 Manifest 自动探测 + `CATEGORY_AUDIO` 自动发现）
 - **Manifest 自动探测轻量横屏/动态缩放兼容覆盖**：
   - `CarDisplayLayout` 新增 `isRestrictiveCarOrientation()`、`isNonResizeableActivityMode()` 与 `shouldAutoApplyLightweightCompatFromManifest()`。

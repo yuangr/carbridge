@@ -131,23 +131,27 @@ public final class CarDisplayGlCompositor {
         + "uniform float uCornerRadius;\n"
         + "uniform vec3 uOuterBg;\n"
         + "uniform vec4 uBorderColor;\n"
-        + "uniform float uRightFadeFrac;\n"
+        + "uniform vec2 uHorizontalFadeFrac;\n"
         + "uniform vec2 uVerticalFadeFrac;\n"
         + "varying vec2 vTexCoord;\n"
         + "varying vec2 vLocalUv;\n"
         + "void main() {\n"
         + "  vec3 texColor = texture2D(uTexture, vTexCoord).rgb;\n"
         + "  if (uCornerRadius <= 0.5) {\n"
-        + "    if (uRightFadeFrac > 0.0001) {\n"
-        + "      texColor *= 1.0 - smoothstep(1.0 - uRightFadeFrac, 1.0, vLocalUv.x);\n"
+        + "    float alpha = 1.0;\n"
+        + "    if (uHorizontalFadeFrac.x > 0.0001) {\n"
+        + "      alpha *= smoothstep(0.0, uHorizontalFadeFrac.x, vLocalUv.x);\n"
+        + "    }\n"
+        + "    if (uHorizontalFadeFrac.y > 0.0001) {\n"
+        + "      alpha *= 1.0 - smoothstep(1.0 - uHorizontalFadeFrac.y, 1.0, vLocalUv.x);\n"
         + "    }\n"
         + "    if (uVerticalFadeFrac.x > 0.0001) {\n"
-        + "      texColor *= smoothstep(0.0, uVerticalFadeFrac.x, vLocalUv.y);\n"
+        + "      alpha *= smoothstep(0.0, uVerticalFadeFrac.x, vLocalUv.y);\n"
         + "    }\n"
         + "    if (uVerticalFadeFrac.y > 0.0001) {\n"
-        + "      texColor *= 1.0 - smoothstep(1.0 - uVerticalFadeFrac.y, 1.0, vLocalUv.y);\n"
+        + "      alpha *= 1.0 - smoothstep(1.0 - uVerticalFadeFrac.y, 1.0, vLocalUv.y);\n"
         + "    }\n"
-        + "    gl_FragColor = vec4(texColor, 1.0);\n"
+        + "    gl_FragColor = vec4(texColor, alpha);\n"
         + "    return;\n"
         + "  }\n"
         + "  vec2 pos = vLocalUv * uCardSize;\n"
@@ -278,6 +282,7 @@ public final class CarDisplayGlCompositor {
     private volatile String clusterPrimaryPackage = "";
     private volatile boolean clusterCardOnlyMode = false;
     private volatile int clusterCropOffsetSteps = 0;
+    private volatile int clusterZoomTier = ClusterMapLayout.CLUSTER_ZOOM_DEFAULT;
     private int clusterSwitchSeq = 0;
     private Runnable pendingClusterMapRestore = null;
     private volatile String latestClusterMediaLabel = "";
@@ -315,7 +320,7 @@ public final class CarDisplayGlCompositor {
     private int uCornerRadiusLoc = -1;
     private int uOuterBgLoc = -1;
     private int uBorderColorLoc = -1;
-    private int uRightFadeFracLoc = -1;
+    private int uHorizontalFadeFracLoc = -1;
     private int uVerticalFadeFracLoc = -1;
 
     private int ambientProgramId;
@@ -753,6 +758,20 @@ public final class CarDisplayGlCompositor {
         int clamped = ClusterMapLayout.clampClusterCropOffsetSteps(steps);
         if (clamped == clusterCropOffsetSteps) return;
         clusterCropOffsetSteps = clamped;
+        if (released || glHandler == null) return;
+        glHandler.post(() -> {
+            if (!released && clusterEglSurface != EGL14.EGL_NO_SURFACE) {
+                renderClusterFrameLocked(System.nanoTime(), true);
+                ensureEglCurrentLocked();
+            }
+        });
+    }
+
+    /** Updates the live cluster map zoom tier (WIDE / STANDARD / LARGE) and immediately redraws. */
+    public void setClusterZoomTier(int tier) {
+        int clamped = ClusterMapLayout.clampClusterZoomTier(tier);
+        if (clamped == clusterZoomTier) return;
+        clusterZoomTier = clamped;
         if (released || glHandler == null) return;
         glHandler.post(() -> {
             if (!released && clusterEglSurface != EGL14.EGL_NO_SURFACE) {
@@ -1362,7 +1381,7 @@ public final class CarDisplayGlCompositor {
         uCornerRadiusLoc = GLES20.glGetUniformLocation(programId, "uCornerRadius");
         uOuterBgLoc = GLES20.glGetUniformLocation(programId, "uOuterBg");
         uBorderColorLoc = GLES20.glGetUniformLocation(programId, "uBorderColor");
-        uRightFadeFracLoc = GLES20.glGetUniformLocation(programId, "uRightFadeFrac");
+        uHorizontalFadeFracLoc = GLES20.glGetUniformLocation(programId, "uHorizontalFadeFrac");
         uVerticalFadeFracLoc = GLES20.glGetUniformLocation(programId, "uVerticalFadeFrac");
 
         ambientProgramId = buildProgram(VERTEX_SHADER, AMBIENT_FRAGMENT_SHADER);
@@ -1877,19 +1896,37 @@ public final class CarDisplayGlCompositor {
                 ClusterMapLayout.ClusterMapQuad quad = ClusterMapLayout.computeClusterMapQuad(
                     srcW, srcH, clusterOutW, clusterOutH,
                     clusterSafeX, clusterSafeY, clusterSafeW, clusterSafeH,
-                    clusterPrimaryPackage, hasStructuredGuidance, splitGeo.splitMode, clusterCropOffsetSteps);
+                    clusterPrimaryPackage, hasStructuredGuidance, splitGeo.splitMode,
+                    clusterCropOffsetSteps, clusterZoomTier);
                 mapScale = quad.scale;
+                float leftFadeFrac = ClusterMapLayout.resolveClusterLeftFadeFrac(
+                    quad, clusterOutW, clusterSafeX, clusterSafeW);
                 float rightFadeFrac = ClusterMapLayout.resolveClusterRightFadeFrac(
                     quad, clusterOutW, clusterSafeX, clusterSafeW);
                 float bottomFadeFrac = ClusterMapLayout.resolveClusterBottomFadeFrac(
                     quad, clusterOutH, clusterSafeY, clusterSafeH);
                 float topFadeFrac = ClusterMapLayout.resolveClusterTopFadeFrac(
                     quad, clusterOutH, clusterSafeY, clusterSafeH);
+                boolean hasInsetEdge = quad.ndcLeft > -0.999f || quad.ndcRight < 0.999f
+                    || quad.ndcBottom > -0.999f || quad.ndcTop < 0.999f;
+                if (hasInsetEdge && ambientProgramId != 0) {
+                    drawClusterAmbientBackdropLocked(
+                        oesTexPrimary, stMatrixPrimary, clusterOutW, clusterOutH);
+                }
+                boolean useFeatherBlend = leftFadeFrac > 0.0001f || rightFadeFrac > 0.0001f
+                    || bottomFadeFrac > 0.0001f || topFadeFrac > 0.0001f;
+                if (useFeatherBlend) {
+                    GLES20.glEnable(GLES20.GL_BLEND);
+                    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                }
                 drawCardOesLocked(
                     oesTexPrimary, stMatrixPrimary,
                     quad.ndcLeft, quad.ndcBottom, quad.ndcRight, quad.ndcTop,
                     clusterOutW, clusterOutH, 1.0f, 0.5f, 0f,
-                    rightFadeFrac, bottomFadeFrac, topFadeFrac);
+                    leftFadeFrac, rightFadeFrac, bottomFadeFrac, topFadeFrac);
+                if (useFeatherBlend) {
+                    GLES20.glDisable(GLES20.GL_BLEND);
+                }
             }
 
             if (dockProgramId != 0 && clusterOverlayTexId != 0) {
@@ -1933,6 +1970,7 @@ public final class CarDisplayGlCompositor {
                     || (clusterDiagnosticPending && elapsed >= 500_000_000L))) {
                 log.event("CLUSTER_GL_FRAME", "live=" + showLiveMap + " guidance=" + hasStructuredGuidance
                     + " home=" + homeOverlayVisible + " map=" + clusterPrimaryIsMapApp + " scale=" + mapScale
+                    + " zoomTier=" + clusterZoomTier
                     + " source=" + primarySurfaceWidth + "x" + primarySurfaceHeight
                     + " swaps=" + clusterSwapCount + " frame=" + primaryFrameSerial
                     + " reused=" + (primaryFrameSerial == lastClusterSourceSerial)
@@ -2053,20 +2091,61 @@ public final class CarDisplayGlCompositor {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
     }
 
+    private void drawClusterAmbientBackdropLocked(int texId, float[] matrix, int outW, int outH) {
+        if (ambientProgramId == 0 || ambientAPositionLoc < 0 || ambientATexCoordLoc < 0) return;
+        quadScratch[0] = -1f; quadScratch[1]  = -1f; quadScratch[2]  = 0f; quadScratch[3]  = 0f;
+        quadScratch[4] =  1f; quadScratch[5]  = -1f; quadScratch[6]  = 1f; quadScratch[7]  = 0f;
+        quadScratch[8] = -1f; quadScratch[9]  =  1f; quadScratch[10] = 0f; quadScratch[11] = 1f;
+        quadScratch[12] =  1f; quadScratch[13] =  1f; quadScratch[14] = 1f; quadScratch[15] = 1f;
+        vertexBuffer.clear();
+        vertexBuffer.put(quadScratch);
+        vertexBuffer.position(0);
+
+        GLES20.glUseProgram(ambientProgramId);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId);
+        GLES20.glUniform1i(ambientUTextureLoc, 0);
+        GLES20.glUniformMatrix4fv(ambientUTexMatrixLoc, 1, false, matrix, 0);
+        if (ambientUZoomLoc >= 0) GLES20.glUniform1f(ambientUZoomLoc, 1.0f);
+        if (ambientUZoomCenterULoc >= 0) GLES20.glUniform1f(ambientUZoomCenterULoc, 0.5f);
+        if (ambientUCardSizeLoc >= 0) {
+            GLES20.glUniform2f(ambientUCardSizeLoc, Math.max(1f, (float) outW), Math.max(1f, (float) outH));
+        }
+        if (ambientUCornerRadiusLoc >= 0) GLES20.glUniform1f(ambientUCornerRadiusLoc, 0f);
+        if (ambientUOuterBgLoc >= 0) GLES20.glUniform3f(ambientUOuterBgLoc, 0f, 0f, 0f);
+        if (ambientUBorderColorLoc >= 0) GLES20.glUniform4f(ambientUBorderColorLoc, 0f, 0f, 0f, 0f);
+        if (ambientUAmbientDimLoc >= 0) {
+            GLES20.glUniform1f(ambientUAmbientDimLoc, nightMode ? 0.34f : 0.42f);
+        }
+
+        vertexBuffer.position(0);
+        GLES20.glEnableVertexAttribArray(ambientAPositionLoc);
+        GLES20.glVertexAttribPointer(ambientAPositionLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer);
+        vertexBuffer.position(2);
+        GLES20.glEnableVertexAttribArray(ambientATexCoordLoc);
+        GLES20.glVertexAttribPointer(ambientATexCoordLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer);
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+        GLES20.glDisableVertexAttribArray(ambientAPositionLoc);
+        GLES20.glDisableVertexAttribArray(ambientATexCoordLoc);
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
+    }
+
     private void drawCardOesLocked(
             int texId, float[] matrix,
             float ndcLeft, float ndcBottom, float ndcRight, float ndcTop,
             int cardWidthPx, int cardHeightPx, float zoom, float zoomCenterU, float cornerRadiusPx) {
         drawCardOesLocked(
             texId, matrix, ndcLeft, ndcBottom, ndcRight, ndcTop,
-            cardWidthPx, cardHeightPx, zoom, zoomCenterU, cornerRadiusPx, 0f, 0f, 0f);
+            cardWidthPx, cardHeightPx, zoom, zoomCenterU, cornerRadiusPx, 0f, 0f, 0f, 0f);
     }
 
     private void drawCardOesLocked(
             int texId, float[] matrix,
             float ndcLeft, float ndcBottom, float ndcRight, float ndcTop,
             int cardWidthPx, int cardHeightPx, float zoom, float zoomCenterU, float cornerRadiusPx,
-            float rightFadeFrac, float bottomFadeFrac, float topFadeFrac) {
+            float leftFadeFrac, float rightFadeFrac, float bottomFadeFrac, float topFadeFrac) {
         quadScratch[0] = ndcLeft;  quadScratch[1]  = ndcBottom; quadScratch[2]  = 0f; quadScratch[3]  = 0f;
         quadScratch[4] = ndcRight; quadScratch[5]  = ndcBottom; quadScratch[6]  = 1f; quadScratch[7]  = 0f;
         quadScratch[8] = ndcLeft;  quadScratch[9]  = ndcTop;    quadScratch[10] = 0f; quadScratch[11] = 1f;
@@ -2106,8 +2185,11 @@ public final class CarDisplayGlCompositor {
                 GLES20.glUniform4f(uBorderColorLoc, 0.059f, 0.090f, 0.165f, 0.10f);
             }
         }
-        if (uRightFadeFracLoc >= 0) {
-            GLES20.glUniform1f(uRightFadeFracLoc, Math.max(0f, Math.min(0.5f, rightFadeFrac)));
+        if (uHorizontalFadeFracLoc >= 0) {
+            GLES20.glUniform2f(
+                uHorizontalFadeFracLoc,
+                Math.max(0f, Math.min(0.5f, leftFadeFrac)),
+                Math.max(0f, Math.min(0.5f, rightFadeFrac)));
         }
         if (uVerticalFadeFracLoc >= 0) {
             GLES20.glUniform2f(

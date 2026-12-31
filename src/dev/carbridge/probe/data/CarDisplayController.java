@@ -190,6 +190,7 @@ public final class CarDisplayController {
     private static volatile boolean primaryShowingHome = false;
     private static volatile boolean clusterCardOnlyMode = false;
     private static volatile int clusterCropOffsetSteps = 0;
+    private static volatile int clusterZoomTier = dev.carbridge.probe.domain.ClusterMapLayout.CLUSTER_ZOOM_DEFAULT;
     private static volatile boolean activeDisplayCarModeStarted = false;
     private static volatile String activeDisplayCarModePkg = null;
     private static volatile int displayScaleMode = CarDisplayLayout.DISPLAY_SCALE_MODE_CAR_LARGE;
@@ -403,6 +404,20 @@ public final class CarDisplayController {
 
     public static int getClusterCropOffsetSteps() {
         return clusterCropOffsetSteps;
+    }
+
+    /** Updates live cluster map zoom tier (WIDE / STANDARD / LARGE). */
+    public static void setClusterZoomTier(int tier) {
+        int clamped = dev.carbridge.probe.domain.ClusterMapLayout.clampClusterZoomTier(tier);
+        clusterZoomTier = clamped;
+        CarDisplayGlCompositor comp = activeCompositor;
+        if (comp != null) {
+            comp.setClusterZoomTier(clamped);
+        }
+    }
+
+    public static int getClusterZoomTier() {
+        return clusterZoomTier;
     }
 
     /** Updates secondary {@code type=111} cluster safeArea and {@code showETA} flags. */
@@ -1603,6 +1618,7 @@ public final class CarDisplayController {
                         compositor.setNightMode(carNightMode);
                         compositor.setClusterCardOnlyMode(clusterCardOnlyMode);
                         compositor.setClusterCropOffsetSteps(clusterCropOffsetSteps);
+                        compositor.setClusterZoomTier(clusterZoomTier);
                         String rebindPkg = resolveEffectiveClusterMapPackage();
                         boolean rebindIsMap = !rebindPkg.isEmpty();
                         compositor.setClusterPrimaryMapState(
