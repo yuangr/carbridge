@@ -1193,13 +1193,14 @@ public final class CarDisplayLayout {
     }
 
     /**
-     * Returns {@code true} for portrait-locked mobile music apps (QQ Music, Kugou, Kuwo, Soda Music)
-     * that need lightweight non-{@code NOSENSOR} PlatformCompat orientation/resize overrides on the
-     * landscape car display.
+     * Returns {@code true} for portrait-locked mobile music apps (NetEase Cloud Music, QQ Music,
+     * Kugou, Kuwo, Soda Music) that need lightweight non-{@code NOSENSOR} PlatformCompat
+     * orientation/resize overrides on the landscape car display.
      */
     public static boolean shouldApplyPortraitMusicLandscapeCompatOverrides(String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
-        return AppCatalog.PKG_QQ_MUSIC.equals(pkg)
+        return AppCatalog.PKG_NETEASE_MUSIC.equals(pkg)
+            || AppCatalog.PKG_QQ_MUSIC.equals(pkg)
             || "com.kugou.android".equals(pkg)
             || "com.kugou.android.lite".equals(pkg)
             || "cn.kuwo.player".equals(pkg)

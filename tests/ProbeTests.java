@@ -22027,6 +22027,41 @@ public final class ProbeTests {
         CarDisplayLayout.SplitGeometry narrow = CarDisplayLayout.computeSplit(1920, 720, true, 0, true);
         ok(DaemonRecoveryPolicy.sessionAppSpecForPresentation(narrow, splitSpec, AppCatalog.PKG_APPLE_MUSIC, true, false) == splitSpec,
             "R259e: non-appSplit head units leave spec unchanged");
+        runRound260Tests();
+    }
+
+    private static void runRound260Tests() {
+        // R260a: BMW /info static descriptor modes.res=[1:tt=1,2:tt=1] is NOT an active screen hold
+        Map<String, Object> takeMain = new LinkedHashMap<>();
+        takeMain.put("resourceID", 1L);
+        takeMain.put("transferType", 1L);
+        Map<String, Object> takeAudio = new LinkedHashMap<>();
+        takeAudio.put("resourceID", 2L);
+        takeAudio.put("transferType", 1L);
+        Map<String, Object> infoStaticTake = Collections.singletonMap(
+            "modes", Collections.singletonMap("resources", Arrays.asList(takeMain, takeAudio)));
+        ok(!InfoDescriptorParser.isInitialMainScreenHeldByAccessory(infoStaticTake),
+            "R260a: static /info modes.res=[1:tt=1,2:tt=1] must not block startup auto-jump");
+
+        // Borrow (tt=3) and Accessory ownership (entity=2) must still block premature auto-jump
+        Map<String, Object> borrowMain = new LinkedHashMap<>();
+        borrowMain.put("resourceID", 1L);
+        borrowMain.put("transferType", 3L);
+        Map<String, Object> entityAcc = new LinkedHashMap<>();
+        entityAcc.put("resourceID", 1L);
+        entityAcc.put("entity", 2L);
+        ok(InfoDescriptorParser.isInitialMainScreenHeldByAccessory(
+                Collections.singletonMap("modes", Collections.singletonMap("resources", Collections.singletonList(borrowMain))))
+                && InfoDescriptorParser.isInitialMainScreenHeldByAccessory(
+                    Collections.singletonMap("modes", Collections.singletonMap("resources", Collections.singletonList(entityAcc)))),
+            "R260a: active borrow (tt=3) and accessory entity=2 still hold initial screen");
+
+        // R260b: NetEase Cloud Music must receive lightweight landscape resize compat overrides
+        ok(CarDisplayLayout.shouldApplyPortraitMusicLandscapeCompatOverrides(AppCatalog.PKG_NETEASE_MUSIC)
+                && CarDisplayLayout.shouldApplyLightweightLandscapeCompatOverrides(AppCatalog.PKG_NETEASE_MUSIC)
+                && CarDisplayLayout.shouldApplyPortraitMusicLandscapeCompatOverrides(AppCatalog.PKG_QQ_MUSIC)
+                && !CarDisplayLayout.shouldApplyPortraitMusicLandscapeCompatOverrides(AppCatalog.PKG_APPLE_MUSIC),
+            "R260b: NetEase Cloud Music receives lightweight landscape compat overrides to prevent SizeCompat letterboxing");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

@@ -2,6 +2,13 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.4 · 2026-12-31（修复宝马 `/info modes.res=[1:tt=1]` 误拦冷启动自动跳转与网易云音乐全屏切分屏黑边异常）
+- **修复宝马冷启动自动跳转被 `/info modes.res=[1:tt=1,2:tt=1]` 误拦截**：`InfoDescriptorParser.isAccessoryHoldEntry()` 移除 `tt == 1` 判断，仅在 `entity == 2`（Accessory）或 `transferType == 3`（Borrow）时视为车机持屏，恢复等待 `AUTH_SUCCEEDED` 完成后的自动跳转。
+- **修复网易云音乐全屏（`3544×1080`）切双屏（`1920×1080`）触发 SizeCompat 上下黑边压缩**：
+  - `CarDisplayLayout.shouldApplyPortraitMusicLandscapeCompatOverrides()` 补齐 `AppCatalog.PKG_NETEASE_MUSIC`。
+  - `CarDisplayController.resizeAppSurfaceIfNeeded()` 改为先同步 `compositor.setAppSurfaceBufferSize(target)` 再执行 `resizeAppDisplayOnDaemon()`，失败或会话变化时自动回滚至原尺寸。
+- **测试与校验**：新增 `R260`，全部 **4718 assertions** 通过。`carbridge-0.9.4.apk`（`versionCode 904`，SHA-256 `d1b42952bb5b56fcd406a6a9e1275deb24e52994668511ec360dd29a16ca3ca2`）。详见 [releases/v0.9.4.md](releases/v0.9.4.md)。
+
 ## 0.9.3 · 2026-12-31（修复冷启动自动跳转卡原车界面、非地图 UI 上下文被覆盖，并支持全屏宽屏应用与环境模糊黑边）
 - **P0 修复冷启动自动跳转卡在原车界面且连续点击 `requestUI` 无响应**：
   - `InfoDescriptorParser` 新增 `isInitialMainScreenHeldByAccessory()` 并在 `DisplayDescriptor` 暴露 `initialMainScreenHeldByAccessory`，同时在 `AIRPLAY_INFO_EXTRA` 输出 `modes.res=[...]`（支持 `resourceID=1` 的 `entity=2`、`transferType=3/1`）。

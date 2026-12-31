@@ -1948,8 +1948,15 @@ public final class CarDisplayController {
         if (target == null || target == prev) {
             return;
         }
+        CarDisplayGlCompositor compositor = activeCompositor;
+        if (compositor != null) {
+            compositor.setAppSurfaceBufferSize(target.width, target.height);
+        }
         if (!resizeAppDisplayOnDaemon(binder, target.width, target.height, target.dpi)
                 || binder != daemonBinder || curAppId != appDisplayId) {
+            if (compositor != null && prev != null) {
+                compositor.setAppSurfaceBufferSize(prev.width, prev.height);
+            }
             if (log != null) {
                 log.event("VDISPLAY_APP_RESIZE_FAILED", "displayId=" + curAppId
                     + " pkg=" + (lastAppDisplayPackage != null ? lastAppDisplayPackage : "")
@@ -1959,10 +1966,6 @@ public final class CarDisplayController {
             return;
         }
         activeAppSurfaceSpec = target;
-        CarDisplayGlCompositor compositor = activeCompositor;
-        if (compositor != null) {
-            compositor.setAppSurfaceBufferSize(target.width, target.height);
-        }
         if (log != null) {
             String prevDesc = prev != null ? (prev.width + "x" + prev.height + "@" + prev.dpi) : "none";
             log.event("VDISPLAY_APP_RESIZED", "displayId=" + curAppId

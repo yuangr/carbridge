@@ -614,7 +614,7 @@ public final class InfoDescriptorParser {
             return true;
         }
         Long tt = BinaryPlistReader.getLong(m, "transferType");
-        return tt != null && (tt.intValue() == 3 || tt.intValue() == 1);
+        return tt != null && tt.intValue() == 3;
     }
 
     public static String parseInfoBody(byte[] body, ProbeSession.Log log) {
