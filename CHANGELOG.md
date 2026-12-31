@@ -2,6 +2,15 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.5 · 2026-12-31（横屏/动态缩放兼容覆盖改为 Manifest 自动探测 + `CATEGORY_AUDIO` 自动发现）
+- **Manifest 自动探测轻量横屏/动态缩放兼容覆盖**：
+  - `CarDisplayLayout` 新增 `isRestrictiveCarOrientation()`、`isNonResizeableActivityMode()` 与 `shouldAutoApplyLightweightCompatFromManifest()`。
+  - `CarDisplayDaemon.probeManifestNeedsLightweightCompat()` 解析启动页（支持 `<activity-alias>` 穿透至 `targetActivity`）及全包活动比例并做会话级缓存（断连清空）：锁竖屏、不可缩放、`maxAspectRatio < 3.3` 或半数以上活动受限的 App 自动启用轻量覆盖（`manifest_auto(...)`），原生自适应 App（如 Apple Music、YouTube Music）自动跳过（`skip:<pkg>(...)`），零副作用。
+  - `enforceLandscapeIfPortrait()` 同步复用 `needsLightweightLandscapeCompat(pkg, topCls)`；原清单保留作离线/运行时兜底。
+- **扩展音频 App 自动发现**：`CarDisplayController.scanAndPrewarmInstalledVideoAppsAsync()` 补充扫描 `ApplicationInfo.CATEGORY_AUDIO`，让未实现 `MediaBrowserService` 的第三方音乐/播客 App 也可自动注册为全屏铺满宽屏应用。
+- **守护进程自动热更新**：`CarDisplayProtocol.DAEMON_BUILD_REVISION` 升至 **`858`**。
+- **测试与校验**：新增 `R261`，全部 **4724 assertions** 通过。`carbridge-0.9.5.apk`（`versionCode 905`，SHA-256 `685490ffe0ec6146db05d68e9c566da88ae8caaf4e41767b8f8c7815e27025cd`）。详见 [releases/v0.9.5.md](releases/v0.9.5.md)。
+
 ## 0.9.4 · 2026-12-31（修复宝马 `/info modes.res=[1:tt=1]` 误拦冷启动自动跳转与网易云音乐全屏切分屏黑边异常）
 - **修复宝马冷启动自动跳转被 `/info modes.res=[1:tt=1,2:tt=1]` 误拦截**：`InfoDescriptorParser.isAccessoryHoldEntry()` 移除 `tt == 1` 判断，仅在 `entity == 2`（Accessory）或 `transferType == 3`（Borrow）时视为车机持屏，恢复等待 `AUTH_SUCCEEDED` 完成后的自动跳转。
 - **修复网易云音乐全屏（`3544×1080`）切双屏（`1920×1080`）触发 SizeCompat 上下黑边压缩**：

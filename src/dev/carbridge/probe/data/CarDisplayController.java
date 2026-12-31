@@ -5404,6 +5404,13 @@ public final class CarDisplayController {
                                 && (ai.flags & android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
                             if (isSystem && !AppCatalog.isKnownVideoPackage(pkg)) continue;
                             if (android.os.Build.VERSION.SDK_INT >= 26
+                                    && ai.category == android.content.pm.ApplicationInfo.CATEGORY_AUDIO
+                                    && !AppCatalog.isKnownVideoPackage(pkg)
+                                    && !AppCatalog.isKnownNavPackage(pkg)) {
+                                audioOnlyMediaServices.add(pkg);
+                                continue;
+                            }
+                            if (android.os.Build.VERSION.SDK_INT >= 26
                                     && ai.category == android.content.pm.ApplicationInfo.CATEGORY_VIDEO
                                     && !audioOnlyMediaServices.contains(pkg)) {
                                 detected.add(pkg);

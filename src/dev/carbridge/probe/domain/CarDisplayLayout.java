@@ -1197,6 +1197,40 @@ public final class CarDisplayLayout {
      * Kugou, Kuwo, Soda Music) that need lightweight non-{@code NOSENSOR} PlatformCompat
      * orientation/resize overrides on the landscape car display.
      */
+    public static boolean isRestrictiveCarOrientation(int screenOrientation) {
+        return screenOrientation == 1    // SCREEN_ORIENTATION_PORTRAIT
+            || screenOrientation == 3    // SCREEN_ORIENTATION_BEHIND
+            || screenOrientation == 5    // SCREEN_ORIENTATION_NOSENSOR
+            || screenOrientation == 7    // SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            || screenOrientation == 9    // SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            || screenOrientation == 12   // SCREEN_ORIENTATION_USER_PORTRAIT
+            || screenOrientation == 14;  // SCREEN_ORIENTATION_LOCKED
+    }
+
+    public static boolean isNonResizeableActivityMode(int resizeMode) {
+        return resizeMode == 0           // RESIZE_MODE_UNRESIZEABLE
+            || resizeMode == 6;          // RESIZE_MODE_FORCE_RESIZABLE_PORTRAIT_ONLY
+    }
+
+    public static boolean shouldAutoApplyLightweightCompatFromManifest(
+            int launcherOrientation,
+            int launcherResizeMode,
+            float launcherMaxAspectRatio,
+            int totalActivities,
+            int restrictiveOrientationActivities,
+            int nonResizeableActivities) {
+        if (isRestrictiveCarOrientation(launcherOrientation)
+                || isNonResizeableActivityMode(launcherResizeMode)) {
+            return true;
+        }
+        if (launcherMaxAspectRatio > 0f && launcherMaxAspectRatio < 3.3f) {
+            return true;
+        }
+        return totalActivities >= 4
+            && (restrictiveOrientationActivities * 2 >= totalActivities
+                || nonResizeableActivities * 2 >= totalActivities);
+    }
+
     public static boolean shouldApplyPortraitMusicLandscapeCompatOverrides(String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         return AppCatalog.PKG_NETEASE_MUSIC.equals(pkg)

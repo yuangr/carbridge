@@ -22062,6 +22062,52 @@ public final class ProbeTests {
                 && CarDisplayLayout.shouldApplyPortraitMusicLandscapeCompatOverrides(AppCatalog.PKG_QQ_MUSIC)
                 && !CarDisplayLayout.shouldApplyPortraitMusicLandscapeCompatOverrides(AppCatalog.PKG_APPLE_MUSIC),
             "R260b: NetEase Cloud Music receives lightweight landscape compat overrides to prevent SizeCompat letterboxing");
+        runRound261Tests();
+    }
+
+    private static void runRound261Tests() {
+        // R261a: restrictive screenOrientation codes
+        ok(CarDisplayLayout.isRestrictiveCarOrientation(1)      // PORTRAIT
+                && CarDisplayLayout.isRestrictiveCarOrientation(3)  // BEHIND
+                && CarDisplayLayout.isRestrictiveCarOrientation(5)  // NOSENSOR
+                && CarDisplayLayout.isRestrictiveCarOrientation(7)  // SENSOR_PORTRAIT
+                && CarDisplayLayout.isRestrictiveCarOrientation(9)  // REVERSE_PORTRAIT
+                && CarDisplayLayout.isRestrictiveCarOrientation(12) // USER_PORTRAIT
+                && CarDisplayLayout.isRestrictiveCarOrientation(14) // LOCKED
+                && !CarDisplayLayout.isRestrictiveCarOrientation(-1) // UNSPECIFIED
+                && !CarDisplayLayout.isRestrictiveCarOrientation(0)  // LANDSCAPE
+                && !CarDisplayLayout.isRestrictiveCarOrientation(2)  // USER
+                && !CarDisplayLayout.isRestrictiveCarOrientation(4)  // SENSOR
+                && !CarDisplayLayout.isRestrictiveCarOrientation(6)  // SENSOR_LANDSCAPE
+                && !CarDisplayLayout.isRestrictiveCarOrientation(10) // FULL_SENSOR
+                && !CarDisplayLayout.isRestrictiveCarOrientation(13), // FULL_USER
+            "R261a: classifies restrictive vs adaptive screenOrientation values");
+
+        // R261b: non-resizeable activity modes
+        ok(CarDisplayLayout.isNonResizeableActivityMode(0)      // RESIZE_MODE_UNRESIZEABLE
+                && CarDisplayLayout.isNonResizeableActivityMode(6)  // RESIZE_MODE_FORCE_RESIZABLE_PORTRAIT_ONLY
+                && !CarDisplayLayout.isNonResizeableActivityMode(-1)
+                && !CarDisplayLayout.isNonResizeableActivityMode(1)
+                && !CarDisplayLayout.isNonResizeableActivityMode(2)
+                && !CarDisplayLayout.isNonResizeableActivityMode(4)
+                && !CarDisplayLayout.isNonResizeableActivityMode(5)
+                && !CarDisplayLayout.isNonResizeableActivityMode(7),
+            "R261b: classifies non-resizeable activity resizeMode values");
+
+        // R261c: real-device APK manifest profiles & unknown future apps
+        ok(CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(14, 0, 0f, 685, 583, 685)
+                && CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(14, -1, 0f, 685, 583, 0),
+            "R261c: NetEase Cloud Music manifest profile auto-enables lightweight compat");
+        ok(CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(1, 2, 0f, 473, 341, 0),
+            "R261c: QQ Music manifest profile auto-enables lightweight compat");
+        ok(CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 2, 2.1f, 10, 1, 0)
+                && CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 2, 0f, 10, 6, 0)
+                && CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 0, 0f, 5, 0, 5),
+            "R261c: unknown future apps caught via maxAspectRatio, majority portrait, or unresizeable");
+        ok(!CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 2, 0f, 22, 1, 0)
+                && !CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 2, 0f, 11, 2, 1)
+                && !CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(-1, 2, 3.6f, 10, 1, 0),
+            "R261c: adaptive Apple Music, YouTube Music, and wide-capable apps skip compat overrides");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

@@ -126,6 +126,10 @@ public final class CarDisplayDaemon {
     private final Set<String> compatOverriddenPackages = Collections.synchronizedSet(new LinkedHashSet<>());
     private final Set<String> prewarmedOnlyCompatPackages = Collections.synchronizedSet(new LinkedHashSet<>());
     private final Set<Integer> freeformLandscapeTaskIds = Collections.synchronizedSet(new LinkedHashSet<>());
+    private final java.util.concurrent.ConcurrentHashMap<String, Boolean> manifestCompatCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, String> manifestCompatReasonCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
     private volatile String lastCompatDiag = "none";
 
     private VirtualDisplay activeVirtualDisplay;
@@ -3010,12 +3014,102 @@ public final class CarDisplayDaemon {
      * ordinary apps can keep altered orientation behavior after CarBridge is stopped. Keep these
      * changes restricted to apps that need landscape compatibility on the vehicle display.</p>
      */
+    private static int readActivityResizeMode(android.content.pm.ActivityInfo ai) {
+        if (ai == null) return -1;
+        try {
+            return ai.getClass().getField("resizeMode").getInt(ai);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static float readActivityMaxAspectRatio(android.content.pm.ActivityInfo ai) {
+        if (ai == null) return 0f;
+        try {
+            return ai.getClass().getField("maxAspectRatio").getFloat(ai);
+        } catch (Throwable ignored) {
+            return 0f;
+        }
+    }
+
+    private boolean probeManifestNeedsLightweightCompat(String pkg, String cls) {
+        Boolean cached = manifestCompatCache.get(pkg);
+        if (cached != null) return cached.booleanValue();
+        Context ctx = shellContext;
+        if (ctx == null) return false;
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            android.content.pm.ActivityInfo launcherAi = null;
+            if (cls != null && !cls.isEmpty()) {
+                try {
+                    launcherAi = pm.getActivityInfo(new ComponentName(pkg, cls), 0);
+                } catch (Throwable ignored) {}
+            }
+            if (launcherAi == null) {
+                try {
+                    Intent launch = pm.getLaunchIntentForPackage(pkg);
+                    if (launch != null && launch.getComponent() != null) {
+                        launcherAi = pm.getActivityInfo(launch.getComponent(), 0);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (launcherAi != null && launcherAi.targetActivity != null && !launcherAi.targetActivity.isEmpty()) {
+                try {
+                    launcherAi = pm.getActivityInfo(new ComponentName(pkg, launcherAi.targetActivity), 0);
+                } catch (Throwable ignored) {}
+            }
+            int launcherOrient = launcherAi != null ? launcherAi.screenOrientation : -1;
+            int launcherResize = readActivityResizeMode(launcherAi);
+            float launcherMaxAr = readActivityMaxAspectRatio(launcherAi);
+            int total = 0;
+            int restrictive = 0;
+            int nonResizeable = 0;
+            android.content.pm.PackageInfo pi = pm.getPackageInfo(
+                pkg, android.content.pm.PackageManager.GET_ACTIVITIES);
+            if (pi != null && pi.activities != null) {
+                for (android.content.pm.ActivityInfo ai : pi.activities) {
+                    if (ai == null) continue;
+                    total++;
+                    if (CarDisplayLayout.isRestrictiveCarOrientation(ai.screenOrientation)) {
+                        restrictive++;
+                    }
+                    if (CarDisplayLayout.isNonResizeableActivityMode(readActivityResizeMode(ai))) {
+                        nonResizeable++;
+                    }
+                }
+            }
+            boolean needed = CarDisplayLayout.shouldAutoApplyLightweightCompatFromManifest(
+                launcherOrient, launcherResize, launcherMaxAr, total, restrictive, nonResizeable);
+            String reason = "o=" + launcherOrient + ",r=" + launcherResize
+                + ",ar=" + launcherMaxAr + ",p=" + restrictive + "/" + total
+                + ",nr=" + nonResizeable;
+            manifestCompatCache.put(pkg, Boolean.valueOf(needed));
+            manifestCompatReasonCache.put(pkg, reason);
+            return needed;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean needsLightweightLandscapeCompat(String pkg, String cls) {
+        if (pkg == null || pkg.isEmpty() || "dev.carbridge.probe".equals(pkg)) return false;
+        if (CarDisplayLayout.shouldApplyLandscapeCompatOverrides(pkg)) return false;
+        return probeManifestNeedsLightweightCompat(pkg, cls)
+            || CarDisplayLayout.shouldApplyLightweightLandscapeCompatOverrides(pkg);
+    }
+
     private boolean applyLandscapeCompatOverrides(String pkg, boolean allowKill) {
+        return applyLandscapeCompatOverrides(pkg, null, allowKill);
+    }
+
+    private boolean applyLandscapeCompatOverrides(String pkg, String cls, boolean allowKill) {
         if (pkg == null || pkg.isEmpty() || "dev.carbridge.probe".equals(pkg)) return false;
         boolean isNav = CarDisplayLayout.shouldApplyLandscapeCompatOverrides(pkg);
-        boolean isLightweight = !isNav && CarDisplayLayout.shouldApplyLightweightLandscapeCompatOverrides(pkg);
+        boolean isLightweight = !isNav && needsLightweightLandscapeCompat(pkg, cls);
+        String reason = manifestCompatReasonCache.get(pkg);
         if (!isNav && !isLightweight) {
-            lastCompatDiag = "skip:" + pkg;
+            lastCompatDiag = reason != null ? ("skip:" + pkg + "(" + reason + ")") : ("skip:" + pkg);
             return false;
         }
         if (!isSafePackageName(pkg)) return false;
@@ -3088,7 +3182,10 @@ public final class CarDisplayDaemon {
                 errMsg = trimmed;
             }
         }
-        lastCompatDiag = pkg + ":" + CarDisplayLayout.summarizeCompatShellOutput(errMsg, okCount, changes.length);
+        String diagSummary = CarDisplayLayout.summarizeCompatShellOutput(errMsg, okCount, changes.length);
+        lastCompatDiag = (reason != null && Boolean.TRUE.equals(manifestCompatCache.get(pkg)))
+            ? (pkg + ":manifest_auto(" + reason + "):" + diagSummary)
+            : (pkg + ":" + diagSummary);
         boolean applied = okCount > 0;
         if (applied) {
             compatOverriddenPackages.add(pkg);
@@ -3115,6 +3212,8 @@ public final class CarDisplayDaemon {
             compatOverriddenPackages.clear();
             prewarmedOnlyCompatPackages.clear();
         }
+        manifestCompatCache.clear();
+        manifestCompatReasonCache.clear();
         StringBuilder sb = new StringBuilder();
         for (String p : pkgs) {
             if (isSafePackageName(p)) {
@@ -3695,7 +3794,8 @@ public final class CarDisplayDaemon {
                 String topPkg = rti.topActivity != null ? rti.topActivity.getPackageName() : null;
                 String basePkg = rti.baseActivity != null ? rti.baseActivity.getPackageName() : null;
                 String pkg = (topPkg != null && !topPkg.isEmpty()) ? topPkg : basePkg;
-                if (!CarDisplayLayout.shouldApplyLightweightLandscapeCompatOverrides(pkg)
+                String topCls = rti.topActivity != null ? rti.topActivity.getClassName() : null;
+                if (!needsLightweightLandscapeCompat(pkg, topCls)
                         && !CarDisplayLayout.shouldApplyLandscapeCompatOverrides(pkg)) {
                     break;
                 }
@@ -4487,7 +4587,7 @@ public final class CarDisplayDaemon {
         // Never reset video compat overrides mid-session: wiping them while the process is alive
         // causes Bilibili to fall back to portrait when switched back onto the car display.
         // resetAllCompatOverrides() cleans them up on CarPlay disconnect.
-        boolean compatNewlyApplied = applyLandscapeCompatOverrides(pkg, !hasTask);
+        boolean compatNewlyApplied = applyLandscapeCompatOverrides(pkg, cls, !hasTask);
 
         // Heal any task left in WINDOWING_MODE_FREEFORM (5) by v0.8.5 so Freeform Z-order never
         // covers subsequent FULLSCREEN apps or causes dual-resumed GPU contention.
