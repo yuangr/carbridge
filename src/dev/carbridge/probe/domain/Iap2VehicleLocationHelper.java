@@ -817,6 +817,34 @@ public final class Iap2VehicleLocationHelper {
         }
     }
 
+    public static final long DR_MAX_HOLD_MS = 45_000L;
+    public static final float PARKED_DR_SPEED_THRESHOLD_MPS = 0.25f;
+
+    /**
+     * Returns {@code true} when pure dead-reckoning ({@code fixQuality == 6}) vehicle GNSS fixes
+     * should be paused in favor of native phone GNSS: immediately while parked still in
+     * {@code P}, or after {@link #DR_MAX_HOLD_MS} continuously in {@code q=6} while driving.
+     */
+    public static boolean shouldPauseDrInjection(
+            int fixQuality,
+            char gear,
+            boolean hasSpeed,
+            float speedMps,
+            long consecutiveDrSinceMs,
+            long nowMs) {
+        if (fixQuality != 6) {
+            return false;
+        }
+        boolean parkedStill = (gear == 'P' || gear == 'p')
+            && (!hasSpeed || speedMps <= PARKED_DR_SPEED_THRESHOLD_MPS);
+        if (parkedStill) {
+            return true;
+        }
+        return consecutiveDrSinceMs > 0L
+            && nowMs >= consecutiveDrSinceMs
+            && (nowMs - consecutiveDrSinceMs) >= DR_MAX_HOLD_MS;
+    }
+
     /** Coordinate datum detected for incoming vehicle iAP2 {@code $GPGGA}/{@code $GPRMC} fixes. */
     public enum GnssDatumMode {
         AUTO_PENDING,

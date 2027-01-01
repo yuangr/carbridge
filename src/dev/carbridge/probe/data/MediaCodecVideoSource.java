@@ -745,6 +745,10 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                             }
                             if (awaitingSyncFrameAfterDrop && !isKey) {
                                 droppedStaleFrames++;
+                                if (DaemonRecoveryPolicy.shouldReportStaleFrameDrops(
+                                        droppedStaleFrames, reportedDrops, false)) {
+                                    reportSkippedFrames(true);
+                                }
                                 codec.releaseOutputBuffer(outputIndex, false);
                                 continue;
                             }
@@ -776,7 +780,8 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
                     consecutiveStaleNonIdrDrops = 0;
                     awaitingSyncFrameAfterDrop = false;
                 } else if (DaemonRecoveryPolicy.shouldGateNonIdrUntilSyncAfterDrop(staleSkippedThisPoll, false)) {
-                    if (droppedStaleFrames == staleSkippedThisPoll || (droppedStaleFrames % 50L) < staleSkippedThisPoll) {
+                    if (DaemonRecoveryPolicy.shouldReportStaleFrameDrops(
+                            droppedStaleFrames, reportedDrops, false)) {
                         reportSkippedFrames(true);
                     }
                     awaitingSyncFrameAfterDrop = true;
@@ -1173,7 +1178,10 @@ public final class MediaCodecVideoSource implements VideoFrameSource {
 
     @Override
     public synchronized void release() {
-        reportSkippedFrames(false);
+        if (DaemonRecoveryPolicy.shouldReportStaleFrameDrops(
+                droppedStaleFrames, reportedDrops, true)) {
+            reportSkippedFrames(false);
+        }
         released = true;
         if (!altScreenMode && registeredSyncFrameRequester != null) {
             CarDisplayController.clearVideoSyncFrameRequester(registeredSyncFrameRequester);

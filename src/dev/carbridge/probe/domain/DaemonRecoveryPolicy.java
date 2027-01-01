@@ -1231,6 +1231,22 @@ public final class DaemonRecoveryPolicy {
             || nowMs - Math.max(teardownDoneMs, modeNormalSinceMs) < POST_TELEPHONY_MODE_NORMAL_SETTLE_MS;
     }
 
+    public static final long STALE_FRAME_DROP_REPORT_STEP = 50L;
+
+    /**
+     * Returns {@code true} when accumulated stale video frame drops should be emitted as
+     * {@code VIDEO_STALE_FRAMES_DROPPED}. Suppresses disconnect/teardown flushes so post-EOF
+     * cleanup never inflates live session health metrics.
+     */
+    public static boolean shouldReportStaleFrameDrops(
+            long droppedStaleFrames, long reportedDrops, boolean isReleasing) {
+        if (isReleasing || droppedStaleFrames <= reportedDrops) {
+            return false;
+        }
+        return reportedDrops == 0L
+            || (droppedStaleFrames - reportedDrops) >= STALE_FRAME_DROP_REPORT_STEP;
+    }
+
     /**
      * Returns true when the daemon should hot-swap its loopback {@code AudioPolicy + AudioRecord}
      * pair during the post-call watch window because active media is capturing digital-zero PCM.

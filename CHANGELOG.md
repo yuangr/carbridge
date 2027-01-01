@@ -2,6 +2,20 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.10 · 2027-01-01（根治 BMW iDrive 8.5 仪表盘切换黑屏、码率恢复锁定、Media3 暂停兜底与驻车 GNSS 过滤）
+- **根治 BMW iDrive 8.5 仪表盘切换再切回与断流重开黑屏**：
+  - 经多轮宝马 i3 实车日志交叉核验，凡发送 `TEARDOWN type=111`（`tds>=1`）的会话后续 `SETUP type=111` 均无法点亮仪表盘，而保持 `keepAlive=true`（`tds=0`）的会话连续多次 `stopUI → showUI` 均正常点亮。
+  - `EventChannelListener` 在 `stopUI` 恢复 `keepAlive=true` 且仅在 `activeNow == true` 时置位 `altScreenIdrResetRequested=true`；在 `showUI` 时若 `activeNow && wasPaused` 保留该标志以触发 `VIDEO_CODEC_CONFIG_REFRESHED + live IDR`，若 `!activeNow` 则清零避免重复下发 `VideoConfig`。
+  - `ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose()`、`sendPeerCloseTeardownIfPending()` 与 `shouldTeardownClusterAfterLongStopUi()` 对 BMW IC（含 IDC23）返回 `false` 并清理 pending 标志（仅保留 `SETUP 400` 兜底重试）；保留 `altScreenVisibleBeforePeerClose` 避免 `take(1)` 静默断流后干等 `showUI`。
+- **修复瞬时拥塞后视频码率 5 分钟锁定不恢复**：
+  - `VideoBitrateAdapter` 将 `CONGESTION_CEILING_HOLD_MS` 收敛至 `90s`、`CLEAN_WRITE_MS` 放宽至 `25ms`，并新增 `SOFT_IDR_TOLERANCE_WRITE_MS=45ms` 容忍健康爬坡期内的孤立单帧 IDR 不清空计时（连续 2 帧或 `>45ms` 立即重置）。
+- **修复切视频时 Media3 / Apple Music 后台暂停失败**：
+  - `MediaControlPolicy.shouldEscalateFailedBackgroundPause()` 与 `CarMediaSessionTracker` 在首次暂停后仍为 `STATE_PLAYING`/`STATE_BUFFERING` 且前台视频尚未起播时，自动升级为控制器 `KEYCODE_MEDIA_PAUSE` + 系统媒体键 + 包级 `ACTION_MEDIA_BUTTON` 广播兜底（2.5s 冷却）；`pauseControllerReliably()` 对 Media3 应用同步直发控制器暂停键。
+- **修复断连伪丢帧统计与驻车 `gear=P` 纯惯导重复注入**：
+  - `DaemonRecoveryPolicy.shouldReportStaleFrameDrops()` 与 `MediaCodecVideoSource` 在等 IDR 期间按 `50` 帧增量实时上报，并在 `release()` 断连阶段抑制合成 `VIDEO_STALE_FRAMES_DROPPED` 避免虚抬健康报告 `staleDrops`。
+  - `Iap2VehicleLocationHelper.shouldPauseDrInjection()` 与 `VehicleGnssMockInjector` 在 `gear=P` 且静止（`<=0.25 m/s` 或无速度）且 `q=6` 纯惯导时立即暂停注入，保留手机原生 GNSS。
+- **测试与校验**：更新 `R145`/`R169`/`R192`/`R195`/`R216`/`R229`/`R236`/`R238`/`R239`/`R253`/`R266b` 并新增 `R267`/`R268`，全部 **4789 assertions** 通过。`carbridge-0.9.10.apk`（`versionCode 910`，SHA-256 `1ae05b2be09ea543797fa06a79d8aca85a17bb8b3d53238c705c0fb243054f97`）。详见 [releases/v0.9.10.md](releases/v0.9.10.md)。
+
 ## 0.9.9 · 2027-01-01（修复 BMW iDrive 8.5 仪表盘地图切换再切回黑屏）
 - **`stopUI` 改为干净流级 `TEARDOWN type=111`**：BMW MGU iDrive 8.5 在 `stopUI` 时会失效原副屏解码器，保活复用 TCP `6031` 导致方向盘切回地图必黑屏。现 `stopUI`（`active=true`）立即调度 `TEARDOWN type=111` 等待 `200 OK` 后关流，不再保活脏连接，并标记下次重开进入 `500ms` 稳定等待。
 - **重开对齐 BMW iDrive 8.5 `500ms` `SETUP 200` 稳定等待**：新增 `ClusterStreamCoordinator.shouldApplyBmwReturnHold()` 与 `computeBmwReturnHoldRemainingMs()`，在 `stopUI` / `take(1)` 断流重开收到 `SETUP 200 OK` 后等待满 `500ms`（期间排空预热旧帧），再发送**单次** `VideoConfig (opcode=1)` + **单次**新鲜实时 `IDR`（`seq=0`），不再 +4ms 过早灌帧或重复发 `VideoConfig`。

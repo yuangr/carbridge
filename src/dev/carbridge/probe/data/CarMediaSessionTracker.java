@@ -66,6 +66,7 @@ public final class CarMediaSessionTracker {
         private String musicYieldVideoPkg = "";
         private boolean prevOtherMusicPlaying = false;
         private long lastMusicPauseAttemptMs = 0L;
+        private long lastEscalatedPauseMs = 0L;
         private MediaController verifyPause;
         private long lastSample;
         private MediaController observedController;
@@ -168,12 +169,8 @@ public final class CarMediaSessionTracker {
 
         private void sample(String pkg, List<MediaController> sessions, boolean systemMusicActive) {
             if (!active(pkg)) return;
-            if (verifyPause != null) {
-                PlaybackState checked = verifyPause.getPlaybackState();
-                CarDisplayController.logSessionEvent("MEDIA_HANDOFF_VERIFY", "state="
-                    + (checked == null ? -1 : checked.getState()));
-                verifyPause = null;
-            }
+            MediaController pendingVerify = verifyPause;
+            verifyPause = null;
             boolean changed = !previous.equals(pkg);
             boolean playing = false;
             boolean otherMusicPlaying = false;
@@ -196,6 +193,21 @@ public final class CarMediaSessionTracker {
             if (!active(pkg)) return;
             syncLyricCallback(sessions);
             long now = SystemClock.elapsedRealtime();
+            if (pendingVerify != null) {
+                PlaybackState checked = pendingVerify.getPlaybackState();
+                int checkedState = (checked == null ? -1 : checked.getState());
+                CarDisplayController.logSessionEvent("MEDIA_HANDOFF_VERIFY", "state=" + checkedState);
+                String vPkg = pendingVerify.getPackageName();
+                if (MediaControlPolicy.shouldEscalateFailedBackgroundPause(vPkg, pkg, checkedState, playing)
+                        && (now - lastEscalatedPauseMs) >= 2500L) {
+                    lastEscalatedPauseMs = now;
+                    dispatchMediaButtonToController(pendingVerify, KeyEvent.KEYCODE_MEDIA_PAUSE);
+                    CarDisplayController.dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+                    sendPackageScopedPauseBroadcast(context, vPkg);
+                    CarDisplayController.logSessionEvent("MEDIA_HANDOFF_ESCALATE",
+                        "pkg=" + vPkg + " state=" + checkedState);
+                }
+            }
             boolean recentMusicPlay = (now - lastUserMusicPlayRequestMs) < 3000L;
             if (changed || playing) {
                 musicYieldVideoPkg = "";
@@ -1299,6 +1311,11 @@ public final class CarMediaSessionTracker {
         if (pausedController) {
             return true;
         }
+        return sendPackageScopedPauseBroadcast(ctx, targetPkg);
+    }
+
+    private static boolean sendPackageScopedPauseBroadcast(Context ctx, String targetPkg) {
+        if (ctx == null || targetPkg == null || targetPkg.isEmpty()) return false;
         try {
             long now = SystemClock.uptimeMillis();
             android.content.Intent down = new android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON);
@@ -1322,6 +1339,7 @@ public final class CarMediaSessionTracker {
         String pkg = mc.getPackageName() != null ? mc.getPackageName() : "";
         String tag = safeControllerTag(mc);
         if (MediaControlPolicy.prefersNotificationOrSystemKey(pkg, tag)) {
+            dispatchMediaButtonToController(mc, KeyEvent.KEYCODE_MEDIA_PAUSE);
             CarMediaNotificationListener.dispatchMediaNotificationAction(
                 pkg, MediaControlPolicy.Command.PAUSE);
         }

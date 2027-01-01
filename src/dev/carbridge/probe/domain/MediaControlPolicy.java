@@ -261,12 +261,42 @@ public final class MediaControlPolicy {
         return !musicYieldedForCurrentVideo || videoSessionPlaying;
     }
 
+    public static final int PLAYBACK_STATE_PLAYING = 3;
+    public static final int PLAYBACK_STATE_BUFFERING = 6;
+
     /** Returns true when foreground video should pause because music just resumed playing. */
     public static boolean shouldPauseForegroundVideoForMusicResume(
             String fgPkg,
             boolean otherMusicPlaying,
             boolean prevOtherMusicPlaying) {
         return AppCatalog.isKnownVideoPackage(fgPkg) && otherMusicPlaying && !prevOtherMusicPlaying;
+    }
+
+    /**
+     * Returns {@code true} when a background music session stayed playing after the initial
+     * pause attempt while a video app is foregrounded and has not started playing yet, making
+     * escalated media-button / system {@code KEYCODE_MEDIA_PAUSE} dispatch safe.
+     */
+    public static boolean shouldEscalateFailedBackgroundPause(
+            String targetPkg,
+            String foregroundPkg,
+            int verifiedPlaybackState,
+            boolean foregroundVideoPlaying) {
+        if (targetPkg == null || targetPkg.trim().isEmpty()
+                || foregroundPkg == null || foregroundPkg.trim().isEmpty()) {
+            return false;
+        }
+        String target = targetPkg.trim();
+        String fg = foregroundPkg.trim();
+        if (target.equals(fg)) {
+            return false;
+        }
+        if (!isEligibleMediaCardPackage(target) || !AppCatalog.isKnownVideoPackage(fg)) {
+            return false;
+        }
+        boolean stillPlaying = (verifiedPlaybackState == PLAYBACK_STATE_PLAYING
+            || verifiedPlaybackState == PLAYBACK_STATE_BUFFERING);
+        return stillPlaying && !foregroundVideoPlaying;
     }
 
     private static boolean matchesCommandTitle(String normalizedTitle, Command command) {

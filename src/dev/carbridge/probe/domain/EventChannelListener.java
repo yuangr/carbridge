@@ -464,9 +464,16 @@ public final class EventChannelListener {
                 st.altShowUiOptions = ClusterMapLayout.parseShowUiOptions(urlStr);
             }
             st.clusterScene.incrementAndGet();
+            boolean activeNow = st.altScreenActive.get();
             boolean wasPaused = st.altScreenPaused.getAndSet(false);
             st.altScreenPausedSinceMs.set(0L);
-            st.altScreenIdrResetRequested.set(false);
+            if (activeNow) {
+                if (wasPaused) {
+                    st.altScreenIdrResetRequested.set(true);
+                }
+            } else {
+                st.altScreenIdrResetRequested.set(false);
+            }
             st.altScreenVisibleBeforePeerClose.set(false);
             st.altScreenShowUiReceived.set(true);
             st.altScreenKeyFrameRequested.set(true);
@@ -513,14 +520,15 @@ public final class EventChannelListener {
                 return;
             }
             boolean activeNow = st.altScreenActive.get();
-            // BMW MGU tears down/invalidates its type=111 cluster decoder on stopUI, so keeping
-            // TCP 6031 alive leaves switch-back permanently black. Schedule a clean stream-scoped
-            // TEARDOWN type=111 (awaiting 200 OK before closing TCP 6031) and mark the next reopen
-            // for the post-SETUP 200 settle hold.
+            // Keep the type=111 cluster stream and TCP 6031 alive across stopUI (Media<->Map switch):
+            // across BMW iDrive 8.5 real-car logs, CarBridge's TEARDOWN type=111 permanently poisons
+            // subsequent type=111 SETUPs for the session, whereas keepAlive=true resumes cleanly
+            // via showUI + forceKeyFrame (avcC refresh + live IDR). Only set altScreenIdrResetRequested
+            // when activeNow==true so an inactive stopUI never leaves a stale reset flag.
             st.altScreenPaused.set(true);
             st.altScreenPausedSinceMs.compareAndSet(0L, System.currentTimeMillis());
             st.clusterScene.incrementAndGet();
-            st.altScreenIdrResetRequested.set(false);
+            st.altScreenIdrResetRequested.set(activeNow);
             st.altScreenReopenRequested.set(false);
             st.altScreenReSuggestPending.set(false);
             st.altScreenClosedByPeer.set(false);
@@ -528,19 +536,13 @@ public final class EventChannelListener {
             st.altScreenReconnectNotBeforeMs.set(0L);
             st.altScreenReconnectAttempts.set(0);
             st.altScreenKeyFrameRequested.set(false);
-            boolean wasShown = st.altScreenShowUiReceived.getAndSet(false);
+            st.altScreenShowUiReceived.set(false);
             st.altScreenClosedByStopUi.set(true);
             st.altScreenTornDownOnNavEnd.set(false);
-            if (activeNow || wasShown) {
-                st.altScreenReturningAfterStopUi.set(true);
-            }
-            if (activeNow) {
-                st.altScreenTeardownPending.set(true);
-            }
             log.event("RTSP_ALT_SCREEN_STOP_UI",
-                "收到车机 stopUI：暂停并调度清理仪表盘副屏地图推流 (active=" + activeNow
-                    + " paused=true teardownScheduled=" + activeNow
-                    + " keepAlive=false"
+                "收到车机 stopUI：暂停仪表盘副屏地图推流并保持通道保活 (active=" + activeNow
+                    + " paused=true teardownScheduled=false keepAlive=true"
+                    + " idrReset=" + activeNow
                     + " uuid=" + (uuidStr != null ? uuidStr : "none")
                     + " url=" + (urlStr != null ? urlStr : "none") + ")");
         } else if ("requestSiri".equals(typeObj)) {

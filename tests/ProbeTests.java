@@ -14956,8 +14956,8 @@ public final class ProbeTests {
         ok(altState.altScreenPaused.get() && !altState.altScreenShowUiReceived.get()
                 && !altState.altScreenTeardownPending.get()
                 && !altState.altScreenIdrResetRequested.get()
-                && altState.altScreenReturningAfterStopUi.get(),
-            "R145: stopUI pauses inactive altScreen without scheduling teardown and arms return hold");
+                && !altState.altScreenReturningAfterStopUi.get(),
+            "R145: stopUI pauses inactive altScreen without scheduling teardown, return hold, or stale reset flag");
 
         // 3. Iap2FileTransferSession bounded chunking + NowPlaying 1Hz progress & File Transfer artwork
         Iap2FileTransferSession ft = new Iap2FileTransferSession(Iap2FileTransferSession.MIN_DEVICE_TRANSFER_ID);
@@ -17132,7 +17132,7 @@ public final class ProbeTests {
                 && logs.stream().noneMatch(l -> l.startsWith("RTSP_FORCE_KEYFRAME_RECEIVED|")),
             "R169: forceKeyFrame(altDisplayUuid) routes to altScreen and does not misroute to main screen");
 
-        // 2. stopUI schedules clean stream-scoped TEARDOWN; showUI queues reopen with return hold
+        // 2. stopUI keeps active type=111 stream alive (paused, no TEARDOWN); showUI resumes in-place
         Map<String, Object> stopEvt = new LinkedHashMap<>();
         stopEvt.put("type", "stopUI");
         stopEvt.put("params", Collections.singletonMap("uuid", "dd44b566-fa53-4893-b573-b6344b262958"));
@@ -17140,10 +17140,10 @@ public final class ProbeTests {
         ok(st.altScreenPaused.get()
                 && st.altScreenActive.get()
                 && !st.altScreenStopRequested.get()
-                && st.altScreenTeardownPending.get()
-                && !st.altScreenIdrResetRequested.get()
-                && st.altScreenReturningAfterStopUi.get(),
-            "R169: stopUI schedules clean TEARDOWN on active altScreen and arms return hold");
+                && !st.altScreenTeardownPending.get()
+                && st.altScreenIdrResetRequested.get()
+                && !st.altScreenReturningAfterStopUi.get(),
+            "R169: stopUI keeps active altScreen alive (paused, no TEARDOWN) and arms IDR reset");
 
         st.altScreenKeyFrameRequested.set(false);
         Map<String, Object> showEvt = new LinkedHashMap<>();
@@ -17154,11 +17154,12 @@ public final class ProbeTests {
         showEvt.put("params", showParams);
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEvt, "127.0.0.1", st, log);
         ok(!st.altScreenPaused.get()
-                && st.altScreenTeardownPending.get()
+                && !st.altScreenTeardownPending.get()
                 && st.altScreenKeyFrameRequested.get()
-                && st.altScreenReopenRequested.get()
-                && st.altScreenReturningAfterStopUi.get(),
-            "R169: showUI after stopUI queues reopen while preserving return hold");
+                && !st.altScreenReopenRequested.get()
+                && st.altScreenIdrResetRequested.get()
+                && !st.altScreenReturningAfterStopUi.get(),
+            "R169: showUI after stopUI resumes live altScreen in-place preserving IDR reset");
 
         // 3. Main-screen forceKeyFrame (different UUID) still routes to main screen
         logs.clear();
@@ -18881,12 +18882,12 @@ public final class ProbeTests {
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEvt, "127.0.0.1", st, log);
         ok(st.altScreenPaused.get()
                 && st.altScreenActive.get()
-                && st.altScreenTeardownPending.get()
+                && !st.altScreenTeardownPending.get()
                 && !st.altScreenStopRequested.get()
-                && !st.altScreenIdrResetRequested.get()
-                && st.altScreenReturningAfterStopUi.get()
+                && st.altScreenIdrResetRequested.get()
+                && !st.altScreenReturningAfterStopUi.get()
                 && !st.altScreenShowUiReceived.get(),
-            "R192: stopUI schedules clean TEARDOWN on active altScreen and clears stale reset flag");
+            "R192: stopUI keeps active altScreen alive (paused, no TEARDOWN) and arms IDR reset");
 
         Map<String, Object> showEvt = new LinkedHashMap<>();
         showEvt.put("type", "showUI");
@@ -18896,12 +18897,13 @@ public final class ProbeTests {
         showEvt.put("params", showParams);
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEvt, "127.0.0.1", st, log);
         ok(!st.altScreenPaused.get()
-                && st.altScreenTeardownPending.get()
+                && !st.altScreenTeardownPending.get()
                 && st.altScreenShowUiReceived.get()
                 && st.altScreenKeyFrameRequested.get()
-                && st.altScreenReopenRequested.get()
-                && st.altScreenReturningAfterStopUi.get(),
-            "R192: rapid showUI after stopUI queues reopen with return hold");
+                && !st.altScreenReopenRequested.get()
+                && st.altScreenIdrResetRequested.get()
+                && !st.altScreenReturningAfterStopUi.get(),
+            "R192: rapid showUI after stopUI resumes live altScreen in-place preserving IDR reset");
 
         // 5. requestUI(url) deduplicates changeUIContext on the same main stream connection
         ok(!StreamSetupProbe.shouldSendRequestedUiContext("maps:", "maps:", 5L, 5L)
@@ -19019,11 +19021,11 @@ public final class ProbeTests {
         stopEvt.put("type", "stopUI");
         stopEvt.put("params", Collections.singletonMap("uuid", InfoDescriptorParser.BMW_IC_UUID));
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEvt, "127.0.0.1", st, log);
-        ok(st.altScreenPaused.get() && st.altScreenActive.get() && st.altScreenTeardownPending.get()
-                && !st.altScreenStopRequested.get() && !st.altScreenIdrResetRequested.get()
-                && st.altScreenReturningAfterStopUi.get()
+        ok(st.altScreenPaused.get() && st.altScreenActive.get() && !st.altScreenTeardownPending.get()
+                && !st.altScreenStopRequested.get() && st.altScreenIdrResetRequested.get()
+                && !st.altScreenReturningAfterStopUi.get()
                 && !st.altScreenShowUiReceived.get(),
-            "R195: stopUI schedules TEARDOWN for active type=111 stream without stale IDR reset flag");
+            "R195: stopUI keeps active type=111 stream alive (no TEARDOWN) and arms IDR reset");
 
         // 2. Peer closes socket while paused -> altScreenActive becomes false;
         //    subsequent showUI falls back to reopen.
@@ -19946,10 +19948,10 @@ public final class ProbeTests {
             "R216: mismatched cluster stopUI does not pause stream");
         mismatchParams.remove("uuid");
         EventChannelListener.dispatchParsedEvent(stop, "127.0.0.1", state, eventLog);
-        ok(state.altScreenPaused.get() && state.altScreenTeardownPending.get()
-                && !state.altScreenIdrResetRequested.get()
+        ok(state.altScreenPaused.get() && !state.altScreenTeardownPending.get()
+                && state.altScreenIdrResetRequested.get()
                 && !state.altScreenShowUiReceived.get(),
-            "R216: uuid-less stopUI preserves legacy teardown handling on active stream");
+            "R216: uuid-less stopUI keeps active stream alive in paused keepAlive state");
     }
 
     private static void runRound217Tests() throws Exception {
@@ -20856,7 +20858,7 @@ public final class ProbeTests {
             "R229: adaptive severe backoff ramps conservatively by +350 kbps after 10s hold");
         // After 30s severe cooldown expires (t >= 31_000ms): reset clean hold with a non-clean write,
         // then verify normal 4s hold / +700 kbps step resumes
-        ok(dyn.onTcpWriteSample(30L, 31_500L) == -1
+        ok(dyn.onTcpWriteSample(50L, 31_500L) == -1
                 && dyn.onTcpWriteSample(5L, 32_000L) == -1
                 && dyn.onTcpWriteSample(5L, 35_999L) == -1,
             "R229: after severe cooldown normal 4s hold resumes");
@@ -21148,21 +21150,22 @@ public final class ProbeTests {
         int ceilAfter1 = ceilAd.getEffectiveCeilingBps(20_000L);
         ceilAd.onTcpWriteSample(1332L, 11_500L); // within 15s ceiling cooldown -> must NOT double-drop ceiling
         int ceilAfter2 = ceilAd.getEffectiveCeilingBps(20_000L);
-        // Sustained clean writes must ramp smoothly up to 2_650_000 and NEVER jump back to 3_500_000 within 5 minutes
+        // Sustained clean writes must ramp smoothly up to 2_650_000 and NEVER jump back to 3_500_000 within 90s
         long simT = 12_000L;
         ceilAd.onTcpWriteSample(5L, simT);
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 8; i++) {
             simT += 10_500L;
+            if (simT >= 100_000L) break;
             ceilAd.onTcpWriteSample(5L, simT);
         }
         int clampedPeak = ceilAd.getCurrentBitrateBps();
-        int releasedCeil = ceilAd.getEffectiveCeilingBps(312_000L);
+        int releasedCeil = ceilAd.getEffectiveCeilingBps(102_000L);
         ok(dropped1 < 3_500_000
                 && ceilAfter1 == 2_650_000
                 && ceilAfter2 == 2_650_000
                 && clampedPeak == 2_650_000
                 && releasedCeil == 3_500_000,
-            "R236: Congestion ceiling locks video bitrate at 2.65M for 5m after severe TCP stall without sawtooth rebound, got dropped="
+            "R236: Congestion ceiling locks video bitrate at 2.65M for 90s after severe TCP stall without sawtooth rebound, got dropped="
                 + dropped1 + " c1=" + ceilAfter1 + " c2=" + ceilAfter2 + " peak=" + clampedPeak + " rel=" + releasedCeil);
 
         DaemonRecoveryPolicy.VirtualSurfaceSpec scaleLarge =
@@ -21262,19 +21265,20 @@ public final class ProbeTests {
         stopEv.put("params", Collections.singletonMap("uuid", InfoDescriptorParser.BMW_IC_UUID));
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEv, "127.0.0.1", clSt, clLog);
         ok(clSt.altScreenActive.get() && clSt.altScreenPaused.get()
-                && !clSt.altScreenIdrResetRequested.get() && clSt.altScreenTeardownPending.get()
-                && clSt.altScreenReturningAfterStopUi.get()
-                && clLogs.stream().anyMatch(l -> l.contains("teardownScheduled=true") && l.contains("keepAlive=false")),
-            "R238: stopUI schedules clean TEARDOWN and arms return hold without stale reset flag");
+                && clSt.altScreenIdrResetRequested.get() && !clSt.altScreenTeardownPending.get()
+                && !clSt.altScreenReturningAfterStopUi.get()
+                && clLogs.stream().anyMatch(l -> l.contains("teardownScheduled=false") && l.contains("keepAlive=true") && l.contains("idrReset=true")),
+            "R238: stopUI keeps active stream alive (keepAlive=true, no TEARDOWN) and arms IDR reset");
         Map<String, Object> showEv = new LinkedHashMap<>();
         showEv.put("type", "showUI");
         showEv.put("params", Collections.singletonMap("uuid", InfoDescriptorParser.BMW_IC_UUID));
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEv, "127.0.0.1", clSt, clLog);
         ok(clSt.altScreenActive.get() && !clSt.altScreenPaused.get()
-                && clSt.altScreenKeyFrameRequested.get() && clSt.altScreenReopenRequested.get()
-                && clSt.altScreenReturningAfterStopUi.get()
+                && clSt.altScreenKeyFrameRequested.get() && !clSt.altScreenReopenRequested.get()
+                && clSt.altScreenIdrResetRequested.get()
+                && !clSt.altScreenReturningAfterStopUi.get()
                 && StreamSetupProbe.shouldSendAltScreenConfigOnKeyFrame(true, false, false, true),
-            "R238: showUI after stopUI queues clean reopen while preserving return hold");
+            "R238: showUI after stopUI resumes live keepAlive stream in-place with VideoConfig + live IDR");
 
         // 5. NAV_END_TEARDOWN remains independent of stopUI keepalive
         ok(DaemonRecoveryPolicy.shouldTeardownClusterOnNavEnd(true, false, true, 1_000L, 4_000L)
@@ -21298,9 +21302,9 @@ public final class ProbeTests {
             "R239: BMW IC enters navigation on existing stream");
         EventChannelListener.dispatchParsedEvent(stop, "127.0.0.1", state, log);
         EventChannelListener.dispatchParsedEvent(show, "127.0.0.1", state, log);
-        ok(state.altScreenKeyFrameRequested.getAndSet(false) && state.altScreenReopenRequested.getAndSet(false)
-                && state.altScreenTeardownPending.getAndSet(false),
-            "R239: media round trip tears down and queues reopen");
+        ok(state.altScreenKeyFrameRequested.getAndSet(false) && !state.altScreenReopenRequested.get()
+                && !state.altScreenTeardownPending.get(),
+            "R239: media round trip keeps stream alive and resumes without TEARDOWN or reopen");
         long previousScene = state.clusterSceneId();
         ok(state.updateClusterNavigation(false) && state.altScreenKeyFrameRequested.getAndSet(false)
                 && !state.altScreenTeardownPending.get(), "R239: route end refreshes cruise map");
@@ -21323,14 +21327,16 @@ public final class ProbeTests {
             EventChannelListener.dispatchParsedEvent(force, "127.0.0.1", state, log);
             state.updateClusterNavigation(false);
             ok(state.altScreenPaused.get() && !state.altScreenKeyFrameRequested.get()
-                    && state.altScreenTeardownPending.get()
+                    && !state.altScreenTeardownPending.get()
+                    && state.altScreenIdrResetRequested.get()
                     && !state.acceptsClusterSync(state.clusterSceneId(), idr, false),
                 "R239: stopUI wins over late forceKeyFrame and scene change");
             EventChannelListener.dispatchParsedEvent(show, "127.0.0.1", state, log);
             state.updateClusterNavigation(true);
-            ok(!state.altScreenPaused.get() && state.altScreenReopenRequested.getAndSet(false)
-                    && state.altScreenTeardownPending.getAndSet(false)
-                    && state.altScreenKeyFrameRequested.get(), "R239: visible scene refresh after clean reopen");
+            ok(!state.altScreenPaused.get() && !state.altScreenReopenRequested.get()
+                    && !state.altScreenTeardownPending.get()
+                    && state.altScreenIdrResetRequested.get()
+                    && state.altScreenKeyFrameRequested.get(), "R239: visible scene refresh after keepAlive resume");
         }
         state.altScreenActive.set(false);
         EventChannelListener.dispatchParsedEvent(stop, "127.0.0.1", state, log);
@@ -21657,18 +21663,23 @@ public final class ProbeTests {
     }
 
     private static void runRound253Tests() {
-        // 1. Peer-close pre-SETUP TEARDOWN policy (HyperCar parity)
+        // 1. Peer-close pre-SETUP TEARDOWN policy (excluded for BMW IC to prevent type=111 poison)
+        final String genericClusterUuid = "11111111-2222-3333-4444-555555555555";
         ok(ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(
+                    true, genericClusterUuid, false)
+                && !ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(
                     true, InfoDescriptorParser.BMW_IC_UUID, false)
                 && !ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(
-                    false, InfoDescriptorParser.BMW_IC_UUID, false)
+                    true, genericClusterUuid, true, false)
                 && !ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(
-                    true, InfoDescriptorParser.BMW_IC_UUID, true)
+                    false, genericClusterUuid, false)
+                && !ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(
+                    true, genericClusterUuid, true)
                 && !ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(
                     true, "", false)
                 && !ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(
                     true, null, false),
-            "R253: peer-close TEARDOWN type=111 runs only when pending, control open, and UUID valid");
+            "R253: peer-close TEARDOWN type=111 runs only for non-BMW clusters when pending, control open, and UUID valid");
 
         // 2. Dual-screen + active video caps main stream strictly below dual-screen map cap (no 4.5M -> 5.0M bump)
         int mapAltAvc = VideoBitrateAdapter.resolveEffectiveMainTargetBps(6_000_000, true, false, false);
@@ -22637,31 +22648,31 @@ public final class ProbeTests {
                 && ClusterStreamCoordinator.computeBmwReturnHoldRemainingMs(1_000L, 1_700L) == 0L,
             "R266a: computeBmwReturnHoldRemainingMs clamps cleanly across 0/120/500/700ms");
 
-        // R266b: stopUI teardown + stale altScreenIdrResetRequested clearance + rapid showUI reopen
+        // R266b: stopUI keepAlive + IDR reset preservation on active resume + stale reset clearance on inactive
         RtspRunState activeSt = new RtspRunState();
         activeSt.altDisplayUuid = InfoDescriptorParser.BMW_IC_UUID;
         activeSt.altScreenActive.set(true);
         activeSt.altScreenShowUiReceived.set(true);
-        activeSt.altScreenIdrResetRequested.set(true);
+        activeSt.altScreenIdrResetRequested.set(false);
         activeSt.altScreenVisibleBeforePeerClose.set(true);
         List<String> stopLogs = new ArrayList<>();
         ProbeSession.Log stopLog = (stage, detail) -> stopLogs.add(stage + "|" + detail);
         Map<String, Object> stopEv = Map.of("type", "stopUI", "params", Map.of("uuid", InfoDescriptorParser.BMW_IC_UUID));
         Map<String, Object> showEv = Map.of("type", "showUI", "params", Map.of("uuid", InfoDescriptorParser.BMW_IC_UUID));
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEv, "127.0.0.1", activeSt, stopLog);
-        ok(activeSt.altScreenTeardownPending.get()
-                && activeSt.altScreenReturningAfterStopUi.get()
+        ok(!activeSt.altScreenTeardownPending.get()
+                && !activeSt.altScreenReturningAfterStopUi.get()
                 && !activeSt.altScreenVisibleBeforePeerClose.get()
-                && !activeSt.altScreenIdrResetRequested.get()
-                && stopLogs.stream().anyMatch(l -> l.contains("teardownScheduled=true") && l.contains("keepAlive=false")),
-            "R266b: active stopUI schedules TEARDOWN, arms return hold, and clears stale IDR reset flag");
+                && activeSt.altScreenIdrResetRequested.get()
+                && stopLogs.stream().anyMatch(l -> l.contains("teardownScheduled=false") && l.contains("keepAlive=true") && l.contains("idrReset=true")),
+            "R266b: active stopUI keeps type=111 alive (no TEARDOWN) and arms IDR reset without return hold");
 
         EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEv, "127.0.0.1", activeSt, stopLog);
-        ok(activeSt.altScreenReopenRequested.get()
-                && activeSt.altScreenReturningAfterStopUi.get()
-                && !activeSt.altScreenIdrResetRequested.get()
+        ok(!activeSt.altScreenReopenRequested.get()
+                && !activeSt.altScreenReturningAfterStopUi.get()
+                && activeSt.altScreenIdrResetRequested.get()
                 && !activeSt.altScreenVisibleBeforePeerClose.get(),
-            "R266b: rapid showUI while teardownPending queues reopen and preserves return hold");
+            "R266b: rapid showUI on active paused stream resumes in-place and preserves IDR reset");
 
         RtspRunState inactiveSt = new RtspRunState();
         inactiveSt.altDisplayUuid = InfoDescriptorParser.BMW_IC_UUID;
@@ -22680,6 +22691,152 @@ public final class ProbeTests {
                 && ClusterStreamCoordinator.shouldAutoReopenPeerClosedAltScreen(false, false, false, true)
                 && !ClusterStreamCoordinator.shouldAutoReopenPeerClosedAltScreen(false, false, false, false),
             "R266c: peer-close while cluster was visible triggers immediate reopen instead of stalling for showUI");
+        runRound267Tests();
+    }
+
+    private static void runRound267Tests() {
+        final String genericUuid = "11111111-2222-3333-4444-555555555555";
+        List<String> logs = new ArrayList<>();
+        ProbeSession.Log log = (stage, detail) -> logs.add(stage + "|" + detail);
+        Map<String, Object> stopEv = Map.of("type", "stopUI", "params", Map.of("uuid", InfoDescriptorParser.BMW_IC_UUID));
+        Map<String, Object> showEv = Map.of("type", "showUI", "params", Map.of("uuid", InfoDescriptorParser.BMW_IC_UUID));
+
+        // 1. Active BMW IC stopUI -> keepAlive=true, no TEARDOWN, idrReset=true, no return hold
+        RtspRunState activeSt = new RtspRunState();
+        activeSt.altDisplayUuid = InfoDescriptorParser.BMW_IC_UUID;
+        activeSt.altScreenActive.set(true);
+        activeSt.altScreenShowUiReceived.set(true);
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEv, "127.0.0.1", activeSt, log);
+        ok(activeSt.altScreenPaused.get()
+                && !activeSt.altScreenTeardownPending.get()
+                && activeSt.altScreenIdrResetRequested.get()
+                && !activeSt.altScreenReturningAfterStopUi.get(),
+            "R267a: active BMW IC stopUI keeps alive with idrReset=true and zero TEARDOWN");
+
+        // 2. Active paused BMW IC showUI -> resumes in-place preserving idrReset=true
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEv, "127.0.0.1", activeSt, log);
+        ok(!activeSt.altScreenPaused.get()
+                && activeSt.altScreenIdrResetRequested.get()
+                && activeSt.altScreenKeyFrameRequested.get()
+                && !activeSt.altScreenReopenRequested.get(),
+            "R267b: active paused BMW IC showUI preserves idrReset=true for avcC refresh + IDR");
+
+        // 3. Inactive BMW IC stopUI -> clears stale idrReset flag; inactive showUI -> clears idrReset & reopens
+        RtspRunState inactiveSt = new RtspRunState();
+        inactiveSt.altDisplayUuid = InfoDescriptorParser.BMW_IC_UUID;
+        inactiveSt.altScreenActive.set(false);
+        inactiveSt.altScreenIdrResetRequested.set(true);
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", stopEv, "127.0.0.1", inactiveSt, log);
+        ok(inactiveSt.altScreenPaused.get()
+                && !inactiveSt.altScreenTeardownPending.get()
+                && !inactiveSt.altScreenIdrResetRequested.get(),
+            "R267c: inactive BMW IC stopUI clears stale idrReset flag");
+        inactiveSt.altScreenIdrResetRequested.set(true);
+        EventChannelListener.dispatchParsedEvent("POST /command RTSP/1.0", showEv, "127.0.0.1", inactiveSt, log);
+        ok(!inactiveSt.altScreenIdrResetRequested.get()
+                && inactiveSt.altScreenReopenRequested.get(),
+            "R267d: inactive BMW IC showUI clears idrReset flag and queues reopen");
+
+        // 4. BMW IC excluded from peer-close & 180s long-pause TEARDOWN; generic clusters keep them
+        ok(!ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(true, InfoDescriptorParser.BMW_IC_UUID, false, false)
+                && !ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(true, "idc23-ic-uuid-0001", true, false)
+                && ClusterStreamCoordinator.shouldSendPreSetupTeardownAfterPeerClose(true, genericUuid, false, false)
+                && !ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(true, true, 1_000L, 250_000L, InfoDescriptorParser.BMW_IC_UUID, false)
+                && !ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(true, true, 1_000L, 250_000L, "idc23-ic-uuid-0001", true)
+                && ClusterStreamCoordinator.shouldTeardownClusterAfterLongStopUi(true, true, 1_000L, 181_000L, genericUuid, false),
+            "R267e: BMW IC skips peer-close and 180s long-stopUI TEARDOWN while generic clusters retain them");
+
+        // 5. sendPeerCloseTeardownIfPending writes 0 bytes, clears pending flag, and keeps cseq for BMW IC
+        RtspRunState tdSt = new RtspRunState();
+        tdSt.altDisplayUuid = InfoDescriptorParser.BMW_IC_UUID;
+        tdSt.altDisplayIsBmwCluster = true;
+        tdSt.altScreenPeerCloseTeardownPending.set(true);
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        java.io.ByteArrayInputStream bais = new java.io.ByteArrayInputStream(new byte[0]);
+        int nextCseq = ClusterStreamCoordinator.sendPeerCloseTeardownIfPending(
+            bais, baos, tdSt, "172.16.222.97", "00000000-0000-0000-0000-000000000001", log, 42, "test_bmw_skip");
+        ok(nextCseq == 42
+                && baos.size() == 0
+                && !tdSt.altScreenPeerCloseTeardownPending.get(),
+            "R267f: sendPeerCloseTeardownIfPending writes 0 bytes and clears pending flag for BMW IC");
+        runRound268Tests();
+    }
+
+    private static void runRound268Tests() {
+        // R268a: VideoBitrateAdapter recovers past isolated 35ms IDR spikes and expires 90s ceiling
+        VideoBitrateAdapter ad = new VideoBitrateAdapter(
+            VideoBitrateAdapter.DUAL_SCREEN_VIDEO_MAIN_CAP_AVC_BPS,
+            VideoBitrateAdapter.MIN_BITRATE_BPS,
+            true);
+        ad.onTcpWriteSample(3_000L, 1_000L);
+        ad.onTcpWriteSample(3_000L, 2_500L);
+        int floor = ad.getCurrentBitrateBps();
+        ok(VideoBitrateAdapter.CONGESTION_CEILING_HOLD_MS == 90_000L
+                && VideoBitrateAdapter.CLEAN_WRITE_MS == 25L
+                && VideoBitrateAdapter.SOFT_IDR_TOLERANCE_WRITE_MS == 45L
+                && floor == VideoBitrateAdapter.MIN_BITRATE_BPS,
+            "R268a: severe stalls drop bitrate to 1.8 Mbps floor with updated constants");
+        // Start clean streak at 35_000ms (past 30s severe cooldown -> 4s hold, +700 kbps)
+        ad.onTcpWriteSample(20L, 35_000L);
+        ok(ad.onTcpWriteSample(35L, 37_000L) == -1,
+            "R268a: isolated 35ms IDR write does not abort clean recovery streak");
+        int upWithIdr = ad.onTcpWriteSample(22L, 39_100L);
+        ok(upWithIdr == floor + VideoBitrateAdapter.RAMP_UP_STEP_BPS,
+            "R268a: bitrate ramps up despite isolated 35ms IDR spike, got=" + upWithIdr);
+        // 2 consecutive 35ms writes MUST reset clean streak
+        ad.onTcpWriteSample(20L, 40_000L);
+        ad.onTcpWriteSample(35L, 41_000L);
+        ad.onTcpWriteSample(35L, 42_000L);
+        ok(ad.onTcpWriteSample(20L, 44_500L) == -1,
+            "R268a: two consecutive 35ms writes reset clean recovery streak");
+        // Single 50ms write MUST reset clean streak; soft write alone cannot start a streak
+        ad.onTcpWriteSample(20L, 45_000L);
+        ad.onTcpWriteSample(50L, 46_000L);
+        ok(ad.onTcpWriteSample(35L, 47_000L) == -1
+                && ad.onTcpWriteSample(20L, 50_000L) == -1
+                && ad.getEffectiveCeilingBps(92_499L) < VideoBitrateAdapter.DUAL_SCREEN_VIDEO_MAIN_CAP_AVC_BPS
+                && ad.getEffectiveCeilingBps(92_500L) == VideoBitrateAdapter.DUAL_SCREEN_VIDEO_MAIN_CAP_AVC_BPS,
+            "R268a: >45ms resets streak, soft write cannot start streak, and 90s ceiling expires cleanly");
+
+        // R268b: MediaControlPolicy escalated background pause guard
+        ok(MediaControlPolicy.shouldEscalateFailedBackgroundPause(
+                    "com.apple.android.music", "com.bilibili.app.in",
+                    MediaControlPolicy.PLAYBACK_STATE_PLAYING, false)
+                && MediaControlPolicy.shouldEscalateFailedBackgroundPause(
+                    "com.apple.android.music", "com.youku.phone",
+                    MediaControlPolicy.PLAYBACK_STATE_BUFFERING, false)
+                && !MediaControlPolicy.shouldEscalateFailedBackgroundPause(
+                    "com.apple.android.music", "com.bilibili.app.in",
+                    MediaControlPolicy.PLAYBACK_STATE_PLAYING, true)
+                && !MediaControlPolicy.shouldEscalateFailedBackgroundPause(
+                    "com.apple.android.music", "com.bilibili.app.in", 2, false)
+                && !MediaControlPolicy.shouldEscalateFailedBackgroundPause(
+                    "com.apple.android.music", "com.apple.android.music",
+                    MediaControlPolicy.PLAYBACK_STATE_PLAYING, false)
+                && !MediaControlPolicy.shouldEscalateFailedBackgroundPause(
+                    "com.apple.android.music", "com.autonavi.minimap",
+                    MediaControlPolicy.PLAYBACK_STATE_PLAYING, false),
+            "R268b: shouldEscalateFailedBackgroundPause gates strictly on stuck background music + idle fg video");
+
+        // R268c: stale frame drop reporting accuracy and disconnect suppression
+        ok(DaemonRecoveryPolicy.shouldReportStaleFrameDrops(1L, 0L, false)
+                && !DaemonRecoveryPolicy.shouldReportStaleFrameDrops(49L, 3L, false)
+                && DaemonRecoveryPolicy.shouldReportStaleFrameDrops(53L, 3L, false)
+                && DaemonRecoveryPolicy.shouldReportStaleFrameDrops(103L, 53L, false)
+                && !DaemonRecoveryPolicy.shouldReportStaleFrameDrops(200L, 50L, true)
+                && !DaemonRecoveryPolicy.shouldReportStaleFrameDrops(50L, 50L, false),
+            "R268c: shouldReportStaleFrameDrops reports first drop & 50-frame steps while suppressing release flushes");
+
+        // R268d: parked gear=P q=6 pure-DR pause without affecting driving or real GPS fixes
+        ok(Iap2VehicleLocationHelper.shouldPauseDrInjection(6, 'P', true, 0.0f, 1_000L, 1_000L)
+                && Iap2VehicleLocationHelper.shouldPauseDrInjection(6, 'p', false, 0.0f, 1_000L, 1_000L)
+                && Iap2VehicleLocationHelper.shouldPauseDrInjection(6, 'P', true, 0.25f, 1_000L, 1_000L)
+                && !Iap2VehicleLocationHelper.shouldPauseDrInjection(6, 'D', true, 5.0f, 1_000L, 45_999L)
+                && Iap2VehicleLocationHelper.shouldPauseDrInjection(6, 'D', true, 5.0f, 1_000L, 46_000L)
+                && !Iap2VehicleLocationHelper.shouldPauseDrInjection(6, 'R', true, 1.5f, 1_000L, 20_000L)
+                && !Iap2VehicleLocationHelper.shouldPauseDrInjection(1, 'P', true, 0.0f, 1_000L, 90_000L)
+                && !Iap2VehicleLocationHelper.shouldPauseDrInjection(2, 'P', true, 0.0f, 1_000L, 90_000L),
+            "R268d: shouldPauseDrInjection pauses parked q=6 immediately while preserving driving DR<45s and q=1/2");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

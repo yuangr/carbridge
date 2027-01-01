@@ -68,6 +68,23 @@ public final class ClusterStreamCoordinator {
             && (nowMs - pausedSinceMs) >= CLUSTER_STOP_UI_MAX_KEEPALIVE_MS;
     }
 
+    /**
+     * BMW-aware overload: sending CarBridge's {@code TEARDOWN type=111} poisons BMW IC for the
+     * rest of the session, so BMW instrument clusters stay in {@code keepAlive} indefinitely.
+     */
+    public static boolean shouldTeardownClusterAfterLongStopUi(
+            boolean altActive,
+            boolean altPaused,
+            long pausedSinceMs,
+            long nowMs,
+            String altDisplayUuid,
+            boolean altDisplayIsBmwCluster) {
+        if (isBmwInstrumentCluster(altDisplayUuid, altDisplayIsBmwCluster)) {
+            return false;
+        }
+        return shouldTeardownClusterAfterLongStopUi(altActive, altPaused, pausedSinceMs, nowMs);
+    }
+
     private ClusterStreamCoordinator() {}
 
     /**
@@ -207,16 +224,32 @@ public final class ClusterStreamCoordinator {
     /**
      * Returns true when a peer-closed cluster stream must send a stream-scoped
      * {@code TEARDOWN type=111} before re-suggesting or issuing a fresh {@code SETUP type=111}.
+     * BMW instrument clusters are excluded because CarBridge's {@code TEARDOWN type=111}
+     * permanently poisons subsequent {@code SETUP type=111} streams on BMW MGU22.
      */
     public static boolean shouldSendPreSetupTeardownAfterPeerClose(
             boolean peerCloseTeardownPending, String altDisplayUuid, boolean controlClosed) {
+        return shouldSendPreSetupTeardownAfterPeerClose(
+            peerCloseTeardownPending, altDisplayUuid, false, controlClosed);
+    }
+
+    /**
+     * Overload excluding confirmed BMW instrument clusters (including IDC23 clusters) from
+     * pre-setup peer-close {@code TEARDOWN type=111}.
+     */
+    public static boolean shouldSendPreSetupTeardownAfterPeerClose(
+            boolean peerCloseTeardownPending,
+            String altDisplayUuid,
+            boolean altDisplayIsBmwCluster,
+            boolean controlClosed) {
         return peerCloseTeardownPending
             && !controlClosed
             && altDisplayUuid != null
-            && !altDisplayUuid.trim().isEmpty();
+            && !altDisplayUuid.trim().isEmpty()
+            && !isBmwInstrumentCluster(altDisplayUuid, altDisplayIsBmwCluster);
     }
 
-    static int sendPeerCloseTeardownIfPending(
+    public static int sendPeerCloseTeardownIfPending(
             InputStream in,
             OutputStream out,
             RtspRunState st,
@@ -225,8 +258,18 @@ public final class ClusterStreamCoordinator {
             ProbeSession.Log log,
             int cseq,
             String reason) {
-        if (st == null || !shouldSendPreSetupTeardownAfterPeerClose(
-                st.altScreenPeerCloseTeardownPending.get(), st.altDisplayUuid, st.controlClosed.get())) {
+        if (st == null || st.controlClosed.get()) {
+            return cseq;
+        }
+        if (isBmwInstrumentCluster(st.altDisplayUuid, st.altDisplayIsBmwCluster)) {
+            st.altScreenPeerCloseTeardownPending.set(false);
+            return cseq;
+        }
+        if (!shouldSendPreSetupTeardownAfterPeerClose(
+                st.altScreenPeerCloseTeardownPending.get(),
+                st.altDisplayUuid,
+                st.altDisplayIsBmwCluster,
+                st.controlClosed.get())) {
             return cseq;
         }
         if (!st.altScreenPeerCloseTeardownPending.compareAndSet(true, false)) {

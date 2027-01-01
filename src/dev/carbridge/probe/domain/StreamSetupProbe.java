@@ -1515,7 +1515,9 @@ public final class StreamSetupProbe {
                             st.altScreenActive.get(),
                             st.altScreenPaused.get(),
                             st.altScreenPausedSinceMs.get(),
-                            System.currentTimeMillis())) {
+                            System.currentTimeMillis(),
+                            st.altDisplayUuid,
+                            st.altDisplayIsBmwCluster)) {
                         long pausedForMs = Math.max(0L, System.currentTimeMillis() - st.altScreenPausedSinceMs.getAndSet(0L));
                         st.altScreenTeardownPending.set(true);
                         log.event("RTSP_ALT_SCREEN_LONG_STOP_UI_TEARDOWN",
@@ -1551,9 +1553,7 @@ public final class StreamSetupProbe {
                                 log.event("RTSP_ALT_SCREEN_RESUGGEST_QUEUED",
                                     "仪表盘副屏异常断连退避到期，先补发 changeUIContext+suggestUI 等待车机 showUI (attempt=" + attemptNo + ")");
                             } else {
-                                if (st.altScreenVisibleBeforePeerClose.getAndSet(false)) {
-                                    st.altScreenReturningAfterStopUi.set(true);
-                                }
+                                st.altScreenVisibleBeforePeerClose.set(false);
                                 st.altScreenReopenRequested.set(true);
                                 log.event("RTSP_ALT_SCREEN_BACKOFF_REOPEN_QUEUED",
                                     "仪表盘副屏异常断连退避到期，自动排队恢复 (attempt=" + attemptNo + ")");
@@ -4681,7 +4681,6 @@ public final class StreamSetupProbe {
                                         if (visibleBeforePeerClose
                                                 && !idrSentAfterShowUi) {
                                             st.altScreenReopenRequested.set(true);
-                                            st.altScreenReturningAfterStopUi.set(true);
                                             log.event("RTSP_ALT_SCREEN_RESUME_SOCKET_REOPEN",
                                                 "connId=" + effConnId);
                                         } else {
@@ -5253,9 +5252,7 @@ public final class StreamSetupProbe {
                             log.event("RTSP_ALT_SCREEN_RESUGGEST_QUEUED",
                                 "主屏视频通道已重建，改为先补发 changeUIContext+suggestUI 等待车机 showUI 后再建 type=111");
                         } else {
-                            if (st.altScreenVisibleBeforePeerClose.getAndSet(false)) {
-                                st.altScreenReturningAfterStopUi.set(true);
-                            }
+                            st.altScreenVisibleBeforePeerClose.set(false);
                             st.altScreenReopenRequested.set(true);
                             log.event("RTSP_ALT_SCREEN_AUTO_REOPEN_QUEUED",
                                 "主屏视频通道已重建，自动排队恢复此前因切出 CarPlay 被车机关闭的仪表盘副屏地图 (type=111)");

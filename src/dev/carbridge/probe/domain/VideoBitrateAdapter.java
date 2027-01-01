@@ -31,7 +31,7 @@ public final class VideoBitrateAdapter {
     public static final int VIDEO_PLAYBACK_MAIN_CAP_AVC_BPS = 5_000_000;
     public static final int VIDEO_PLAYBACK_MAIN_CAP_HEVC_BPS = 3_800_000;
     public static final long SEVERE_CONGESTION_CEILING_WRITE_MS = 500L;
-    public static final long CONGESTION_CEILING_HOLD_MS = 300_000L;
+    public static final long CONGESTION_CEILING_HOLD_MS = 90_000L;
     public static final long CONGESTION_CEILING_STEP_COOLDOWN_MS = 15_000L;
     public static final int CONGESTION_CEILING_STEP_PCT = 75;
     public static final int CLUSTER_VIDEO_BG_BITRATE_AVC_BPS = 1_200_000;
@@ -41,7 +41,8 @@ public final class VideoBitrateAdapter {
     public static final long SEVERE_COOLDOWN_WINDOW_MS = 30_000L;
     public static final long MODERATE_STALL_WRITE_MS = 60L;
     public static final long SEVERE_STALL_WRITE_MS = 250L;
-    public static final long CLEAN_WRITE_MS = 15L;
+    public static final long CLEAN_WRITE_MS = 25L;
+    public static final long SOFT_IDR_TOLERANCE_WRITE_MS = 45L;
     public static final long STEP_DOWN_COOLDOWN_MS = 1_200L;
     public static final long RAMP_UP_HOLD_MS = 4_000L;
     public static final int RAMP_UP_STEP_BPS = 700_000;
@@ -56,6 +57,7 @@ public final class VideoBitrateAdapter {
     private long lastStepDownMs = -1L;
     private long lastSevereStallMs = -1L;
     private long cleanSinceMs = -1L;
+    private int consecutiveSoftMisses = 0;
 
     public static int resolveEffectiveMainTargetBps(int nominalBps, boolean altScreenActive, boolean isHevc) {
         return resolveEffectiveMainTargetBps(nominalBps, altScreenActive, false, isHevc);
@@ -124,6 +126,7 @@ public final class VideoBitrateAdapter {
         if (currentBitrateBps > targetBitrateBps) {
             currentBitrateBps = targetBitrateBps;
             cleanSinceMs = -1L;
+            consecutiveSoftMisses = 0;
             return currentBitrateBps;
         }
         return -1;
@@ -147,6 +150,7 @@ public final class VideoBitrateAdapter {
         }
         if (writeMs >= SEVERE_STALL_WRITE_MS) {
             cleanSinceMs = -1L;
+            consecutiveSoftMisses = 0;
             lastSevereStallMs = nowMs;
             if (adaptiveSevereBackoff && writeMs >= SEVERE_CONGESTION_CEILING_WRITE_MS) {
                 congestionCeilingUntilMs = nowMs + CONGESTION_CEILING_HOLD_MS;
@@ -171,6 +175,7 @@ public final class VideoBitrateAdapter {
         }
         if (writeMs >= MODERATE_STALL_WRITE_MS) {
             cleanSinceMs = -1L;
+            consecutiveSoftMisses = 0;
             if (lastStepDownMs < 0L || (nowMs - lastStepDownMs) >= STEP_DOWN_COOLDOWN_MS) {
                 lastStepDownMs = nowMs;
                 int next = clampAndAlign50Kbps((int) ((currentBitrateBps * 78L) / 100L));
@@ -182,6 +187,7 @@ public final class VideoBitrateAdapter {
             return -1;
         }
         if (writeMs <= CLEAN_WRITE_MS) {
+            consecutiveSoftMisses = 0;
             int effectiveCeiling = getEffectiveCeilingBps(nowMs);
             if (currentBitrateBps >= effectiveCeiling) {
                 cleanSinceMs = nowMs;
@@ -207,7 +213,12 @@ public final class VideoBitrateAdapter {
             }
             return -1;
         }
+        if (cleanSinceMs >= 0L && writeMs <= SOFT_IDR_TOLERANCE_WRITE_MS && consecutiveSoftMisses == 0) {
+            consecutiveSoftMisses = 1;
+            return -1;
+        }
         cleanSinceMs = -1L;
+        consecutiveSoftMisses = 0;
         return -1;
     }
 

@@ -152,11 +152,18 @@ public final class VehicleGnssMockInjector {
         if (fix.fixQuality == 6) {
             if (consecutiveDrSinceMs == 0L) {
                 consecutiveDrSinceMs = nowMs;
-            } else if ((nowMs - consecutiveDrSinceMs) >= 45_000L) {
+            }
+            if (Iap2VehicleLocationHelper.shouldPauseDrInjection(
+                    fix.fixQuality, fix.gear, fix.hasSpeed, fix.speedMps, consecutiveDrSinceMs, nowMs)) {
                 if (!drPausedLogged && log != null) {
                     drPausedLogged = true;
+                    boolean parked = (fix.gear == 'P' || fix.gear == 'p')
+                        && (!fix.hasSpeed || fix.speedMps <= Iap2VehicleLocationHelper.PARKED_DR_SPEED_THRESHOLD_MPS);
                     log.event("VEHICLE_GNSS_DR_PAUSED",
-                        "heldMs=" + (nowMs - consecutiveDrSinceMs) + " action=keep_phone_gnss");
+                        "reason=" + (parked ? "parked_dr" : "dr_timeout")
+                            + " gear=" + fix.gear
+                            + " heldMs=" + Math.max(0L, nowMs - consecutiveDrSinceMs)
+                            + " action=keep_phone_gnss");
                 }
                 return;
             }
