@@ -53,6 +53,7 @@ public final class SettingsTabView extends ScrollView {
         void onOpenProjectionModePage();
         void onOpenEnvironmentPage();
         void onOpenVehiclePicker();
+        void onOpenSelfCheck();
         void onSubPageStateChanged();
     }
 
@@ -1113,6 +1114,19 @@ public final class SettingsTabView extends ScrollView {
             true,
             () -> { if (hostActions != null) hostActions.onOpenDeveloperLab(); });
 
+        UiTheme.M3ListRow selfCheckRow = theme.createM3ListRow(
+            host,
+            CarBridgeIcons.Kind.CHECK_CIRCLE,
+            theme.primaryContainer,
+            theme.onPrimaryContainer,
+            "连接体检与自助排障",
+            "一键检测权限、服务与最近驾驶异常",
+            "体检",
+            true,
+            () -> { if (hostActions != null) hostActions.onOpenSelfCheck(); });
+
+        helpCard.addView(selfCheckRow.root);
+        helpCard.addView(theme.divider(host));
         helpCard.addView(guideRow.root);
         helpCard.addView(theme.divider(host));
         helpCard.addView(aboutExportLogRow.root);
@@ -1197,6 +1211,10 @@ public final class SettingsTabView extends ScrollView {
         if (hostActions != null) {
             hostActions.onSubPageStateChanged();
         }
+    }
+
+    public void openAudioSubPage() {
+        openPage(PAGE_AUDIO);
     }
 
     public boolean isInSubPage() {
@@ -1524,16 +1542,14 @@ public final class SettingsTabView extends ScrollView {
         for (int i = 0; i < known.length; i++) {
             checked[i] = current.contains(known[i]);
         }
-        new android.app.AlertDialog.Builder(host)
-            .setTitle("支持车机通话的语音应用")
-            .setMultiChoiceItems(VOIP_APP_LABELS, checked, (dialog, which, isChecked) -> {
-                checked[which] = isChecked;
-            })
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存", (dialog, which) -> {
+        BottomSheetDialogHelper.showMultiChoice(
+            host, theme,
+            "支持车机通话的语音应用",
+            "开启后，这些应用的语音来电可走车机扬声器与麦克风",
+            VOIP_APP_LABELS, checked, "保存", nextChecked -> {
                 java.util.LinkedHashSet<String> next = new java.util.LinkedHashSet<>();
                 for (int i = 0; i < known.length; i++) {
-                    if (checked[i]) next.add(known[i]);
+                    if (nextChecked[i]) next.add(known[i]);
                 }
                 if (next.isEmpty()) {
                     next.add(dev.carbridge.probe.domain.AppCatalog.PKG_WECHAT);
@@ -1541,8 +1557,7 @@ public final class SettingsTabView extends ScrollView {
                 AppPreferences.saveEnabledVoipPackages(host, next);
                 dev.carbridge.probe.data.CarPlayTelephonyBridge.refreshVoipConfig(host);
                 refresh();
-            })
-            .show();
+            });
     }
 
     private void showAvSyncModePicker() {

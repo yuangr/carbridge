@@ -5,7 +5,6 @@ package dev.carbridge.probe;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -41,6 +40,7 @@ import dev.carbridge.probe.data.GitHubReleaseUpdater;
 import dev.carbridge.probe.data.ScreenCaptureService;
 import dev.carbridge.probe.data.WifiEndpointManager;
 import dev.carbridge.probe.ui.AppsTabView;
+import dev.carbridge.probe.ui.BottomSheetDialogHelper;
 import dev.carbridge.probe.ui.CarBridgeIcons;
 import dev.carbridge.probe.ui.DashboardTabView;
 import dev.carbridge.probe.ui.DeveloperLabActivity;
@@ -206,12 +206,12 @@ public final class MainActivity extends Activity
         }
 
         if (!ready) {
-            new AlertDialog.Builder(this)
-                .setTitle("检查独立车机屏服务")
-                .setMessage("App 已更新，独立车机屏服务尚未就绪。请在「使用准备」中更新或启动服务，完成后再连接车机。")
-                .setNegativeButton("稍后", null)
-                .setPositiveButton("去检查", (dialog, which) -> onOpenEnvironmentPage())
-                .show();
+            BottomSheetDialogHelper.showMessage(
+                this, theme,
+                "检查独立车机屏服务",
+                "App 已更新，独立车机屏服务尚未就绪。请在「使用准备」中更新或启动服务，完成后再连接车机。",
+                "去检查", this::onOpenEnvironmentPage,
+                "稍后", null);
         }
         AppPreferences.saveDisplayEngineCheckedInstall(this, pendingDisplayEngineCheckInstall);
         pendingDisplayEngineCheckInstall = 0L;
@@ -570,6 +570,22 @@ public final class MainActivity extends Activity
     @Override
     public void onOpenDeveloperLab() {
         startActivity(new Intent(this, DeveloperLabActivity.class));
+    }
+
+    @Override
+    public void onOpenAudioSettings() {
+        selectTab(TAB_SETTINGS);
+        if (settingsTab != null) {
+            settingsTab.openAudioSubPage();
+        }
+    }
+
+    @Override
+    public void onOpenSelfCheck() {
+        selectTab(TAB_DASHBOARD);
+        if (dashboardTab != null) {
+            dashboardTab.openSelfCheckSheet();
+        }
     }
 
     @Override

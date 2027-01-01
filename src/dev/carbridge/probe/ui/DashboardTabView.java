@@ -29,6 +29,7 @@ import android.widget.Toast;
 
 import java.util.List;
 
+import dev.carbridge.probe.Version;
 import dev.carbridge.probe.data.AppPreferences;
 import dev.carbridge.probe.data.BuiltinAdbEngine;
 import dev.carbridge.probe.data.CarBridgeEngine;
@@ -41,6 +42,7 @@ import dev.carbridge.probe.data.ShizukuClient;
 import dev.carbridge.probe.data.WifiEndpointManager;
 import dev.carbridge.probe.domain.HeadunitProfileRegistry;
 import dev.carbridge.probe.domain.OnboardingEvaluator;
+import dev.carbridge.probe.domain.SelfCheckDiagnostics;
 
 /**
  * Tab 1 (主页): Simplified Material 3 tonal home screen with progressive-disclosure setup card,
@@ -60,6 +62,7 @@ public final class DashboardTabView extends ScrollView {
         void onNavigateToAppsTab();
         void onOpenDeveloperLab();
         void onExportDiagnosticLog();
+        void onOpenAudioSettings();
         void onSubPageStateChanged();
     }
 
@@ -107,6 +110,10 @@ public final class DashboardTabView extends ScrollView {
     private final TextView lastHealthHeadline;
     private final TextView lastHealthChevron;
     private final LinearLayout lastHealthBody;
+    private final TextView lastHealthMainPill;
+    private final TextView lastHealthClusterPill;
+    private final TextView lastHealthSmoothPill;
+    private final TextView lastHealthPlainSummary;
     private final TextView lastHealthDetail;
     private boolean lastHealthExpanded = false;
 
@@ -407,17 +414,51 @@ public final class DashboardTabView extends ScrollView {
         lastHealthBody.setOrientation(LinearLayout.VERTICAL);
         lastHealthBody.setPadding(0, UiTheme.dp(host, 10), 0, 0);
         lastHealthBody.setVisibility(View.GONE);
-        lastHealthDetail = theme.label(host, "", 12, theme.textSecondary, 400);
-        lastHealthDetail.setLineSpacing(UiTheme.dp(host, 3), 1f);
+
+        LinearLayout lhPillsRow = new LinearLayout(host);
+        lhPillsRow.setOrientation(LinearLayout.HORIZONTAL);
+        lastHealthMainPill = createHealthStatusPill("主屏 · 平稳");
+        lastHealthClusterPill = createHealthStatusPill("仪表盘 · 正常");
+        lastHealthSmoothPill = createHealthStatusPill("画面 · 0 丢帧");
+        LinearLayout.LayoutParams hp1 = new LinearLayout.LayoutParams(0, UiTheme.dp(host, 28), 1f);
+        hp1.rightMargin = UiTheme.dp(host, 6);
+        LinearLayout.LayoutParams hp2 = new LinearLayout.LayoutParams(0, UiTheme.dp(host, 28), 1f);
+        hp2.rightMargin = UiTheme.dp(host, 6);
+        LinearLayout.LayoutParams hp3 = new LinearLayout.LayoutParams(0, UiTheme.dp(host, 28), 1f);
+        lhPillsRow.addView(lastHealthMainPill, hp1);
+        lhPillsRow.addView(lastHealthClusterPill, hp2);
+        lhPillsRow.addView(lastHealthSmoothPill, hp3);
+        LinearLayout.LayoutParams prRowLp = new LinearLayout.LayoutParams(-1, -2);
+        prRowLp.bottomMargin = UiTheme.dp(host, 8);
+        lastHealthBody.addView(lhPillsRow, prRowLp);
+
+        lastHealthPlainSummary = theme.label(host, "", 13, theme.textPrimary, 500);
+        lastHealthPlainSummary.setLineSpacing(UiTheme.dp(host, 2), 1f);
+        lastHealthBody.addView(lastHealthPlainSummary);
+
+        lastHealthDetail = theme.label(host, "", 11, theme.textSecondary, 400);
+        lastHealthDetail.setLineSpacing(UiTheme.dp(host, 2), 1f);
+        lastHealthDetail.setPadding(0, UiTheme.dp(host, 6), 0, 0);
         lastHealthBody.addView(lastHealthDetail);
-        Button exportHealthBtn = theme.tonalButton(host, "导出诊断日志");
+
+        LinearLayout lhActionsRow = new LinearLayout(host);
+        lhActionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button selfCheckBtn = theme.tonalButton(host, "连接体检");
+        selfCheckBtn.setTextSize(12);
+        selfCheckBtn.setOnClickListener(v -> openSelfCheckSheet());
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(0, UiTheme.dp(host, 36), 1f);
+        scLp.rightMargin = UiTheme.dp(host, 8);
+        lhActionsRow.addView(selfCheckBtn, scLp);
+
+        Button exportHealthBtn = theme.tonalButton(host, "导出日志");
         exportHealthBtn.setTextSize(12);
         exportHealthBtn.setOnClickListener(v -> {
             if (hostActions != null) hostActions.onExportDiagnosticLog();
         });
-        LinearLayout.LayoutParams ehLp = new LinearLayout.LayoutParams(-2, UiTheme.dp(host, 36));
-        ehLp.topMargin = UiTheme.dp(host, 8);
-        lastHealthBody.addView(exportHealthBtn, ehLp);
+        lhActionsRow.addView(exportHealthBtn, new LinearLayout.LayoutParams(0, UiTheme.dp(host, 36), 1f));
+        LinearLayout.LayoutParams ehLp = new LinearLayout.LayoutParams(-1, -2);
+        ehLp.topMargin = UiTheme.dp(host, 10);
+        lastHealthBody.addView(lhActionsRow, ehLp);
         lastHealthCard.addView(lastHealthBody);
 
         lastHealthCard.setOnClickListener(v -> {
@@ -730,9 +771,15 @@ public final class DashboardTabView extends ScrollView {
             lastHealthCard.setVisibility(View.GONE);
         } else {
             lastHealthCard.setVisibility(View.VISIBLE);
-            lastHealthDot.setBackground(theme.roundedBg(
-                host, healthCard.healthy ? theme.success : theme.warn, Color.TRANSPARENT, 0, 99));
+            int dotColor = healthCard.degraded
+                ? theme.danger
+                : (healthCard.healthy ? theme.success : theme.warn);
+            lastHealthDot.setBackground(theme.roundedBg(host, dotColor, Color.TRANSPARENT, 0, 99));
             lastHealthHeadline.setText(healthCard.headline);
+            styleHealthStatusPill(lastHealthMainPill, healthCard.mainScreenBadge, healthCard.mainScreenOk);
+            styleHealthStatusPill(lastHealthClusterPill, healthCard.clusterBadge, healthCard.clusterOk);
+            styleHealthStatusPill(lastHealthSmoothPill, healthCard.smoothnessBadge, healthCard.smoothnessOk);
+            lastHealthPlainSummary.setText(healthCard.plainSummary);
             long healthTs = AppPreferences.loadLastSessionHealthTimeMs(host);
             String timeSuffix = "";
             if (healthTs > 0L) {
@@ -1458,6 +1505,91 @@ public final class DashboardTabView extends ScrollView {
             lp.rightMargin = UiTheme.dp(host, 8);
         }
         row.addView(btn, lp);
+    }
+
+    private TextView createHealthStatusPill(String initialText) {
+        TextView tv = theme.label(host, initialText, 11, theme.success, 600);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(UiTheme.dp(host, 6), 0, UiTheme.dp(host, 6), 0);
+        tv.setBackground(theme.roundedBg(host, theme.successBg, Color.TRANSPARENT, 0, 99));
+        return tv;
+    }
+
+    private void styleHealthStatusPill(TextView tv, String text, boolean ok) {
+        tv.setText(text);
+        tv.setTextColor(ok ? theme.success : theme.warn);
+        tv.setBackground(theme.roundedBg(host, ok ? theme.successBg : theme.warnBg, Color.TRANSPARENT, 0, 99));
+    }
+
+    public void openSelfCheckSheet() {
+        boolean btPerm = engine.hasBluetoothPermissions();
+        BluetoothDevice sel = engine.getSelectedDevice();
+        boolean hasCar = btPerm && engine.isBluetoothEnabled() && sel != null;
+        boolean vdEnabled = CarDisplayController.isVirtualDisplayModeEnabled();
+        boolean daemonOn = CarDisplayController.isDaemonConnected();
+        boolean daemonOutdated = daemonOn && CarDisplayController.isDaemonProtocolOutdated();
+        HeadunitProfileRegistry.HeadunitProfile effProfile = engine.getEffectiveHeadunitProfile();
+        String profileLabel = HeadunitProfileRegistry.displayLabelForPreference(
+            engine.getSelectedHeadunitProfileId(), effProfile);
+        SelfCheckDiagnostics.Snapshot snap = new SelfCheckDiagnostics.Snapshot(
+            Version.NAME,
+            Build.VERSION.SDK_INT,
+            profileLabel,
+            vdEnabled,
+            btPerm,
+            hasCar,
+            sel != null ? engine.formatDeviceTitle(sel) : "",
+            daemonOn,
+            daemonOutdated,
+            isNotificationsEnabled(),
+            isBatteryOptimizationIgnored(),
+            CarPlayAccessibilityService.isServiceEnabled(),
+            CarMediaSessionTracker.isNotificationAccessEnabled(host),
+            AppPreferences.loadClusterMapAltScreen(host),
+            AppPreferences.loadIndependentNavAudio(host),
+            AppPreferences.loadLastSessionHealthSummary(host));
+        SelfCheckDiagnostics.Report report = SelfCheckDiagnostics.evaluate(snap);
+        SelfCheckSheet.show(host, theme, report, new SelfCheckSheet.ActionCallbacks() {
+            @Override
+            public void onAction(SelfCheckDiagnostics.ActionKind kind) {
+                switch (kind) {
+                    case OPEN_VEHICLES:
+                        openMyVehicleSheet();
+                        break;
+                    case OPEN_ENV_PREP:
+                        openSubPage(PAGE_ENV);
+                        break;
+                    case OPEN_BATTERY:
+                        openBatteryOptimizationSettings();
+                        break;
+                    case OPEN_NOTIFICATIONS:
+                        fixNotifications();
+                        break;
+                    case OPEN_MEDIA_LISTENER:
+                        openMediaAccessSettings();
+                        break;
+                    case OPEN_ACCESSIBILITY:
+                        openAccessibilitySettings();
+                        break;
+                    case OPEN_AUDIO_SETTINGS:
+                        if (hostActions != null) hostActions.onOpenAudioSettings();
+                        break;
+                    case EXPORT_LOG:
+                        if (hostActions != null) hostActions.onExportDiagnosticLog();
+                        break;
+                    case NONE:
+                    default:
+                        break;
+                }
+            }
+
+            @Override
+            public void onExportLog() {
+                if (hostActions != null) hostActions.onExportDiagnosticLog();
+            }
+        });
     }
 
     private boolean isBatteryOptimizationIgnored() {

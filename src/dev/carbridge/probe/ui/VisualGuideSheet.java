@@ -403,7 +403,7 @@ public final class VisualGuideSheet {
             text.setColor(Color.WHITE);
             text.setTextSize(12f * d);
             text.setTypeface(theme.typefaceBold);
-            c.drawText("⚡ 一键静默授权全部运行环境", rf.centerX(), rf.centerY() + 4f * d, text);
+            c.drawText("一键静默授权全部运行环境", rf.centerX(), rf.centerY() + 4f * d, text);
 
             String[] items = new String[] {
                 "✓ 蓝牙 MAC 自动读取",

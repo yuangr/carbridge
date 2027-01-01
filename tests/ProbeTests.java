@@ -1,5 +1,6 @@
 import dev.carbridge.probe.domain.AppCatalog;
 import dev.carbridge.probe.domain.AudioStreamCoordinator;
+import dev.carbridge.probe.domain.SelfCheckDiagnostics;
 import dev.carbridge.probe.domain.Iap2CallStateHelper;
 import dev.carbridge.probe.domain.Iap2Inspector;
 import dev.carbridge.probe.domain.ProbeSession;
@@ -22892,6 +22893,103 @@ public final class ProbeTests {
                 && ncLeftPx <= 80f && ncRightPx >= 1560f
                 && nwLeftPx <= 125f && Math.abs(nwCarX - 973f) <= 2f && nwRightPx >= 1335f,
             "R269c: normal split cruise and paired split active guidance remain unchanged");
+        runRound270Tests();
+    }
+
+    private static void runRound270Tests() {
+        // R270a: graceful disconnect (RTSP_CONTROL_CHANNEL_CLOSED + 1x VIDEO_TCP_EOF) yields tcpErr=0 in either order
+        SessionHealthSummary graceful1 = new SessionHealthSummary();
+        graceful1.record("RTSP_ALT_SCREEN_STARTED", "port=6031");
+        graceful1.record("VIDEO_TCP_EOF", "closed");
+        graceful1.record("RTSP_CONTROL_CHANNEL_CLOSED", "eof");
+        String sum1 = graceful1.formatSummary(2547_000L);
+        SessionHealthSummary.CardDisplay card1 = SessionHealthSummary.parseForHomeCard(sum1);
+        ok(graceful1.getTcpErrorEvents() == 0
+                && sum1.contains("tcpErr=0")
+                && card1 != null && card1.healthy && !card1.degraded
+                && card1.headline.contains("稳定")
+                && card1.mainScreenOk && card1.clusterOk && card1.smoothnessOk
+                && "主屏 · 平稳".equals(card1.mainScreenBadge)
+                && "仪表盘 · 正常".equals(card1.clusterBadge)
+                && "画面 · 0 丢帧".equals(card1.smoothnessBadge),
+            "R270a: graceful EOF-before-close yields tcpErr=0 and healthy green badges");
+
+        SessionHealthSummary graceful2 = new SessionHealthSummary();
+        graceful2.record("RTSP_CONTROL_CHANNEL_CLOSED", "eof");
+        graceful2.record("VIDEO_TCP_EOF", "closed");
+        SessionHealthSummary doubleEof = new SessionHealthSummary();
+        doubleEof.record("RTSP_CONTROL_CHANNEL_CLOSED", "eof");
+        doubleEof.record("VIDEO_TCP_EOF", "closed");
+        doubleEof.record("VIDEO_TCP_EOF", "closed");
+        SessionHealthSummary failedTcp = new SessionHealthSummary();
+        failedTcp.record("RTSP_CONTROL_CHANNEL_CLOSED", "eof");
+        failedTcp.record("RTSP_TCP_FAILED", "timeout");
+        ok(graceful2.getTcpErrorEvents() == 0
+                && doubleEof.getTcpErrorEvents() == 1
+                && failedTcp.getTcpErrorEvents() == 1,
+            "R270a: close-before-EOF is 0 while duplicate EOF and RTSP_TCP_FAILED still count");
+
+        // R270b: CardDisplay plain summary & badges for rebuild warning and degraded errors
+        SessionHealthSummary.CardDisplay rebuildCard = SessionHealthSummary.parseForHomeCard(
+            "durationSec=300 borrow=1 unborrowResume=0 unborrowRebuild=1 altStart=1 altExit=1 altReopen=1 staleDrops=8 glErr=0 audioRestoreErr=0 tcpErr=0");
+        ok(rebuildCard != null && !rebuildCard.healthy && !rebuildCard.degraded
+                && !rebuildCard.mainScreenOk && !rebuildCard.clusterOk && !rebuildCard.smoothnessOk
+                && rebuildCard.mainScreenBadge.contains("重建 1 次")
+                && rebuildCard.clusterBadge.contains("重连 1 次")
+                && rebuildCard.smoothnessBadge.contains("丢帧偏多")
+                && rebuildCard.plainSummary.contains("主屏重建"),
+            "R270b: rebuild warning populates consumer badges and plain summary");
+
+        SessionHealthSummary.CardDisplay glFailCard = SessionHealthSummary.parseForHomeCard(
+            "durationSec=120 borrow=0 unborrowResume=0 unborrowRebuild=0 altStart=1 altExit=1 altReopen=0 staleDrops=0 glErr=1 audioRestoreErr=0 tcpErr=0");
+        SessionHealthSummary.CardDisplay audioFailCard = SessionHealthSummary.parseForHomeCard(
+            "durationSec=120 borrow=0 unborrowResume=0 unborrowRebuild=0 altStart=0 altExit=0 altReopen=0 staleDrops=2 glErr=0 audioRestoreErr=1 tcpErr=0");
+        ok(glFailCard != null && glFailCard.degraded && !glFailCard.clusterOk
+                && glFailCard.clusterBadge.equals("仪表盘 · 异常")
+                && glFailCard.plainSummary.contains("渲染异常")
+                && audioFailCard != null && audioFailCard.degraded && !audioFailCard.mainScreenOk
+                && audioFailCard.mainScreenBadge.equals("音频恢复异常")
+                && audioFailCard.smoothnessOk && audioFailCard.smoothnessBadge.contains("轻度丢帧"),
+            "R270b: degraded glErr and audioRestoreErr produce accurate badges and plain summary");
+
+        // R270c: SelfCheckDiagnostics rule evaluation and sanitized issue output
+        SelfCheckDiagnostics.Report okReport = SelfCheckDiagnostics.evaluate(
+            new SelfCheckDiagnostics.Snapshot(
+                "1.0.0", 36, "BMW MGU", true,
+                true, true, "BMW AA:BB:CC:DD:EE:FF",
+                true, false, true, true, true, true, true, true, sum1));
+        ok(okReport.failCount == 0 && okReport.warnCount == 0 && okReport.passCount == 6
+                && okReport.overallTitle.contains("全部就绪")
+                && okReport.sanitizedIssueText.contains("1.0.0")
+                && okReport.sanitizedIssueText.contains("Android SDK: 36")
+                && okReport.sanitizedIssueText.contains(sum1)
+                && !okReport.sanitizedIssueText.contains("AA:BB:CC:DD:EE:FF")
+                && okReport.sanitizedIssueText.contains("[MAC]"),
+            "R270c: all-ready snapshot yields 0 fail/warn and masks raw MAC in sanitized report");
+
+        SelfCheckDiagnostics.Report missingCore = SelfCheckDiagnostics.evaluate(
+            new SelfCheckDiagnostics.Snapshot(
+                "1.0.0", 36, "BMW MGU", true,
+                false, false, "",
+                false, false, true, true, true, true, true, true, ""));
+        ok(missingCore.failCount == 2 && missingCore.warnCount == 0
+                && missingCore.items.get(0).actionKind == SelfCheckDiagnostics.ActionKind.OPEN_ENV_PREP
+                && missingCore.items.get(1).actionKind == SelfCheckDiagnostics.ActionKind.OPEN_ENV_PREP
+                && missingCore.overallTitle.contains("2 项必选配置"),
+            "R270c: missing BT permission and daemon report 2 ACTION_REQUIRED items");
+
+        SelfCheckDiagnostics.Report warnAndDegraded = SelfCheckDiagnostics.evaluate(
+            new SelfCheckDiagnostics.Snapshot(
+                "1.0.0", 36, "BMW MGU", true,
+                true, true, "My Car",
+                true, false, true, false, true, false, false, false,
+                "durationSec=120 borrow=0 unborrowResume=0 unborrowRebuild=0 altStart=1 altExit=1 altReopen=0 staleDrops=0 glErr=0 audioRestoreErr=1 tcpErr=0"));
+        ok(warnAndDegraded.warnCount == 2 && warnAndDegraded.failCount == 1
+                && warnAndDegraded.items.get(2).actionKind == SelfCheckDiagnostics.ActionKind.OPEN_BATTERY
+                && warnAndDegraded.items.get(3).actionKind == SelfCheckDiagnostics.ActionKind.OPEN_MEDIA_LISTENER
+                && warnAndDegraded.items.get(5).severity == SelfCheckDiagnostics.Severity.ACTION_REQUIRED
+                && warnAndDegraded.items.get(5).actionKind == SelfCheckDiagnostics.ActionKind.EXPORT_LOG,
+            "R270c: background/media warnings and degraded last session map to correct actions");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

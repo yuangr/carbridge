@@ -2,6 +2,19 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.12 · 2027-01-01（首页健康卡去误报人话化、连接体检与自助排障、全量弹窗与图标统一）
+- **首页「最近驾驶」健康卡去误报 + 消费级改写**：
+  - `SessionHealthSummary` 区分正常断开（`RTSP_CONTROL_CHANNEL_CLOSED` + 1× `VIDEO_TCP_EOF`）与运行期异常断流，消除正常行驶结束后误报 `tcpErr=1` / 黄点「有重连」。
+  - `CardDisplay` 新增 `degraded`、`plainSummary` 及 3 枚状态胶囊字段（`mainScreenBadge` / `clusterBadge` / `smoothnessBadge`）；首页展开区升级为 3 枚单行胶囊 + 人话结论 + 「连接体检 / 导出日志」双按钮，原始技术指标降级为次级灰字。
+- **新增「连接体检与自助排障」面板**：
+  - 新增纯 Java 规则引擎 `domain/SelfCheckDiagnostics.java`（零 `android.*` 依赖）与主题化底部弹窗 `ui/SelfCheckSheet.java`。
+  - 一键扫描蓝牙与车机配对、独立车机屏引擎版本、后台保活与通知、媒体读取与无障碍、音频与仪表盘配置及最近驾驶摘要，每项提供直达修复按钮，并支持一键复制**脱敏 Markdown 体检报告（发 Issue）**与导出日志。
+  - 入口挂载于首页健康卡展开区与「设置 → 关于与帮助」首行。
+- **清零 `ui/` 与主流程残留原生 `AlertDialog` 与 Emoji 图标**：
+  - `BottomSheetDialogHelper` 新增 `showMultiChoice(...)`；`MainActivity`（更新后引擎检查）、`SettingsTabView`（语音通话应用多选）、`ShizukuWizardDialog`（无线调试配对向导）、`DeveloperLabActivity`（2 处调试弹窗）全部统一为深/浅色圆角底部弹窗。
+  - 移除 `VisualGuideSheet` 与 `DeveloperLabActivity` 中的残留 Emoji 前缀图标。
+- **测试与校验**：新增 `R270` 回归测试，全部 **4799 assertions** 通过。`carbridge-0.9.12.apk`（`versionCode 912`，SHA-256 `2b2bd605d1d466cfd8367f98befb7aa76c8dd24896e87133792ad2ca7b9f8d21`）。详见 [releases/v0.9.12.md](releases/v0.9.12.md)。
+
 ## 0.9.11 · 2027-01-01（修复导航结束后仪表盘地图左侧出现黑块、取消自动 GitHub Actions）
 - **修复导航结束后仪表盘地图左侧出现黑块**：
   - 在 BMW iDrive 8.5 宽屏并排双屏（`3086×2056`，默认广角紧凑）结束导航切回巡航态时，`ClusterMapLayout` 原 13 参 `computeClusterMapQuad()` 仅按右翼计算翼缘需求且右滑左界护栏仅守到 `safeX`，导致画幅骤缩并向右推空左翼；同时夜间模式下 `drawClusterAmbientBackdropLocked()` 的 `uAmbientDim=0.62f` 对夜景底图二次压暗。

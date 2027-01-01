@@ -17,6 +17,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.function.Consumer;
@@ -291,6 +292,86 @@ public final class BottomSheetDialogHelper {
         });
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(ctx, 40));
         cLp.topMargin = UiTheme.dp(ctx, 4);
+        body.addView(cancelBtn, cLp);
+
+        holder[0] = showCustom(ctx, theme, body);
+        return holder[0];
+    }
+
+    public static Dialog showMultiChoice(
+            Context ctx,
+            UiTheme theme,
+            String title,
+            String subtitle,
+            String[] items,
+            boolean[] initialChecked,
+            String positiveText,
+            Consumer<boolean[]> onConfirm) {
+        LinearLayout body = new LinearLayout(ctx);
+        body.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = theme.label(ctx, title, 17, theme.textPrimary, 700);
+        body.addView(titleTv);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subTv = theme.label(ctx, subtitle, 12, theme.textSecondary, 400);
+            subTv.setPadding(0, UiTheme.dp(ctx, 4), 0, UiTheme.dp(ctx, 10));
+            body.addView(subTv);
+        } else {
+            titleTv.setPadding(0, 0, 0, UiTheme.dp(ctx, 10));
+        }
+
+        boolean[] state = new boolean[items.length];
+        for (int i = 0; i < items.length; i++) {
+            state[i] = initialChecked != null && i < initialChecked.length && initialChecked[i];
+        }
+
+        LinearLayout listCard = new LinearLayout(ctx);
+        listCard.setOrientation(LinearLayout.VERTICAL);
+        listCard.setBackground(theme.roundedBg(ctx, theme.surfaceLow, Color.TRANSPARENT, 0, 16));
+        int cp = UiTheme.dp(ctx, 6);
+        listCard.setPadding(cp, cp, cp, cp);
+
+        for (int i = 0; i < items.length; i++) {
+            final int idx = i;
+            if (i > 0) {
+                listCard.addView(theme.divider(ctx));
+            }
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(UiTheme.dp(ctx, 48));
+            row.setPadding(UiTheme.dp(ctx, 12), UiTheme.dp(ctx, 8), UiTheme.dp(ctx, 10), UiTheme.dp(ctx, 8));
+            row.setBackground(theme.rippleBg(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 0, 12));
+
+            TextView label = theme.label(ctx, items[i], 14, theme.textPrimary, 500);
+            row.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            Switch sw = new Switch(ctx);
+            sw.setChecked(state[idx]);
+            sw.setOnCheckedChangeListener((btn, checked) -> state[idx] = checked);
+            row.addView(sw);
+
+            row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));
+            listCard.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        body.addView(listCard, new LinearLayout.LayoutParams(-1, -2));
+
+        final Dialog[] holder = new Dialog[1];
+        Button saveBtn = theme.primaryButton(ctx, positiveText != null ? positiveText : "保存");
+        saveBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            if (onConfirm != null) onConfirm.accept(state.clone());
+        });
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(ctx, 48));
+        sLp.topMargin = UiTheme.dp(ctx, 14);
+        body.addView(saveBtn, sLp);
+
+        Button cancelBtn = theme.tonalButton(ctx, "取消");
+        cancelBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+        });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(ctx, 44));
+        cLp.topMargin = UiTheme.dp(ctx, 8);
         body.addView(cancelBtn, cLp);
 
         holder[0] = showCustom(ctx, theme, body);

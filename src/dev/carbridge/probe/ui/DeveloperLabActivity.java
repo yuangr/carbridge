@@ -5,7 +5,6 @@ package dev.carbridge.probe.ui;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.bluetooth.BluetoothDevice;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -171,30 +170,31 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
         statusView.setPadding(0, UiTheme.dp(this, 12), 0, UiTheme.dp(this, 8));
         root.addView(statusView);
 
-        quickStopBtn = theme.dangerButton(this, "⏹ 结束投屏 / 停止测试");
+        quickStopBtn = theme.dangerButton(this, "结束投屏 / 停止测试");
         quickStopBtn.setOnClickListener(v -> engine.cancel("USER_STOP"));
         root.addView(quickStopBtn, lpMarginBottom(8));
 
-        quickScreenOffBtn = theme.tonalButton(this, "🌙 仅熄灭手机屏（车机保持常亮）");
+        quickScreenOffBtn = theme.tonalButton(this, "仅熄灭手机屏（车机保持常亮）");
         quickScreenOffBtn.setOnClickListener(v -> CarPlaySessionService.togglePhoneScreenOff(this));
         root.addView(quickScreenOffBtn, lpMarginBottom(8));
 
-        quickFinishBtn = theme.tonalButton(this, "⚡ 【保持蓝牙并立即测 RTSP】(推荐)");
+        quickFinishBtn = theme.tonalButton(this, "保持蓝牙并立即测 RTSP（推荐）");
         quickFinishBtn.setOnClickListener(v -> engine.finishPhase1Early(this, true, true));
         root.addView(quickFinishBtn, lpMarginBottom(8));
 
-        Button wirelessAdbProbeBtn = theme.tonalButton(this, "🔬 检测：免 Shizuku 自动激活可行性");
+        Button wirelessAdbProbeBtn = theme.tonalButton(this, "检测：免 Shizuku 自动激活可行性");
         wirelessAdbProbeBtn.setOnClickListener(v -> {
             wirelessAdbProbeBtn.setEnabled(false);
-            wirelessAdbProbeBtn.setText("⏳ 正在检测无线调试自启能力（约 5 秒）...");
+            wirelessAdbProbeBtn.setText("正在检测无线调试自启能力（约 5 秒）...");
             WirelessAdbProbe.runAsync(this, res -> {
                 if (isFinishing() || isDestroyed()) return;
                 wirelessAdbProbeBtn.setEnabled(true);
-                wirelessAdbProbeBtn.setText("🔬 检测：免 Shizuku 自动激活可行性");
-                new AlertDialog.Builder(this)
-                    .setTitle("免 Shizuku 自动激活可行性检测")
-                    .setMessage(res.reportText)
-                    .setPositiveButton("复制结果", (d, w) -> {
+                wirelessAdbProbeBtn.setText("检测：免 Shizuku 自动激活可行性");
+                BottomSheetDialogHelper.showMessage(
+                    this, theme,
+                    "免 Shizuku 自动激活可行性检测",
+                    res.reportText,
+                    "复制结果", () -> {
                         try {
                             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                             if (cm != null) {
@@ -202,9 +202,8 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
                                 Toast.makeText(this, "已复制检测报告到剪贴板", Toast.LENGTH_SHORT).show();
                             }
                         } catch (Throwable ignored) {}
-                    })
-                    .setNegativeButton("关闭", null)
-                    .show();
+                    },
+                    "关闭", null);
             });
         });
         root.addView(wirelessAdbProbeBtn, lpMarginBottom(10));
@@ -427,7 +426,7 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
         quickStopBtn.setVisibility(sessionActive ? View.VISIBLE : View.GONE);
         quickScreenOffBtn.setVisibility((busy && CarDisplayController.isVirtualDisplayActive()) ? View.VISIBLE : View.GONE);
         quickScreenOffBtn.setText(CarPlaySessionService.isPhysicalScreenOff()
-            ? "☀ 点亮手机屏（车机常亮）" : "🌙 仅熄灭手机屏（车机保持常亮）");
+            ? "点亮手机屏（车机常亮）" : "仅熄灭手机屏（车机保持常亮）");
         quickFinishBtn.setVisibility(engine.isWaitingInbound() ? View.VISIBLE : View.GONE);
         manualAssistBtn.setEnabled(engine.canManualAssist());
 
@@ -497,16 +496,16 @@ public final class DeveloperLabActivity extends Activity implements CarBridgeEng
         BluetoothDevice peer = engine.getSelectedDevice();
         if (peer == null) return;
         boolean isBmw = VerifiedChannel.matches(peer.getAddress());
-        new AlertDialog.Builder(this)
-            .setTitle(isBmw ? "实验性通道 4 测试" : "标准 iAP2 SDP 单步测试")
-            .setMessage(isBmw
+        BottomSheetDialogHelper.showMessage(
+            this, theme,
+            isBmw ? "实验性通道 4 测试" : "标准 iAP2 SDP 单步测试",
+            isBmw
                 ? "使用已知宝马地址建立通道 4 连接，仅在测试单步行为时使用。"
-                : "对所选车机通过标准 iAP2 SDP 通道执行单步协议测试。")
-            .setPositiveButton("继续", (d, w) -> {
+                : "对所选车机通过标准 iAP2 SDP 通道执行单步协议测试。",
+            "继续", () -> {
                 if (!engine.isBusy()) engine.startProbe(this, mode, proactiveBox.isChecked());
-            })
-            .setNegativeButton("取消", null)
-            .show();
+            },
+            "取消", null);
     }
 
     private void exportReport() {

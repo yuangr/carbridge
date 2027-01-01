@@ -5,7 +5,7 @@ package dev.carbridge.probe.ui;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -59,13 +59,11 @@ public final class ShizukuWizardDialog {
         boolean shzRunning = ShizukuClient.isBinderAlive();
         boolean shzPerm = shzRunning && (ShizukuClient.isPermissionGranted() || ShizukuClient.checkSelfPermission());
 
-        ScrollView scroll = new ScrollView(activity);
-        scroll.setVerticalScrollBarEnabled(false);
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(theme.bg);
-        int pad = UiTheme.dp(activity, 18);
-        root.setPadding(pad, pad, pad, pad);
+        root.setBackgroundColor(Color.TRANSPARENT);
+        int pad = UiTheme.dp(activity, 2);
+        root.setPadding(pad, UiTheme.dp(activity, 4), pad, pad);
 
         // Header with vector icon
         LinearLayout headerRow = new LinearLayout(activity);
@@ -182,7 +180,7 @@ public final class ShizukuWizardDialog {
 
         root.addView(statusCard, cardLp);
 
-        final AlertDialog[] holder = new AlertDialog[1];
+        final Dialog[] holder = new Dialog[1];
 
         // --- Card 2: Built-in Zero-Shizuku Activation & Guided Pairing ---
         LinearLayout primaryCard = theme.card(activity, 14);
@@ -543,13 +541,15 @@ public final class ShizukuWizardDialog {
         fallbackCard.addView(fallbackBody);
         root.addView(fallbackCard);
 
-        scroll.addView(root);
-        AlertDialog dlg = new AlertDialog.Builder(activity)
-            .setView(scroll)
-            .setNegativeButton("关闭", null)
-            .create();
-        holder[0] = dlg;
-        dlg.show();
+        Button closeBtn = theme.tonalButton(activity, "关闭");
+        closeBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+        });
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(-1, UiTheme.dp(activity, 44));
+        closeLp.topMargin = UiTheme.dp(activity, 12);
+        root.addView(closeBtn, closeLp);
+
+        holder[0] = BottomSheetDialogHelper.showCustom(activity, theme, root);
     }
 
     private static LinearLayout createStatusRow(

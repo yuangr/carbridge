@@ -21,7 +21,9 @@ public final class SessionHealthSummary {
     private int vfrCruiseTicks;
     private int vfrIdleTicks;
     private int staleDropEvents;
-    private int tcpErrorEvents;
+    private int rtspTcpFailedCount;
+    private int videoTcpEofCount;
+    private boolean controlChannelClosed;
     private int clusterGlErrors;
     private int audioRestoreFailures;
 
@@ -73,8 +75,13 @@ public final class SessionHealthSummary {
                 }
                 break;
             case "RTSP_TCP_FAILED":
+                rtspTcpFailedCount++;
+                break;
             case "VIDEO_TCP_EOF":
-                tcpErrorEvents++;
+                videoTcpEofCount++;
+                break;
+            case "RTSP_CONTROL_CHANNEL_CLOSED":
+                controlChannelClosed = true;
                 break;
             default:
                 break;
@@ -91,7 +98,10 @@ public final class SessionHealthSummary {
     public int getVfrCruiseTicks() { return vfrCruiseTicks; }
     public int getVfrIdleTicks() { return vfrIdleTicks; }
     public int getStaleDropEvents() { return staleDropEvents; }
-    public int getTcpErrorEvents() { return tcpErrorEvents; }
+    public int getTcpErrorEvents() {
+        int unexpectedVideoEofs = controlChannelClosed ? Math.max(0, videoTcpEofCount - 1) : videoTcpEofCount;
+        return rtspTcpFailedCount + unexpectedVideoEofs;
+    }
 
     public String formatSummary(long durationMs) {
         long durationSec = Math.max(0L, durationMs) / 1000L;
@@ -108,7 +118,7 @@ public final class SessionHealthSummary {
             + " staleDrops=" + (mainDrops + clusterDrops)
             + " mainDrops=" + mainDrops + " clusterDrops=" + clusterDrops + " dropEvents=" + staleDropEvents
             + " glErr=" + clusterGlErrors + " audioRestoreErr=" + audioRestoreFailures
-            + " tcpErr=" + tcpErrorEvents;
+            + " tcpErr=" + getTcpErrorEvents();
     }
 
     /** Compact display model for showing the last session health summary on the Home screen. */
@@ -118,13 +128,49 @@ public final class SessionHealthSummary {
         public final String subtitle;
         public final String detailLine;
         public final boolean healthy;
+        public final boolean degraded;
+        public final String plainSummary;
+        public final String mainScreenBadge;
+        public final boolean mainScreenOk;
+        public final String clusterBadge;
+        public final boolean clusterOk;
+        public final String smoothnessBadge;
+        public final boolean smoothnessOk;
 
         public CardDisplay(long durationSec, String headline, String subtitle, String detailLine, boolean healthy) {
+            this(durationSec, headline, subtitle, detailLine, healthy, false, "",
+                healthy ? "主屏 · 平稳" : "主屏 · 有波动", healthy,
+                "仪表盘 · 未启用", true,
+                "画面 · 0 丢帧", true);
+        }
+
+        public CardDisplay(
+                long durationSec,
+                String headline,
+                String subtitle,
+                String detailLine,
+                boolean healthy,
+                boolean degraded,
+                String plainSummary,
+                String mainScreenBadge,
+                boolean mainScreenOk,
+                String clusterBadge,
+                boolean clusterOk,
+                String smoothnessBadge,
+                boolean smoothnessOk) {
             this.durationSec = durationSec;
             this.headline = headline;
             this.subtitle = subtitle;
             this.detailLine = detailLine;
             this.healthy = healthy;
+            this.degraded = degraded;
+            this.plainSummary = plainSummary;
+            this.mainScreenBadge = mainScreenBadge;
+            this.mainScreenOk = mainScreenOk;
+            this.clusterBadge = clusterBadge;
+            this.clusterOk = clusterOk;
+            this.smoothnessBadge = smoothnessBadge;
+            this.smoothnessOk = smoothnessOk;
         }
     }
 
@@ -160,7 +206,64 @@ public final class SessionHealthSummary {
             + (degraded ? " · 未完成重连/画面异常/音频恢复失败 " + incomplete + "/" + glErrors + "/" + restoreErrors : "")
             + " · 丢帧 " + staleDrops
             + " · TCP异常 " + tcpErr;
-        return new CardDisplay(durationSec, headline, subtitle, detail, healthy);
+
+        boolean mainScreenOk = (unborrowRebuild == 0L && tcpErr == 0L && restoreErrors == 0L);
+        String mainScreenBadge;
+        if (restoreErrors > 0L) {
+            mainScreenBadge = "音频恢复异常";
+        } else if (unborrowRebuild > 0L) {
+            mainScreenBadge = "主屏 · 重建 " + unborrowRebuild + " 次";
+        } else if (tcpErr > 0L) {
+            mainScreenBadge = "主屏 · 异常中断";
+        } else {
+            mainScreenBadge = "主屏 · 平稳";
+        }
+
+        boolean clusterOk = (glErrors == 0L && incomplete == 0L && altReopen == 0L);
+        String clusterBadge;
+        if (altStart == 0L) {
+            clusterBadge = "仪表盘 · 未启用";
+        } else if (glErrors > 0L || incomplete > 0L) {
+            clusterBadge = "仪表盘 · 异常";
+        } else if (altReopen > 0L) {
+            clusterBadge = "仪表盘 · 重连 " + altReopen + " 次";
+        } else {
+            clusterBadge = "仪表盘 · 正常";
+        }
+
+        boolean smoothnessOk = (staleDrops <= 5L);
+        String smoothnessBadge;
+        if (staleDrops == 0L) {
+            smoothnessBadge = "画面 · 0 丢帧";
+        } else if (staleDrops <= 5L) {
+            smoothnessBadge = "轻度丢帧 · " + staleDrops;
+        } else {
+            smoothnessBadge = "丢帧偏多 · " + staleDrops;
+        }
+
+        String plainSummary;
+        if (degraded) {
+            String reason;
+            if (restoreErrors > 0L) {
+                reason = "音频恢复失败";
+            } else if (glErrors > 0L) {
+                reason = "仪表盘画面渲染异常";
+            } else {
+                reason = "仪表盘重连未完成";
+            }
+            plainSummary = "检测到" + reason + "，建议点击下方「连接体检」排查或导出日志反馈。";
+        } else if (healthy) {
+            plainSummary = "全程连接平稳，主屏与音画状态正常" + (altStart > 0L ? "，仪表盘持续在线" : "") + "。";
+        } else {
+            String eventWord = unborrowRebuild > 0L ? "主屏重建" : (altReopen > 0L ? "仪表盘重连" : "通道重连");
+            plainSummary = "本次行程发生过" + eventWord + "，若反复出现可点下方「连接体检」排查。";
+        }
+        return new CardDisplay(
+            durationSec, headline, subtitle, detail, healthy,
+            degraded, plainSummary,
+            mainScreenBadge, mainScreenOk,
+            clusterBadge, clusterOk,
+            smoothnessBadge, smoothnessOk);
     }
 
     private static String formatDurationChinese(long totalSec) {
