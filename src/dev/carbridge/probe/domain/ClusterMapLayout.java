@@ -23,6 +23,7 @@ public final class ClusterMapLayout {
     public static final float AMAP_NAV_CLUSTER_ANCHOR_U_SPLIT = 0.70f;
     public static final float AMAP_NAV_CLUSTER_ANCHOR_V = 0.75f;
     public static final float CLUSTER_SAFE_RIGHT_WING_RATIO = 0.60f;
+    public static final float CLUSTER_SAFE_LEFT_WING_RATIO = CLUSTER_SAFE_RIGHT_WING_RATIO;
     public static final float CLUSTER_INSET_GUIDANCE_MIN_HALF_H = 0.92f;
     public static final int CLUSTER_CROP_OFFSET_MAX_STEPS = 25;
     public static final int CLUSTER_ZOOM_WIDE = 0;
@@ -427,6 +428,7 @@ public final class ClusterMapLayout {
         float targetHalfH = resolveClusterZoomTargetHalfH(zoomTier);
         float maxWingBoostHalfH = resolveClusterWingFillCapHalfH(zoomTier);
         float maxCarPx = safeX + safeW * CLUSTER_SLIDING_ANCHOR_MAX_SAFE_FRAC;
+        float wingLeftPx = Math.max(0f, safeX - Math.round(safeW * CLUSTER_SAFE_LEFT_WING_RATIO));
         float wingRightPx = Math.min(ow, safeX + safeW + Math.round(safeW * CLUSTER_SAFE_RIGHT_WING_RATIO));
         float minHalfHBySafeY = safeH / (float) oh;
         float halfSafeW = safeW * 0.5f;
@@ -435,7 +437,10 @@ public final class ClusterMapLayout {
             halfSafeW / Math.max(0.05f, 1.0f - anchorU));
         float minHalfHBySafeX = (minQuadWBySafeX / srcAspect) / (float) oh;
         float baseMinHalfH = Math.max(targetHalfH, Math.max(minHalfHBySafeY, minHalfHBySafeX));
-        float needQuadWForWing = Math.max(0f, wingRightPx - maxCarPx) / Math.max(0.05f, 1.0f - anchorU);
+        float needQuadWRight = Math.max(0f, wingRightPx - maxCarPx) / Math.max(0.05f, 1.0f - anchorU);
+        float needQuadWLeft = Math.max(0f, safeCenterPx - wingLeftPx) / Math.max(0.05f, anchorU);
+        float needQuadWSpan = Math.max(0f, wingRightPx - wingLeftPx);
+        float needQuadWForWing = Math.max(needQuadWRight, Math.max(needQuadWLeft, needQuadWSpan));
         float needHalfHForWing = (needQuadWForWing / srcAspect) / (float) oh;
         float halfH = Math.max(baseMinHalfH, Math.min(needHalfHForWing, maxWingBoostHalfH));
         float halfW = halfH * (srcAspect / dstAspect);
@@ -448,7 +453,7 @@ public final class ClusterMapLayout {
         if (rightPx < wingRightPx) {
             float needShift = wingRightPx - rightPx;
             float maxShiftByCar = Math.max(0f, maxCarPx - carPx);
-            float maxShiftByLeft = Math.max(0f, safeX - leftPx);
+            float maxShiftByLeft = Math.max(0f, wingLeftPx - leftPx);
             float shift = Math.min(needShift, Math.min(maxShiftByCar, maxShiftByLeft));
             leftPx += shift;
             rightPx += shift;

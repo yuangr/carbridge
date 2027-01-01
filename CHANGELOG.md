@@ -2,6 +2,14 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.11 · 2027-01-01（修复导航结束后仪表盘地图左侧出现黑块、取消自动 GitHub Actions）
+- **修复导航结束后仪表盘地图左侧出现黑块**：
+  - 在 BMW iDrive 8.5 宽屏并排双屏（`3086×2056`，默认广角紧凑）结束导航切回巡航态时，`ClusterMapLayout` 原 13 参 `computeClusterMapQuad()` 仅按右翼计算翼缘需求且右滑左界护栏仅守到 `safeX`，导致画幅骤缩并向右推空左翼；同时夜间模式下 `drawClusterAmbientBackdropLocked()` 的 `uAmbientDim=0.62f` 对夜景底图二次压暗。
+  - `ClusterMapLayout` 新增 `CLUSTER_SAFE_LEFT_WING_RATIO = CLUSTER_SAFE_RIGHT_WING_RATIO`（`0.60f`），对称纳入左右可见翼与总跨度需求并将滑动锚点左界护栏收紧至 `wingLeftPx`（双屏巡航 `WIDE` 保持 `halfH=0.900`、`carPx=820px`、`leftPx=212px..1428px`，导航态与常规分屏/全屏无回归）。
+  - `CarDisplayGlCompositor` 将仪表盘柔焦底图统一调整为 `uAmbientDim=0.78f`，消除夜间模式外翼二次压暗。
+- **取消 GitHub Actions 自动触发**：移除 `.github/workflows/android-release.yml` 中的 `push` / `pull_request` 自动触发，仅保留手动 `workflow_dispatch` 触发，并在仓库侧停用工作流。
+- **测试与校验**：新增 `R269` 回归测试，全部 **4792 assertions** 通过。`carbridge-0.9.11.apk`（`versionCode 911`，SHA-256 `65f10d43aa4d0157424952b38a9665e035232c530587bc4b14ac5c9f1c8a0c93`）。详见 [releases/v0.9.11.md](releases/v0.9.11.md)。
+
 ## 0.9.10 · 2027-01-01（根治 BMW iDrive 8.5 仪表盘切换黑屏、码率恢复锁定、Media3 暂停兜底与驻车 GNSS 过滤）
 - **根治 BMW iDrive 8.5 仪表盘切换再切回与断流重开黑屏**：
   - 经多轮宝马 i3 实车日志交叉核验，凡发送 `TEARDOWN type=111`（`tds>=1`）的会话后续 `SETUP type=111` 均无法点亮仪表盘，而保持 `keepAlive=true`（`tds=0`）的会话连续多次 `stopUI → showUI` 均正常点亮。

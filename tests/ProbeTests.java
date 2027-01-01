@@ -22837,6 +22837,61 @@ public final class ProbeTests {
                 && !Iap2VehicleLocationHelper.shouldPauseDrInjection(1, 'P', true, 0.0f, 1_000L, 90_000L)
                 && !Iap2VehicleLocationHelper.shouldPauseDrInjection(2, 'P', true, 0.0f, 1_000L, 90_000L),
             "R268d: shouldPauseDrInjection pauses parked q=6 immediately while preserving driving DR<45s and q=1/2");
+        runRound269Tests();
+    }
+
+    private static void runRound269Tests() {
+        // R269a: BMW paired split-screen 3086x2056 after navigation ends (activeGuidance=false, WIDE)
+        ClusterMapLayout.ClusterMapQuad cruiseWide = ClusterMapLayout.computeClusterMapQuad(
+            3086, 2056, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, false, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        float cwH = (cruiseWide.ndcTop - cruiseWide.ndcBottom) * 0.5f;
+        float cwLeftPx = (cruiseWide.ndcLeft + 1f) * 960f;
+        float cwRightPx = (cruiseWide.ndcRight + 1f) * 960f;
+        float cwCarX = (1f + cruiseWide.ndcLeft + cruiseWide.anchorU * (cruiseWide.ndcRight - cruiseWide.ndcLeft)) * 960f;
+        ok(Math.abs(cwH - 0.900f) <= 0.005f
+                && Math.abs(cwCarX - 820f) <= 2f
+                && cwLeftPx <= 220f
+                && cwRightPx >= 1420f,
+            "R269a: paired split 3086x2056 cruise WIDE keeps halfH~0.90, car~820px, left<=220px, right>=1420px");
+
+        // R269b: paired split-screen 3086x2056 cruise under STANDARD and LARGE tiers
+        ClusterMapLayout.ClusterMapQuad cruiseStd = ClusterMapLayout.computeClusterMapQuad(
+            3086, 2056, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, false, true, 0, ClusterMapLayout.CLUSTER_ZOOM_STANDARD);
+        float csH = (cruiseStd.ndcTop - cruiseStd.ndcBottom) * 0.5f;
+        float csLeftPx = (cruiseStd.ndcLeft + 1f) * 960f;
+        float csRightPx = (cruiseStd.ndcRight + 1f) * 960f;
+        float csCarX = (1f + cruiseStd.ndcLeft + cruiseStd.anchorU * (cruiseStd.ndcRight - cruiseStd.ndcLeft)) * 960f;
+        ClusterMapLayout.ClusterMapQuad cruiseLarge = ClusterMapLayout.computeClusterMapQuad(
+            3086, 2056, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, false, true, 0, ClusterMapLayout.CLUSTER_ZOOM_LARGE);
+        float clH = (cruiseLarge.ndcTop - cruiseLarge.ndcBottom) * 0.5f;
+        float clLeftPx = (cruiseLarge.ndcLeft + 1f) * 960f;
+        float clRightPx = (cruiseLarge.ndcRight + 1f) * 960f;
+        float clCarX = (1f + cruiseLarge.ndcLeft + cruiseLarge.anchorU * (cruiseLarge.ndcRight - cruiseLarge.ndcLeft)) * 960f;
+        ok(csH <= 0.965f && csLeftPx <= 175f && csRightPx >= 1465f && Math.abs(csCarX - 820f) <= 2f
+                && clH <= 1.005f && clLeftPx <= 147f && clRightPx >= 1493f && Math.abs(clCarX - 820f) <= 2f,
+            "R269b: paired split 3086x2056 cruise STANDARD/LARGE protect left+right wings centered at 820px");
+
+        // R269c: no regression on normal split 3904x1700 cruise or paired split 3086x2056 active guidance
+        ClusterMapLayout.ClusterMapQuad normCruiseWide = ClusterMapLayout.computeClusterMapQuad(
+            3904, 1700, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, false, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        float ncH = (normCruiseWide.ndcTop - normCruiseWide.ndcBottom) * 0.5f;
+        float ncLeftPx = (normCruiseWide.ndcLeft + 1f) * 960f;
+        float ncRightPx = (normCruiseWide.ndcRight + 1f) * 960f;
+        float ncCarX = (1f + normCruiseWide.ndcLeft + normCruiseWide.anchorU * (normCruiseWide.ndcRight - normCruiseWide.ndcLeft)) * 960f;
+        ClusterMapLayout.ClusterMapQuad navWide = ClusterMapLayout.computeClusterMapQuad(
+            3086, 2056, 1920, 900, 514, 192, 612, 526,
+            AppCatalog.PKG_AMAP_PHONE, true, true, 0, ClusterMapLayout.CLUSTER_ZOOM_WIDE);
+        float nwLeftPx = (navWide.ndcLeft + 1f) * 960f;
+        float nwRightPx = (navWide.ndcRight + 1f) * 960f;
+        float nwCarX = (1f + navWide.ndcLeft + navWide.anchorU * (navWide.ndcRight - navWide.ndcLeft)) * 960f;
+        ok(Math.abs(ncH - 0.72f) <= 0.005f && Math.abs(ncCarX - 820f) <= 2f
+                && ncLeftPx <= 80f && ncRightPx >= 1560f
+                && nwLeftPx <= 125f && Math.abs(nwCarX - 973f) <= 2f && nwRightPx >= 1335f,
+            "R269c: normal split cruise and paired split active guidance remain unchanged");
     }
 
     private static java.util.Set<Integer> parseControlTlvIds(byte[] ctrl) {

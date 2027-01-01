@@ -2126,7 +2126,7 @@ public final class CarDisplayGlCompositor {
         if (ambientUOuterBgLoc >= 0) GLES20.glUniform3f(ambientUOuterBgLoc, 0f, 0f, 0f);
         if (ambientUBorderColorLoc >= 0) GLES20.glUniform4f(ambientUBorderColorLoc, 0f, 0f, 0f, 0f);
         if (ambientUAmbientDimLoc >= 0) {
-            GLES20.glUniform1f(ambientUAmbientDimLoc, nightMode ? 0.62f : 0.78f);
+            GLES20.glUniform1f(ambientUAmbientDimLoc, 0.78f);
         }
 
         vertexBuffer.position(0);
