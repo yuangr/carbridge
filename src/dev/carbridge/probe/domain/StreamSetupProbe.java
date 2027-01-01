@@ -1533,21 +1533,27 @@ public final class StreamSetupProbe {
                             && !st.altScreenStopRequested.get()
                             && st.videoPortConfirmed.get()
                             && !st.screenBorrowed.get()
-                            && shouldAutoReopenPeerClosedAltScreen(
+                            && ClusterStreamCoordinator.shouldAutoReopenPeerClosedAltScreen(
                                 st.primaryIsMapApp.get(),
                                 st.turnByTurnActive.get(),
-                                st.altScreenShowUiReceived.get())) {
+                                st.altScreenShowUiReceived.get(),
+                                st.altScreenVisibleBeforePeerClose.get())) {
                         long notBeforeMs = st.altScreenReconnectNotBeforeMs.get();
                         if (notBeforeMs > 0L && System.currentTimeMillis() >= notBeforeMs
                                 && st.altScreenClosedByPeer.compareAndSet(true, false)) {
                             st.altScreenReconnectNotBeforeMs.set(0L);
                             int attemptNo = st.altScreenReconnectAttempts.incrementAndGet();
+                            boolean visibleBeforePeerClose = st.altScreenVisibleBeforePeerClose.get();
                             if (ClusterStreamCoordinator.shouldWaitForShowUiAfterPeerClose(
-                                    st.altDisplayUuid, st.altScreenShowUiReceived.get(), st.altDisplayIsBmwCluster)) {
+                                    st.altDisplayUuid, st.altScreenShowUiReceived.get(),
+                                    st.altDisplayIsBmwCluster, visibleBeforePeerClose)) {
                                 st.altScreenReSuggestPending.set(true);
                                 log.event("RTSP_ALT_SCREEN_RESUGGEST_QUEUED",
                                     "仪表盘副屏异常断连退避到期，先补发 changeUIContext+suggestUI 等待车机 showUI (attempt=" + attemptNo + ")");
                             } else {
+                                if (st.altScreenVisibleBeforePeerClose.getAndSet(false)) {
+                                    st.altScreenReturningAfterStopUi.set(true);
+                                }
                                 st.altScreenReopenRequested.set(true);
                                 log.event("RTSP_ALT_SCREEN_BACKOFF_REOPEN_QUEUED",
                                     "仪表盘副屏异常断连退避到期，自动排队恢复 (attempt=" + attemptNo + ")");
@@ -4091,15 +4097,21 @@ public final class StreamSetupProbe {
         }
         VideoFrameSource preWarmedSrc = null;
         try {
-            if (isReopen && shouldAutoReopenPeerClosedAltScreen(
+            if (isReopen && ClusterStreamCoordinator.shouldAutoReopenPeerClosedAltScreen(
                     st.primaryIsMapApp.get(),
                     st.turnByTurnActive.get(),
-                    st.altScreenShowUiReceived.get())) {
+                    st.altScreenShowUiReceived.get(),
+                    st.altScreenVisibleBeforePeerClose.get())) {
                 cseq = sendRestoreMapsUiContextIfNeeded(
                     in, out, st, sessionUuid, log, cseq, "alt_screen_reopen");
                 if (st.controlClosed.get() || (canceled != null && canceled.getAsBoolean())) {
                     return cseq;
                 }
+            }
+            cseq = ClusterStreamCoordinator.sendPeerCloseTeardownIfPending(
+                in, out, st, targetHost, sessionUuid, log, cseq, "peer_close_before_setup");
+            if (st.controlClosed.get() || (canceled != null && canceled.getAsBoolean())) {
+                return cseq;
             }
             boolean skipSuggestOnReopen = ClusterStreamCoordinator.shouldSkipSuggestUiOnReopen(
                 isReopen,
@@ -4170,16 +4182,6 @@ public final class StreamSetupProbe {
                 } catch (Throwable ignored) {}
             }
 
-            cseq = ClusterStreamCoordinator.sendPeerCloseTeardownIfPending(
-                in, out, st, targetHost, sessionUuid, log, cseq, "peer_close_before_setup");
-            if (st.controlClosed.get() || (canceled != null && canceled.getAsBoolean())) {
-                if (preWarmedSrc != null) {
-                    try { preWarmedSrc.release(); } catch (Throwable ignored) {}
-                    preWarmedSrc = null;
-                }
-                return cseq;
-            }
-
             long altConnId = st.advanceVideoStreamConnectionId() + 200L;
             st.altVideoStreamConnectionId = altConnId;
             byte[] body = RtspMessage.buildCarPlayAltScreenStreamBinaryPlist(altConnId, st.altDisplayUuid);
@@ -4237,6 +4239,12 @@ public final class StreamSetupProbe {
 
             if (rsp != null && status == 200 && rsp.body != null && rsp.body.length >= 8
                     && rsp.body[0] == 'b' && rsp.body[1] == 'p') {
+                final long setupAckMs = System.currentTimeMillis();
+                final boolean applyReturnHold = ClusterStreamCoordinator.shouldApplyBmwReturnHold(
+                    isReopen,
+                    st.altScreenReturningAfterStopUi.getAndSet(false),
+                    st.altDisplayUuid,
+                    st.altDisplayIsBmwCluster);
                 Map<String, Object> altDict = BinaryPlistReader.parseRootDict(rsp.body);
                 Long altPort = altDict != null ? InfoDescriptorParser.extractDataPortFromPlist(altDict) : null;
                 Long respConnId = altDict != null ? InfoDescriptorParser.extractStreamConnectionIdFromPlist(altDict) : null;
@@ -4289,6 +4297,7 @@ public final class StreamSetupProbe {
                     st.altVideoSource = altSrc;
                     st.activeAltPumpExitLatch.set(pumpExitLatch);
                     st.altScreenStopRequested.set(false);
+                    st.altScreenIdrResetRequested.set(false);
                     st.altScreenActive.set(true);
                     st.altScreenReopenRequested.set(false);
 
@@ -4309,57 +4318,147 @@ public final class StreamSetupProbe {
                     Thread altPump = new Thread(() -> {
                         boolean idrSentAfterShowUi = false;
                         try {
-                            long waitShowUiDeadline = System.currentTimeMillis() + 500L;
-                            while (!st.altScreenShowUiReceived.get()
-                                    && !st.altScreenStopRequested.get()
-                                    && !pumpStop.get()
-                                    && !st.controlClosed.get()
-                                    && (canceled == null || !canceled.getAsBoolean())
-                                    && System.currentTimeMillis() < waitShowUiDeadline) {
-                                try { Thread.sleep(25L); } catch (InterruptedException ignored) { break; }
-                            }
-                            ClusterSafeAreaListener postShowListener = clusterSafeAreaListener;
-                            if (postShowListener != null) {
-                                ClusterMapLayout.ShowUiOptions opts = st.altShowUiOptions != null
-                                    ? st.altShowUiOptions : ClusterMapLayout.ShowUiOptions.DEFAULT;
-                                try {
-                                    postShowListener.onClusterConfig(
-                                        st.altSafeAreaX, st.altSafeAreaY,
-                                        st.altSafeAreaWidth, st.altSafeAreaHeight,
-                                        opts.showEta);
-                                } catch (Throwable ignored) {}
-                            }
-                            boolean hadShowUiAtInitial = st.altScreenShowUiReceived.get();
-                            boolean initialCfgOk = H264VideoStreamer.injectCodecConfigFromSource(
-                                null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
-                            byte[] initAvcc = altSelector.codecConfig();
-                            byte[] lastSentAltAvcc = (initAvcc != null && initAvcc.length > 0) ? initAvcc.clone() : null;
-                            if (initAvcc != null && initAvcc.length > 0) {
-                                log.event("RTSP_ALT_SCREEN_CONFIG", "connId=" + effConnId + " len=" + initAvcc.length);
-                            }
-                            // Match hypercar type=111 wire format by default: strip inline SPS/PPS (NAL 7/8)
-                            // from encrypted VideoFrame packets (diagnostic A/B toggle via altScreenStripSpsPps).
+                            boolean hadShowUiAtInitial;
+                            boolean initialCfgOk;
+                            int initialIdrSent;
+                            byte[] initAvcc;
+                            byte[] lastSentAltAvcc;
                             final boolean stripSpsPps = RtspRunState.altScreenStripSpsPps;
                             final boolean useStatsKa = st.keepAliveSendStatsAsBody;
                             final int kaOpLog = useStatsKa ? 5 : 2;
-                            int initialIdrSent = initialCfgOk ? sendClusterSyncFrame(st, st.clusterScene.get(),
-                                fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps) : 0;
-                            if (initialIdrSent == 0) st.altScreenKeyFrameRequested.set(true);
-                            idrSentAfterShowUi = false;
                             boolean scheduledInitialShowUiIdr = false;
-                            // When showUI arrived before initial SETUP (reopen after Media->Map switch),
-                            // mark idrSentAfterShowUi=true immediately so frames flow without stalling
-                            // or emitting a duplicate VideoConfig, and arm one clean live pure-IDR at +250ms.
-                            if (hadShowUiAtInitial && initialCfgOk && initialIdrSent > 0) {
-                                idrSentAfterShowUi = true;
+                            if (applyReturnHold) {
+                                long holdRemainingMs = ClusterStreamCoordinator.computeBmwReturnHoldRemainingMs(
+                                    setupAckMs, System.currentTimeMillis());
+                                log.event("RTSP_ALT_SCREEN_RETURN_HOLD",
+                                    "connId=" + effConnId + " holdMs=" + holdRemainingMs);
+                                long holdDeadlineMs = setupAckMs + ClusterStreamCoordinator.BMW_ID85_MAP_RETURN_HOLD_MS;
+                                boolean abortedDuringHold = false;
+                                while (System.currentTimeMillis() < holdDeadlineMs) {
+                                    if (st.altScreenStopRequested.get()
+                                            || st.altScreenPaused.get()
+                                            || pumpStop.get()
+                                            || st.controlClosed.get()
+                                            || (canceled != null && canceled.getAsBoolean())
+                                            || fSock.isClosed()) {
+                                        abortedDuringHold = true;
+                                        break;
+                                    }
+                                    if (fSrc != null) {
+                                        try { fSrc.drainAndDiscardWhilePaused(); } catch (Throwable ignored) {}
+                                    }
+                                    long sleepMs = Math.min(25L, Math.max(1L, holdDeadlineMs - System.currentTimeMillis()));
+                                    try { Thread.sleep(sleepMs); } catch (InterruptedException ignored) {
+                                        abortedDuringHold = true;
+                                        break;
+                                    }
+                                }
+                                if (abortedDuringHold
+                                        || st.altScreenStopRequested.get()
+                                        || st.altScreenPaused.get()
+                                        || pumpStop.get()
+                                        || st.controlClosed.get()
+                                        || (canceled != null && canceled.getAsBoolean())
+                                        || fSock.isClosed()) {
+                                    return;
+                                }
+                                ClusterSafeAreaListener postShowListener = clusterSafeAreaListener;
+                                if (postShowListener != null) {
+                                    ClusterMapLayout.ShowUiOptions opts = st.altShowUiOptions != null
+                                        ? st.altShowUiOptions : ClusterMapLayout.ShowUiOptions.DEFAULT;
+                                    try {
+                                        postShowListener.onClusterConfig(
+                                            st.altSafeAreaX, st.altSafeAreaY,
+                                            st.altSafeAreaWidth, st.altSafeAreaHeight,
+                                            opts.showEta);
+                                    } catch (Throwable ignored) {}
+                                }
+                                if (fSrc != null) {
+                                    try { fSrc.prepareKeyFrameRefresh(); } catch (Throwable ignored) {}
+                                }
                                 hadShowUiAtInitial = false;
-                                scheduledInitialShowUiIdr = true;
-                                st.altScreenKeyFrameRequested.set(true);
+                                initialCfgOk = H264VideoStreamer.injectCodecConfigFromSource(
+                                    null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                initAvcc = altSelector.codecConfig();
+                                lastSentAltAvcc = (initAvcc != null && initAvcc.length > 0) ? initAvcc.clone() : null;
+                                if (initAvcc != null && initAvcc.length > 0) {
+                                    log.event("RTSP_ALT_SCREEN_CONFIG", "connId=" + effConnId + " len=" + initAvcc.length);
+                                }
+                                initialIdrSent = 0;
+                                if (initialCfgOk) {
+                                    long idrWaitDeadline = System.currentTimeMillis() + 250L;
+                                    while (!st.altScreenStopRequested.get()
+                                            && !st.altScreenPaused.get()
+                                            && !pumpStop.get()
+                                            && !st.controlClosed.get()
+                                            && (canceled == null || !canceled.getAsBoolean())
+                                            && !fSock.isClosed()) {
+                                        initialIdrSent = sendClusterSyncFrame(st, st.clusterScene.get(),
+                                            fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps);
+                                        if (initialIdrSent > 0 || System.currentTimeMillis() >= idrWaitDeadline) {
+                                            break;
+                                        }
+                                        try { Thread.sleep(15L); } catch (InterruptedException ignored) { break; }
+                                    }
+                                }
+                                if (initialCfgOk && initialIdrSent > 0) {
+                                    idrSentAfterShowUi = true;
+                                    st.altScreenKeyFrameRequested.set(false);
+                                } else {
+                                    idrSentAfterShowUi = false;
+                                    st.altScreenKeyFrameRequested.set(true);
+                                }
+                            } else {
+                                long waitShowUiDeadline = System.currentTimeMillis() + 500L;
+                                while (!st.altScreenShowUiReceived.get()
+                                        && !st.altScreenStopRequested.get()
+                                        && !pumpStop.get()
+                                        && !st.controlClosed.get()
+                                        && (canceled == null || !canceled.getAsBoolean())
+                                        && System.currentTimeMillis() < waitShowUiDeadline) {
+                                    try { Thread.sleep(25L); } catch (InterruptedException ignored) { break; }
+                                }
+                                ClusterSafeAreaListener postShowListener = clusterSafeAreaListener;
+                                if (postShowListener != null) {
+                                    ClusterMapLayout.ShowUiOptions opts = st.altShowUiOptions != null
+                                        ? st.altShowUiOptions : ClusterMapLayout.ShowUiOptions.DEFAULT;
+                                    try {
+                                        postShowListener.onClusterConfig(
+                                            st.altSafeAreaX, st.altSafeAreaY,
+                                            st.altSafeAreaWidth, st.altSafeAreaHeight,
+                                            opts.showEta);
+                                    } catch (Throwable ignored) {}
+                                }
+                                hadShowUiAtInitial = st.altScreenShowUiReceived.get();
+                                initialCfgOk = H264VideoStreamer.injectCodecConfigFromSource(
+                                    null, fSock, tAddr, port, altW, altH, altSelector, log, fCipher);
+                                initAvcc = altSelector.codecConfig();
+                                lastSentAltAvcc = (initAvcc != null && initAvcc.length > 0) ? initAvcc.clone() : null;
+                                if (initAvcc != null && initAvcc.length > 0) {
+                                    log.event("RTSP_ALT_SCREEN_CONFIG", "connId=" + effConnId + " len=" + initAvcc.length);
+                                }
+                                // Match hypercar type=111 wire format by default: strip inline SPS/PPS (NAL 7/8)
+                                // from encrypted VideoFrame packets (diagnostic A/B toggle via altScreenStripSpsPps).
+                                initialIdrSent = initialCfgOk ? sendClusterSyncFrame(st, st.clusterScene.get(),
+                                    fSock, tAddr, port, altW, altH, altSelector, log, fCipher, stripSpsPps) : 0;
+                                if (initialIdrSent == 0) st.altScreenKeyFrameRequested.set(true);
+                                idrSentAfterShowUi = false;
+                                // When showUI arrived before initial SETUP (reopen after Media->Map switch),
+                                // mark idrSentAfterShowUi=true immediately so frames flow without stalling
+                                // or emitting a duplicate VideoConfig, and arm one clean live pure-IDR at +250ms.
+                                if (hadShowUiAtInitial && initialCfgOk && initialIdrSent > 0) {
+                                    idrSentAfterShowUi = true;
+                                    hadShowUiAtInitial = false;
+                                    scheduledInitialShowUiIdr = true;
+                                    st.altScreenKeyFrameRequested.set(true);
+                                }
                             }
                             long lastClusterIdrSentMs = System.currentTimeMillis();
                             final long altStreamStartedMs = lastClusterIdrSentMs;
                             long nextKeepAliveMs = lastClusterIdrSentMs + 1000L;
-                            long nextAltStatsLogMs = lastClusterIdrSentMs + 30_000L;
+                            long nextAltStatsLogMs = applyReturnHold && initialCfgOk && initialIdrSent > 0
+                                ? (lastClusterIdrSentMs + 5_000L)
+                                : (lastClusterIdrSentMs + 30_000L);
                             long altFramesSent = initialIdrSent > 0 ? 1L : 0L;
                             long altKaSent = 0L;
                             long altIdrRefreshes = 0L;
@@ -4577,13 +4676,16 @@ public final class StreamSetupProbe {
                                 if (owned) {
                                     if (closedByPeer) {
                                         st.altScreenPeerCloseTeardownPending.set(true);
-                                        if (st.altScreenShowUiReceived.get()
-                                                && !idrSentAfterShowUi
-                                                && !st.altScreenClosedByStopUi.get()) {
+                                        boolean visibleBeforePeerClose = st.altScreenShowUiReceived.get()
+                                            && !st.altScreenClosedByStopUi.get();
+                                        if (visibleBeforePeerClose
+                                                && !idrSentAfterShowUi) {
                                             st.altScreenReopenRequested.set(true);
+                                            st.altScreenReturningAfterStopUi.set(true);
                                             log.event("RTSP_ALT_SCREEN_RESUME_SOCKET_REOPEN",
                                                 "connId=" + effConnId);
                                         } else {
+                                            st.altScreenVisibleBeforePeerClose.set(visibleBeforePeerClose);
                                             st.altScreenClosedByPeer.set(true);
                                             st.altScreenSuggestUiSent.set(false);
                                             st.altScreenShowUiReceived.set(false);
@@ -5136,18 +5238,24 @@ public final class StreamSetupProbe {
                     log.event("RTSP_VIDEO_PORT_CONFIRMED", "车机已确认视频接收端口 dataPort=" + serverDataPort + " profile=" + profile);
                     if (!st.altScreenActive.get()
                             && !st.altScreenStopRequested.get()
-                            && shouldAutoReopenPeerClosedAltScreen(
+                            && ClusterStreamCoordinator.shouldAutoReopenPeerClosedAltScreen(
                                 st.primaryIsMapApp.get(),
                                 st.turnByTurnActive.get(),
-                                st.altScreenShowUiReceived.get())
+                                st.altScreenShowUiReceived.get(),
+                                st.altScreenVisibleBeforePeerClose.get())
                             && st.altScreenClosedByPeer.compareAndSet(true, false)) {
                         st.altScreenReconnectNotBeforeMs.set(0L);
+                        boolean visibleBeforePeerClose = st.altScreenVisibleBeforePeerClose.get();
                         if (ClusterStreamCoordinator.shouldWaitForShowUiAfterPeerClose(
-                                st.altDisplayUuid, st.altScreenShowUiReceived.get(), st.altDisplayIsBmwCluster)) {
+                                st.altDisplayUuid, st.altScreenShowUiReceived.get(),
+                                st.altDisplayIsBmwCluster, visibleBeforePeerClose)) {
                             st.altScreenReSuggestPending.set(true);
                             log.event("RTSP_ALT_SCREEN_RESUGGEST_QUEUED",
                                 "主屏视频通道已重建，改为先补发 changeUIContext+suggestUI 等待车机 showUI 后再建 type=111");
                         } else {
+                            if (st.altScreenVisibleBeforePeerClose.getAndSet(false)) {
+                                st.altScreenReturningAfterStopUi.set(true);
+                            }
                             st.altScreenReopenRequested.set(true);
                             log.event("RTSP_ALT_SCREEN_AUTO_REOPEN_QUEUED",
                                 "主屏视频通道已重建，自动排队恢复此前因切出 CarPlay 被车机关闭的仪表盘副屏地图 (type=111)");

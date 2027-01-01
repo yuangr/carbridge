@@ -372,6 +372,10 @@ public final class RtspRunState {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     public final java.util.concurrent.atomic.AtomicBoolean altScreenTeardownPending =
         new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenVisibleBeforePeerClose =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    public final java.util.concurrent.atomic.AtomicBoolean altScreenReturningAfterStopUi =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
     private boolean persistentClusterMap;
     public volatile boolean altDisplayIsBmwCluster = false;
     final java.util.concurrent.atomic.AtomicLong clusterScene = new java.util.concurrent.atomic.AtomicLong();

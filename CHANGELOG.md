@@ -2,6 +2,13 @@
 
 > 本公开仓库从 `v0.4.27` 起步，记录公开版功能演进与发布基线。
 
+## 0.9.9 · 2027-01-01（修复 BMW iDrive 8.5 仪表盘地图切换再切回黑屏）
+- **`stopUI` 改为干净流级 `TEARDOWN type=111`**：BMW MGU iDrive 8.5 在 `stopUI` 时会失效原副屏解码器，保活复用 TCP `6031` 导致方向盘切回地图必黑屏。现 `stopUI`（`active=true`）立即调度 `TEARDOWN type=111` 等待 `200 OK` 后关流，不再保活脏连接，并标记下次重开进入 `500ms` 稳定等待。
+- **重开对齐 BMW iDrive 8.5 `500ms` `SETUP 200` 稳定等待**：新增 `ClusterStreamCoordinator.shouldApplyBmwReturnHold()` 与 `computeBmwReturnHoldRemainingMs()`，在 `stopUI` / `take(1)` 断流重开收到 `SETUP 200 OK` 后等待满 `500ms`（期间排空预热旧帧），再发送**单次** `VideoConfig (opcode=1)` + **单次**新鲜实时 `IDR`（`seq=0`），不再 +4ms 过早灌帧或重复发 `VideoConfig`。
+- **清除跨状态残留的 `altScreenIdrResetRequested`**：`stopUI` 不再无条件置位（`active=false` 时不再残留脏标志），并在 `showUI`、`handleAltScreenTeardownRequest` 与新 `altPump` 启动前统一清零，根治重开后 2ms 重复下发 `VideoConfig` 的竞态。
+- **主屏 `take(1)` 静默断流保留仪表盘可见态**：新增 `altScreenVisibleBeforePeerClose`，车机未发 `stopUI` 仅因 `take(1)` 关闭 TCP `6031` 时，主屏重建后直接先 `TEARDOWN` 再 `SETUP type=111` 立即重开（走 `500ms` 稳定等待），不再干等车机重发 `showUI` 黑屏 15 秒。
+- **测试与校验**：更新 `R145`/`R169`/`R192`/`R195`/`R216`/`R238`/`R239` 并新增 `R266`，全部 **4775 assertions** 通过。`carbridge-0.9.9.apk`（`versionCode 909`，SHA-256 `36a93dffc86d227f26c3118d05d88013a86811b74fcf461906ac73a60a7098a0`）。
+
 ## 0.9.8 · 2026-12-31（修复挂断爆音、HFP 来电互斥防无声、长时 `stopUI` 副屏黑屏与反馈日志刷屏）
 - **封堵挂断爆音**：`CarDisplayDaemon.refreshMainAudioCaptureInPlace()` 卸载/重建 `REMOTE_SUBMIX` 全程加 `ADJUST_MUTE` / `finally` `ADJUST_UNMUTE`（含 50ms 稳流等待）；`prepareVolumeForSubmixTeardown(true)` 同步补 `ADJUST_MUTE` 且 `releaseForTelephonyHandoff()` 静默等待 60ms；`MODE_NORMAL` 延迟锁满音量避开 `PostCallRestore` 待恢复态；`DAEMON_BUILD_REVISION` 升至 **`859`**。
 - **HFP 外部通话互斥守卫**：`VoipCallAudioPolicy.shouldAllowIncomingRingtoneAlert()` 在原车蓝牙 HFP 设备可用（或关闭接管电话）时禁止普通来电抢开 `type=100 alert`、拆 `type=102/101` 或竞争 `0x4155`；微信/VoIP 不受影响。

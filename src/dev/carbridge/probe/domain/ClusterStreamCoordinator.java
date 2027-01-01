@@ -23,6 +23,41 @@ public final class ClusterStreamCoordinator {
     public static final long CLUSTER_STOP_UI_MAX_KEEPALIVE_MS = 180_000L;
 
     /**
+     * Post-{@code SETUP 200 OK} settle hold before writing the first live {@code VideoConfig + IDR}
+     * when reopening a BMW iDrive 8.5 instrument-cluster stream after {@code stopUI} or peer close.
+     */
+    public static final long BMW_ID85_MAP_RETURN_HOLD_MS = 500L;
+
+    /**
+     * Returns true when a cluster {@code type=111} reopen should wait for BMW iDrive 8.5 decoder
+     * readiness after {@code SETUP 200 OK} before emitting {@code VideoConfig + IDR}.
+     */
+    public static boolean shouldApplyBmwReturnHold(
+            boolean isReopen,
+            boolean returningAfterStopOrTake,
+            String altDisplayUuid,
+            boolean altDisplayIsBmwCluster) {
+        return isReopen
+            && returningAfterStopOrTake
+            && isBmwInstrumentCluster(altDisplayUuid, altDisplayIsBmwCluster);
+    }
+
+    /**
+     * Returns the remaining post-{@code SETUP 200 OK} return hold in milliseconds, clamped to
+     * {@code [0, BMW_ID85_MAP_RETURN_HOLD_MS]}.
+     */
+    public static long computeBmwReturnHoldRemainingMs(long setupAckMs, long nowMs) {
+        if (setupAckMs <= 0L) {
+            return 0L;
+        }
+        if (nowMs < setupAckMs) {
+            return BMW_ID85_MAP_RETURN_HOLD_MS;
+        }
+        long elapsed = nowMs - setupAckMs;
+        return Math.max(0L, Math.min(BMW_ID85_MAP_RETURN_HOLD_MS, BMW_ID85_MAP_RETURN_HOLD_MS - elapsed));
+    }
+
+    /**
      * Returns true when an active cluster stream has remained paused by {@code stopUI} long enough
      * that gracefully tearing it down prevents stale head-unit decoder desync on later {@code showUI}.
      */
@@ -84,7 +119,21 @@ public final class ClusterStreamCoordinator {
      */
     public static boolean shouldWaitForShowUiAfterPeerClose(
             String altDisplayUuid, boolean showUiReceived, boolean altDisplayIsBmwCluster) {
-        return !showUiReceived && isBmwInstrumentCluster(altDisplayUuid, altDisplayIsBmwCluster);
+        return shouldWaitForShowUiAfterPeerClose(altDisplayUuid, showUiReceived, altDisplayIsBmwCluster, false);
+    }
+
+    /**
+     * Overload preserving cluster visibility when the head unit silently closed TCP {@code 6031}
+     * (e.g. during main-screen {@code take(1)}) without sending {@code stopUI}.
+     */
+    public static boolean shouldWaitForShowUiAfterPeerClose(
+            String altDisplayUuid,
+            boolean showUiReceived,
+            boolean altDisplayIsBmwCluster,
+            boolean visibleBeforePeerClose) {
+        return !showUiReceived
+            && !visibleBeforePeerClose
+            && isBmwInstrumentCluster(altDisplayUuid, altDisplayIsBmwCluster);
     }
 
     /**
@@ -105,7 +154,19 @@ public final class ClusterStreamCoordinator {
             boolean primaryIsMapApp,
             boolean turnByTurnActive,
             boolean showUiReceived) {
-        return primaryIsMapApp || turnByTurnActive || showUiReceived;
+        return shouldAutoReopenPeerClosedAltScreen(primaryIsMapApp, turnByTurnActive, showUiReceived, false);
+    }
+
+    /**
+     * Overload that also authorizes reopen when the cluster was visibly open before peer-close
+     * (no {@code stopUI} was sent).
+     */
+    public static boolean shouldAutoReopenPeerClosedAltScreen(
+            boolean primaryIsMapApp,
+            boolean turnByTurnActive,
+            boolean showUiReceived,
+            boolean visibleBeforePeerClose) {
+        return primaryIsMapApp || turnByTurnActive || showUiReceived || visibleBeforePeerClose;
     }
 
     /**
@@ -253,6 +314,7 @@ public final class ClusterStreamCoordinator {
             return cseq;
         }
         st.altScreenPaused.set(false);
+        st.altScreenIdrResetRequested.set(false);
         st.altScreenPeerCloseTeardownPending.set(false);
         st.altScreenStopRequested.set(true);
         st.altScreenActive.set(false);
